@@ -1762,5 +1762,23 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // Weather particles depth/visibility prepass (`64974027a11daa59`): on D3DMetal,
+    // the 64-bit 2D texture atomic (`image_atomic_umax` at 0x0e8c -> `dx.op.atomicBinOp.i64`)
+    // fails to return the winning value, causing `v_cmpx_nge_f32 exec, v1, v12` at 0x0ea4 to
+    // discard 100% of falling rain pixels and starve the downstream lit rain passes
+    // (`89e9ab1395b5d1c9`, `175b7bea0cfc9a9c`). Bypassing only the post-atomic kill at
+    // 0x0ea8..0x0eb0 preserves indoor stencil masking (0x0070), rain occlusion (0x03f4),
+    // and sprite alpha cutout (0x073c) while letting `MAX` blending resolve the prepass.
+    Code {
+        len: 4416,
+        fnv: 0x13f0_69f6_805e_466c,
+        from: 0x0ea8,
+        to: 0x0eb0,
+        every_host: true,
+        words: &[
+            0xBF80_0000, // s_nop 0 (skip post-atomic kill s_andn2_b64)
+            0xBF80_0000, // s_nop 0 (skip post-atomic kill s_cbranch_scc0)
+        ],
+    },
 ]
 }

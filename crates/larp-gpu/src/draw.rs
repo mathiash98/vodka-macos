@@ -539,6 +539,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// The weather particles' live count and the draw arguments their
+/// end-of-update pass last wrote, as title addresses (0: not seen yet).
+static WEATHER_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -673,6 +677,10 @@ pub(crate) struct State {
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
+    /// Per-list cache of dynamic raw SRV slots viewing card-owned (`in_taken`)
+    /// memory (weather particles and other UAV-written buffers),
+    /// keyed by `(heap_key, addr, len)`.
+    taken_srv_cache: crate::host::FastMap<(usize, u64, u64), u32>,
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
@@ -1693,6 +1701,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
+        self.taken_srv_cache.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
@@ -3854,6 +3863,7 @@ impl State {
             singles,
             list_views,
             byte_views,
+            taken_srv_cache,
             own_cache_list,
             own_table_cache,
             last_list_view,
@@ -3953,6 +3963,7 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
+        taken_srv_cache.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
@@ -6171,6 +6182,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        self.weather_count_seen(list);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -7107,6 +7119,226 @@ impl State {
         } else {
             &self.graphics
         }
+    }
+
+    /// The weather particle draws ran with an instance count of zero: the
+    /// count their end-of-update pass writes into the draw arguments was not
+    /// the live one. When that pass runs, where its live count (the raw buffer
+    /// it reads) and the arguments (the buffer it writes) are is noted, and
+    /// the count is copied into the arguments (second dword) at the next pass
+    /// on the list, the sort. [`Self::weather_draw_count`] does it again at
+    /// the draw.
+    fn weather_count_seen(&mut self, list: &HostList) {
+        use crate::pipeline::WeatherParticles;
+        thread_local! {
+            static PENDING: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        match crate::pipeline::weather_particles(self.pipeline as This) {
+            Some(WeatherParticles::EndUpdate) => {}
+            Some(WeatherParticles::Sort) => {
+                if let Some((count, args)) = PENDING.take() {
+                    self.weather_count_copy(list, count, args);
+                }
+                return;
+            }
+            _ => return,
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let (mut count, mut args) = (None, None);
+        for stage in p.stages.iter() {
+            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table) {
+                let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else { continue };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(handle) else { continue };
+                let Some((addr, size)) = crate::descriptor::host::buffer_range(&view) else { continue };
+                match u.kind {
+                    ResourceType::Srv if size >= 4 => count = Some(addr),
+                    ResourceType::Uav if size >= 8 => args = Some(addr),
+                    _ => {}
+                }
+            }
+        }
+        PENDING.set(count.zip(args));
+        if let Some((count, args)) = count.zip(args) {
+            WEATHER_COUNT[0].store(count, Ordering::Relaxed);
+            WEATHER_COUNT[1].store(args, Ordering::Relaxed);
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    count = format_args!("{count:#x}"),
+                    args = format_args!("{args:#x}"),
+                    "weather particles: end-of-update count and draw arguments noted"
+                );
+            });
+        }
+    }
+
+    /// The weather particle draws run from lists the card runs after the
+    /// update's: the live count is copied into the draw's arguments once more
+    /// right before the draw reads them.
+    fn weather_draw_count(&mut self, list: &HostList, arguments: u64) {
+        let (count, args) = (WEATHER_COUNT[0].load(Ordering::Relaxed), WEATHER_COUNT[1].load(Ordering::Relaxed));
+        if count == 0 || args != arguments {
+            return;
+        }
+        if crate::pipeline::weather_particles(self.pipeline as This) != Some(crate::pipeline::WeatherParticles::Draw) {
+            return;
+        }
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                count = format_args!("{count:#x}"),
+                args = format_args!("{args:#x}"),
+                "weather particles: copying live particle count into draw arguments"
+            );
+        });
+        self.weather_count_copy(list, count, args);
+    }
+
+    /// Copies the weather particles' live count at `count` into the instance
+    /// count of the draw arguments at `args`, on the list.
+    fn weather_count_copy(&mut self, list: &HostList, count: u64, args: u64) {
+        let from = if crate::regions::in_taken(count as usize, 4) {
+            crate::shadow::find(count, 4)
+        } else {
+            self.memo.find(count, 4, Asker::Indirect)
+        };
+        let Some(from) = from else { return };
+        let to = if crate::regions::in_taken(args as usize, 8) {
+            crate::shadow::find(args, 8)
+        } else {
+            self.memo.find(args, 8, Asker::Indirect)
+        };
+        let Some(to) = to else { return };
+        self.held.push(HeldResource(from.buffer.clone()));
+        self.held.push(HeldResource(to.buffer.clone()));
+        let (src, dst) = (from.offset(count), to.offset(args) + 4);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        // SAFETY: an open list; both host copies are live and held by `self.held`,
+        // and four bytes lie in each at these offsets.
+        unsafe { list.list.CopyBufferRegion(&to.buffer, dst, &from.buffer, src, 4) };
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+
+    /// For a buffer SRV (raw, structured, or typed — e.g. sorted weather
+    /// particle indices) viewing card-owned memory (`crate::regions::in_taken`,
+    /// written by GPU UAV passes), returns a dynamic slot pointing directly at
+    /// the live card-owned shadow copy. A staged table slot
+    /// can otherwise point to a stale or enclosing title-fed copy whose writes
+    /// the card never reaches, causing particle draws to read zeros.
+    fn taken_raw_srv_slot(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        view: &View,
+    ) -> Option<u32> {
+        let untyped = crate::descriptor::host::untyped_buffer_srv_range(view);
+        let (addr, len) = untyped.or_else(|| {
+            crate::descriptor::host::buffer_range(view).filter(|&(a, l)| l > 0 && a.is_multiple_of(4))
+        })?;
+        let in_taken = crate::regions::in_taken(addr as usize, len as usize);
+        let wp = crate::pipeline::weather_particles(self.pipeline as This);
+        let wp_r32_raw = untyped.is_none()
+            && wp.is_some()
+            && crate::descriptor::host::is_r32_uint_buffer_view(view);
+        if !in_taken && !wp_r32_raw {
+            return None;
+        }
+        let as_raw = untyped.is_some() || wp_r32_raw;
+        let key = (heap_key, addr, len | if as_raw { 0 } else { 1u64 << 63 });
+        if let Some(&cached) = self.taken_srv_cache.get(&key) {
+            return Some(cached);
+        }
+        let slot = self.single(heap_key, host)?;
+        if as_raw {
+            let live = crate::shadow::find(addr, len.min(16))?;
+            let offset = live.offset(addr);
+            let bias = (offset & 15) as u32;
+            let avail = len.min(live.left(addr));
+            host.raw_at_shifted(slot, &live.buffer, offset - u64::from(bias), avail + u64::from(bias), bias);
+            self.held.push(HeldResource(live.buffer.clone()));
+            if wp_r32_raw {
+                static LOGGED_WP_SRV: std::sync::Once = std::sync::Once::new();
+                LOGGED_WP_SRV.call_once(|| {
+                    tracing::info!(
+                        ?wp,
+                        addr = format_args!("{addr:#x}"),
+                        len,
+                        "weather particles: bound R32_UINT SRV as RAW for Metal rawBufferLoad"
+                    );
+                });
+            }
+        } else if let Ok(Some(resource)) = host.make_held(slot, view) {
+            self.held.push(HeldResource(resource));
+        } else {
+            return None;
+        }
+        self.taken_srv_cache.insert(key, slot);
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                len,
+                untyped = as_raw,
+                "taken buffer SRV: bound dynamic slot to live card-owned copy"
+            );
+        });
+        Some(slot)
+    }
+
+    /// For `WeatherParticles::Sort`'s `R32_UINT` UAV (`s1+16`), binds a RAW
+    /// (`R32_TYPELESS` + `RAW`) UAV slot because the translated sort shader
+    /// writes it via `dx.op.rawBufferStore.i32`, which fails on D3DMetal when
+    /// given a typed `R32_UINT` descriptor.
+    fn taken_raw_uav_slot(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        view: &View,
+    ) -> Option<u32> {
+        let wp = crate::pipeline::weather_particles(self.pipeline as This);
+        if !matches!(
+            wp,
+            Some(
+                crate::pipeline::WeatherParticles::Update
+                    | crate::pipeline::WeatherParticles::EndUpdate
+                    | crate::pipeline::WeatherParticles::Sort
+            )
+        ) {
+            return None;
+        }
+        if !crate::descriptor::host::is_r32_uint_buffer_view(view) {
+            return None;
+        }
+        let (addr, len) = crate::descriptor::host::buffer_range(view).filter(|&(a, l)| l > 0 && a.is_multiple_of(4))?;
+        if !crate::regions::in_taken(addr as usize, len as usize) {
+            return None;
+        }
+        let key = (heap_key, addr, len | (1u64 << 62));
+        if let Some(&cached) = self.taken_srv_cache.get(&key) {
+            return Some(cached);
+        }
+        let live = crate::shadow::find(addr, len.min(16))?;
+        let offset = live.offset(addr);
+        let bias = (offset & 15) as u32;
+        if bias != 0 {
+            return None;
+        }
+        let slot = self.single(heap_key, host)?;
+        let avail = len.min(live.left(addr));
+        host.raw_uav_at(slot, &live.buffer, offset, avail);
+        self.held.push(HeldResource(live.buffer.clone()));
+        self.taken_srv_cache.insert(key, slot);
+        static LOGGED_WP_UAV: std::sync::Once = std::sync::Once::new();
+        LOGGED_WP_UAV.call_once(|| {
+            tracing::info!(
+                ?wp,
+                addr = format_args!("{addr:#x}"),
+                len,
+                "weather particles: bound R32_UINT UAV as RAW for Metal rawBufferStore"
+            );
+        });
+        Some(slot)
     }
 
     fn probe_view_words(
@@ -9440,7 +9672,9 @@ impl State {
         };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
+        let wp_raw_override = crate::pipeline::weather_particles(self.pipeline as This).is_some();
         if staged_here
+            && !wp_raw_override
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
             && let Some(n) = stage::numbered(q.index)
@@ -9476,6 +9710,23 @@ impl State {
         let view = match record {
             Some(r) if staged_here => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
+                    if kind == ResourceType::Srv
+                        && !taken.is_texture()
+                        && let Some(slot) = self.taken_raw_srv_slot(host, heap_key, taken.view())
+                    {
+                        count(single_kind);
+                        as_constants();
+                        return Some(Entry { word: slot, owed: false, lasts: Lasts::List, own: Own::View });
+                    }
+                    if kind == ResourceType::Uav
+                        && !taken.is_texture()
+                        && let Some(slot) = self.taken_raw_uav_slot(host, heap_key, taken.view())
+                    {
+                        let steady = after(taken.view(), Some(&taken));
+                        count(single_kind);
+                        as_constants();
+                        return Some(Entry { word: slot, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View });
+                    }
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
                     let why = taken.why();
@@ -9600,6 +9851,21 @@ impl State {
                 }
             },
             Some(view) => {
+                if kind == ResourceType::Srv
+                    && let Some(slot) = self.taken_raw_srv_slot(host, heap_key, &view)
+                {
+                    count(single_kind);
+                    as_constants();
+                    return Some(Entry { word: slot, owed: false, lasts: Lasts::List, own: Own::View });
+                }
+                if kind == ResourceType::Uav
+                    && let Some(slot) = self.taken_raw_uav_slot(host, heap_key, &view)
+                {
+                    let steady = after(&view, None);
+                    count(single_kind);
+                    as_constants();
+                    return Some(Entry { word: slot, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View });
+                }
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
                     None => match self.held_view(heap_key, host, &view) {
@@ -9636,9 +9902,10 @@ impl State {
         words: [u64; 4],
         kind: ResourceType,
     ) -> Option<u32> {
+        let wp_raw = crate::pipeline::weather_particles(self.pipeline as This).is_some();
         let kind_tag = match kind {
-            ResourceType::Srv => 0u8,
-            ResourceType::Uav => 1,
+            ResourceType::Srv => if wp_raw { 4u8 } else { 0u8 },
+            ResourceType::Uav => if wp_raw { 5u8 } else { 1u8 },
             ResourceType::Cbv => 2,
             _ => 3,
         };
@@ -9649,6 +9916,21 @@ impl State {
         let Some(view) = decoded_view(crate::descriptor::record_from_words(words)) else {
             return Some(host.title_null());
         };
+        if kind == ResourceType::Srv
+            && let Some(slot) = self.taken_raw_srv_slot(host, heap_key, &view)
+        {
+            crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+            self.byte_views.insert(key, slot);
+            return Some(slot);
+        }
+        if kind == ResourceType::Uav
+            && let Some(slot) = self.taken_raw_uav_slot(host, heap_key, &view)
+        {
+            readable(list, kind, &view, None).ok()?;
+            crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+            self.byte_views.insert(key, slot);
+            return Some(slot);
+        }
         let index = self.held_view(heap_key, host, &view).ok()??;
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -10192,6 +10474,11 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
+        if kind == 2 {
+            self.weather_count_seen(list);
+        } else {
+            self.weather_draw_count(list, arguments);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

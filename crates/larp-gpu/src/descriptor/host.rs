@@ -1976,6 +1976,13 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_shifted(index, buffer, offset, len, 0);
+    }
+
+    /// Like [`Self::raw_at`], recording `shift` (0, 4, 8, or 12 bytes) in the
+    /// heap's shift table so shaders reading this slot skip any 16-byte
+    /// alignment padding before the view's start.
+    pub(crate) fn raw_at_shifted(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, shift: u32) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1993,7 +2000,7 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index));
         self.publish_slot(index);
-        self.set_shift(index, 0);
+        self.set_shift(index, shift);
         self.set_slot_shape(index, 11);
         self.keep_shown(index, buffer);
     }
@@ -2980,6 +2987,82 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// The title memory `(address, bytes)` read by an untyped (raw or structured)
+/// buffer shader resource view, if it starts on a 4-byte boundary and reads
+/// at least one byte. Returns `None` for typed buffers, UAVs, constants,
+/// textures, and samplers.
+pub(crate) fn untyped_buffer_srv_range(view: &View) -> Option<(u64, u64)> {
+    let (base, words): (u64, &[u32; 10]) = match view {
+        View::Shader(r, Some(desc)) => (
+            crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
+            desc,
+        ),
+        View::Placed(false, resource, desc) if resource[0] == 1 => (
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            desc[..10].try_into().ok()?,
+        ),
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    let raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let structured = desc.Format == DXGI_FORMAT_UNKNOWN && buffer.StructureByteStride > 0;
+    if !raw && !structured {
+        return None;
+    }
+    let element = element_size(&desc);
+    let addr = base.checked_add(buffer.FirstElement.saturating_mul(element))?;
+    let len = u64::from(buffer.NumElements).saturating_mul(element);
+    (len > 0 && addr.is_multiple_of(4)).then_some((addr, len))
+}
+
+/// Whether `view` is a typed `DXGI_FORMAT_R32_UINT` buffer SRV or UAV.
+/// Some console shaders (e.g. weather particle sort/draw `s1+0`/`s1+16`/`s1+32`)
+/// access `R32_UINT` buffers via untyped `rawBufferLoad`/`rawBufferStore`, which
+/// requires a raw (`R32_TYPELESS` + `RAW`) descriptor on D3DMetal.
+pub(crate) fn is_r32_uint_buffer_view(view: &View) -> bool {
+    match view {
+        View::Shader(_, Some(words)) => {
+            let d = srv_desc(words);
+            let b = unsafe { d.Anonymous.Buffer };
+            d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+                && d.Format == DXGI_FORMAT_R32_UINT
+                && b.StructureByteStride == 0
+                && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
+        }
+        View::Unordered(_, _, Some(words)) => {
+            let d = uav_desc(words);
+            let b = unsafe { d.Anonymous.Buffer };
+            d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER
+                && d.Format == DXGI_FORMAT_R32_UINT
+                && b.StructureByteStride == 0
+                && b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let Ok(words): Result<&[u32; 10], _> = desc[..10].try_into() else {
+                return false;
+            };
+            if *unordered {
+                let d = uav_desc(words);
+                let b = unsafe { d.Anonymous.Buffer };
+                d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER
+                    && d.Format == DXGI_FORMAT_R32_UINT
+                    && b.StructureByteStride == 0
+                    && b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0
+            } else {
+                let d = srv_desc(words);
+                let b = unsafe { d.Anonymous.Buffer };
+                d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+                    && d.Format == DXGI_FORMAT_R32_UINT
+                    && b.StructureByteStride == 0
+                    && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
@@ -3617,6 +3700,50 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> MakeResult<MadeView> {
+    // Buffer SRVs (raw, structured, or typed — e.g. sorted weather particle
+    // indices `s1+32`) whose read range lies inside card-owned memory
+    // (`in_taken`, written by GPU UAV passes) must resolve against the live
+    // taken shadow copy at the view's read start rather than an enclosing
+    // buffer extent.
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let structured = desc.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
+    let element = element_size(&desc);
+    if element > 0
+        && let Some(read_addr) = address.checked_add(b.FirstElement.saturating_mul(element))
+    {
+        let read_len = u64::from(b.NumElements).saturating_mul(element);
+        if read_len > 0
+            && read_addr.is_multiple_of(4)
+            && crate::regions::in_taken(read_addr as usize, read_len as usize)
+            && let Some(shadow) = crate::shadow::try_found(read_addr, read_len.min(16))?
+        {
+            let avail = read_len.min(shadow.left(read_addr));
+            let mut taken_desc = desc;
+            if raw || structured {
+                taken_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                taken_desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (avail / 4).clamp(1, u64::from(u32::MAX)) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                };
+            } else {
+                taken_desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (avail / element).clamp(1, u64::from(u32::MAX)) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                };
+            }
+            let Some((on_grid, shift, shape)) = buffer_srv_on(&shadow, read_addr, avail, taken_desc, at) else {
+                return Ok(None);
+            };
+            let kept = on_grid.unwrap_or_else(|| shadow.buffer.clone());
+            return Ok(Some((Some(kept), shift, shape, Some((shadow, read_addr, avail)))));
+        }
+    }
     let Some(shadow) = crate::shadow::try_found(address, len)? else {
         null_buffer(buffer_null::NO_COPY);
         return Ok(None);
@@ -3679,7 +3806,8 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
         Ok(len)
             if len > 0
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
-                && crate::heapfeed::holds(read, bytes) =>
+                && crate::heapfeed::holds(read, bytes)
+                && !crate::regions::in_taken(read as usize, len as usize) =>
         {
             Ok((read, len))
         }
@@ -5460,5 +5588,75 @@ mod tests {
         // Second removal is a no-op.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
         assert!(changed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn untyped_buffer_srv_range_classifies_raw_structured_and_typed() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // BUFFER
+        resource[4] = 4096;
+
+        let make_desc = |format: i32, first: u64, num: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS, base: u64| {
+            let host = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(format),
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: num,
+                        StructureByteStride: stride,
+                        Flags: flags,
+                    },
+                },
+            };
+            let mut desc = [0u32; 16];
+            // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` is 40 bytes (10 u32s).
+            let words: [u32; 10] = unsafe { std::mem::transmute(host) };
+            desc[..10].copy_from_slice(&words);
+            desc[10] = base as u32;
+            desc[11] = (base >> 32) as u32;
+            desc
+        };
+
+        // Raw buffer SRV: R32_TYPELESS + RAW flag
+        let raw_view = View::Placed(
+            false,
+            resource,
+            make_desc(DXGI_FORMAT_R32_TYPELESS.0, 4, 64, 0, D3D12_BUFFER_SRV_FLAG_RAW, 0x1_0000),
+        );
+        assert_eq!(super::untyped_buffer_srv_range(&raw_view), Some((0x1_0010, 256)));
+
+        // Structured buffer SRV: UNKNOWN + stride > 0
+        let struct_view = View::Placed(
+            false,
+            resource,
+            make_desc(DXGI_FORMAT_UNKNOWN.0, 2, 10, 32, D3D12_BUFFER_SRV_FLAG_NONE, 0x2_0000),
+        );
+        assert_eq!(super::untyped_buffer_srv_range(&struct_view), Some((0x2_0040, 320)));
+
+        // Typed buffer SRV: R32G32B32A32_FLOAT -> must NOT match
+        let typed_view = View::Placed(
+            false,
+            resource,
+            make_desc(DXGI_FORMAT_R32G32B32A32_FLOAT.0, 0, 16, 0, D3D12_BUFFER_SRV_FLAG_NONE, 0x3_0000),
+        );
+        assert_eq!(super::untyped_buffer_srv_range(&typed_view), None);
+
+        // UAV (unordered = true) -> must NOT match
+        let uav_view = View::Placed(
+            true,
+            resource,
+            make_desc(DXGI_FORMAT_R32_TYPELESS.0, 0, 64, 0, D3D12_BUFFER_SRV_FLAG_RAW, 0x4_0000),
+        );
+        assert_eq!(super::untyped_buffer_srv_range(&uav_view), None);
+
+        // Non-4-byte-aligned address -> must NOT match
+        let unaligned = View::Placed(
+            false,
+            resource,
+            make_desc(DXGI_FORMAT_R32_TYPELESS.0, 0, 64, 0, D3D12_BUFFER_SRV_FLAG_RAW, 0x1_0002),
+        );
+        assert_eq!(super::untyped_buffer_srv_range(&unaligned), None);
     }
 }
