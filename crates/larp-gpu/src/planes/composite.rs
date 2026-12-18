@@ -42,6 +42,7 @@ impl Composite {
         back: &ID3D12Resource,
         size: [u32; 2],
         table: D3D12_GPU_DESCRIPTOR_HANDLE,
+        sampled_hud: bool,
     ) {
         draw(
             &self.pass,
@@ -51,7 +52,8 @@ impl Composite {
             size,
             &self.pipeline,
             table,
-            false,
+            !sampled_hud,
+            sampled_hud,
         );
     }
 }

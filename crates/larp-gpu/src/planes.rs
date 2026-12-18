@@ -53,28 +53,37 @@ float3 linear_to_pq(float3 nits) {
     float3 pq = pow(max((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 1e-7), 78.84375);
     return (y > 0.0) ? pq : 0.0;
 }
+float4 sdr_ui_to_pq(float4 col) {
+    float alpha = saturate(col.a);
+    float3 straight = saturate(col.rgb / max(alpha, 1e-4));
+    float3 lin709 = (straight > 0.0) ? pow(max(straight, 1e-7), 2.2) : 0.0;
+    float3 lin2020 = float3(
+        0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+        0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+        0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+    );
+    float white = (paper_white_nits > 1.0 && paper_white_nits <= 10000.0) ? paper_white_nits : 150.0;
+    col.rgb = linear_to_pq(lin2020 * white) * alpha;
+    col.a = alpha;
+    return col;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float alpha = saturate(col.a);
-        float3 straight = saturate(col.rgb / max(alpha, 1e-4));
-        float3 lin709 = (straight > 0.0) ? pow(max(straight, 1e-7), 2.2) : 0.0;
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        float white = (paper_white_nits > 1.0 && paper_white_nits <= 10000.0) ? paper_white_nits : 150.0;
-        col.rgb = linear_to_pq(lin2020 * white) * alpha;
-        col.a = alpha;
+        col = sdr_ui_to_pq(col);
     }
     return col;
 }
 Texture2D<float4> scene : register(t1);
 float4 composite(Corner c) : SV_Target {
-    float4 hud = plane.Sample(stretch, c.uv);
-    float4 background = scene.Load(int3(int2(c.at.xy), 0));
+    int3 at = int3(int2(c.at.xy), 0);
+    // flags & 4: HUD was pre-sampled to exact output resolution (and PQ-converted in HDR10).
+    float4 hud = ((flags & 4u) != 0u) ? plane.Load(at) : plane.Sample(stretch, c.uv);
+    if ((flags & 2u) != 0u) {
+        hud = sdr_ui_to_pq(hud);
+    }
+    float4 background = scene.Load(at);
     return hud + background * (1.0 - hud.a);
 }
 "#;
@@ -272,7 +281,9 @@ impl HudSample {
     ) {
         let slot = self.pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
         let gpu = write_view(self.pass, &host.device, slot, source, self.format);
-        draw(self.pass, host, list, target, size, &self.pipeline, gpu, false);
+        // When HDR10 is active, bake the SDR UI -> PQ conversion once here so
+        // both 2x FG presents can read the 1080p PQ HUD without running pow().
+        draw(self.pass, host, list, target, size, &self.pipeline, gpu, true, false);
     }
 }
 
@@ -292,11 +303,28 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_with_hdr(host, list, back, size, format, plane, viewed, blend, blend)
+}
+
+/// Same as [`record`], with explicit control over whether SDR-to-PQ conversion
+/// runs when HDR10 is active (false when the HUD plane was already PQ-converted
+/// by [`HudSample`]).
+pub(crate) fn record_with_hdr(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    hdr_ui: bool,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let gpu = write_view(pass, &host.device, slot, plane, viewed);
-    draw(pass, host, list, back, size, &pipeline, gpu, blend);
+    draw(pass, host, list, back, size, &pipeline, gpu, hdr_ui, false);
     true
 }
 
@@ -333,7 +361,8 @@ fn draw(
     size: [u32; 2],
     pipeline: &ID3D12PipelineState,
     gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
-    blend: bool,
+    hdr_ui: bool,
+    load_hud: bool,
 ) {
     let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list. The shared pass lives for the process and
@@ -344,8 +373,18 @@ fn draw(
         list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let mut flags: u32 = if hdr && hdr_ui { 2 } else if hdr { 1 } else { 0 };
+        if load_hud {
+            flags |= 4;
+        }
+        let pw = crate::hdr::paper_white();
+        let constants = [pw.to_bits(), flags];
+        if hdr && hdr_ui {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                tracing::info!(paper_white = pw, flags, c0 = format_args!("{:#x}", constants[0]), "planes::draw: HDR10 UI blend constants");
+            }
+        }
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
