@@ -77,6 +77,8 @@ mod metalfx;
 mod pacing;
 mod progress;
 #[cfg(test)]
+mod metalfx_test;
+#[cfg(test)]
 mod present_test;
 use larp_core::host::on_macos;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};

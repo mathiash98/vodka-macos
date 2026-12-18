@@ -253,6 +253,38 @@ picture is presented on that frame. Use
 saying the interpolator was created is insufficient to verify output.
 Check the generated present counter and the active generator.
 
+D3DMetal 4.0b3 and 4.0b4 answer every frame generation evaluation with
+0xbad00000 unless `DLSSG.OutputReal` names a texture. Their
+`ngx::FrameGenerator::Evaluate` requires Metal textures for Backbuffer,
+MVecs, Depth, OutputInterpolated and OutputReal before it encodes
+anything, so the interpolator is created and every evaluation then fails.
+Set `LARP_METALFX_FG_OUTPUT_REAL=1` to pass a texture of the picture's
+size and format. The first evaluation logs every input's size, format and
+state. In the title, Series S at 1120×624 to 1080p with Metal 3 and
+hardware RT then generated a frame for each real frame without MVFG for
+over six minutes. One earlier run stopped with a relay card wait after
+about 100 s, in a submission of the title's own compute lists. On the
+same M4 Pro, queue 0 waits also stopped runs with MVFG, with
+`D3DM_ENABLE_METALFX=0` and with D3DMetal 4.0b4, so this variable is not
+their only cause. Whether it contributes is unknown. A 24-minute Series S
+run with this variable, FSR 4 upscaling and `LARP_RT_MISS=faulting` had no
+GPU error or MVFG fallback. A later run with MetalFX upscaling stopped
+after 15 minutes while loading a save, with copy and tile fences pending
+and no Metal error. The earlier sessions ran at about 6 FPS with either
+generator, so they say nothing about speed. The variable stays off by
+default. The title with 4.0b4 and this variable is untested.
+The isolated check below compares both maps and times 40 evaluations.
+MetalFX took about 3 ms per evaluation there.
+
+```sh
+D3DM_MTL4=0 VODKA_TEST_NGX=1 tools/macos/test-wine.sh -p larp-gpu --lib -- dlssfg::metalfx_test --include-ignored --test-threads=1 --nocapture
+```
+
+`VODKA_TEST_NGX=1` places the NGX marker files beside the staged test
+executable. Set `WINE` to the CrossOver root that `setup.py` prepares under
+`~/.cache/vodka-macos/cx-*`. The CrossOver bundle's own root resolves its
+older D3DMetal, which has no enhanced barriers.
+
 The presenter retains the scene and HUD until the GPU finishes their copies.
 The first successful interpolation logs the backend and whether composition
 shared the interpolation command list. `LARP_MACOS_INLINE_FG=1` opts in to

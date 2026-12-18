@@ -4,17 +4,51 @@
 use super::{Inputs, Pictures, View, single};
 use crate::dlss::{Map, Params, succeeded};
 use std::ffi::c_void;
-use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+
+/// Tests only: evaluate without `DLSSG.OutputReal`, as before the fix, to
+/// reproduce D3DMetal's refusal. Tests pass it otherwise.
+#[cfg(test)]
+pub(super) static OMIT_REAL: AtomicBool = AtomicBool::new(false);
+
+/// Whether evaluations name `DLSSG.OutputReal`. D3DMetal 4.0b3 refuses every
+/// evaluation without it (0xbad00000) and VODKA then falls back to MVFG.
+/// With it, MetalFX generated a frame for each real frame in the title
+/// (Series S, 1120x624 to 1080p, Metal 3, hardware RT) for over six
+/// minutes, but one earlier run lost the GPU after about 100 s. Opt in with
+/// `LARP_METALFX_FG_OUTPUT_REAL=1` until longer runs settle that.
+fn output_real() -> bool {
+    #[cfg(test)]
+    return !OMIT_REAL.load(Relaxed);
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_METALFX_FG_OUTPUT_REAL").as_deref() == Ok("1"))
+    }
+}
 
 /// NGX's feature and the map it is evaluated with.
 pub(super) struct NgxFeature {
     pub(super) cleanup: std::sync::Mutex<crate::fgfix::State>,
     handle: usize,
     params: usize,
+    /// `DLSSG.OutputReal`. D3DMetal's bridge (4.0b3,
+    /// `ngx::FrameGenerator::Evaluate`) needs a Metal texture behind each of
+    /// Backbuffer, MVecs, Depth, OutputInterpolated and OutputReal, and
+    /// answers 0xbad00000 before it encodes anything when one is missing.
+    /// The bridge writes the real picture here. The presenter still shows
+    /// its own kept copy, so this texture only has to exist. It stays in
+    /// the unordered-access state for its whole life and is dropped after
+    /// the feature is released.
+    real: ID3D12Resource,
 }
 
 impl Drop for NgxFeature {
@@ -47,6 +81,26 @@ pub(super) fn make_ngx(
     render: [u32; 2],
 ) -> Option<NgxFeature> {
     let ngx = crate::dlss::ngx()?;
+    let Some(real) = super::texture(
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(picture.0),
+            Height: picture.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(picture.2),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ) else {
+        tracing::error!(
+            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+            "MetalFX frame generation: no texture for the real picture (DLSSG.OutputReal)"
+        );
+        return None;
+    };
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -91,12 +145,72 @@ pub(super) fn make_ngx(
         );
         return None;
     }
-    tracing::info!(?picture, ?render, "MetalFX 2x interpolator created");
+    tracing::info!(
+        ?picture,
+        ?render,
+        output_real = output_real(),
+        "MetalFX 2x interpolator created (output_real: DLSSG.OutputReal named, LARP_METALFX_FG_OUTPUT_REAL=1)"
+    );
     Some(NgxFeature {
         cleanup: Default::default(),
         handle: handle as usize,
         params: params as usize,
+        real,
     })
+}
+
+/// Width, height and format of a texture, for the log.
+fn shape(texture: &ID3D12Resource) -> String {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    format!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0)
+}
+
+/// What an evaluation is given, for the log: each texture's size and
+/// format, the state it is in when the list reaches the evaluation, and
+/// the parts and flags the map names.
+fn evaluation_inputs(
+    feature: &NgxFeature,
+    pictures: &Pictures,
+    inputs: &Inputs,
+    vectors: &ID3D12Resource,
+    hdr: bool,
+    reset: bool,
+    history: bool,
+    real: bool,
+) -> String {
+    format!(
+        "Backbuffer {} (non-pixel-shader read); MVecs {} (non-pixel-shader read{}), used {}x{} scale {} {}; \
+         Depth {} (non-pixel-shader read), used {}x{}; OutputInterpolated {} (unordered access); \
+         OutputReal {}; created for {}x{} format {} from {}x{}; HDR {hdr}; reset {reset}; \
+         earlier camera {history}; depth inverted {}; vectors jittered {}, at output {}; jitter {} {}",
+        shape(&pictures.kept),
+        shape(vectors),
+        if std::ptr::eq(vectors, &inputs.copies.vectors) { "" } else { ", repaired" },
+        inputs.vectors_size[0],
+        inputs.vectors_size[1],
+        inputs.vectors_scale[0],
+        inputs.vectors_scale[1],
+        shape(&inputs.copies.depth),
+        inputs.render[0],
+        inputs.render[1],
+        shape(&pictures.generated[0]),
+        if real {
+            format!("{} (unordered access)", shape(&feature.real))
+        } else {
+            "none: D3DMetal 4.0b3 refuses evaluations without it (LARP_METALFX_FG_OUTPUT_REAL=1 names it)".to_owned()
+        },
+        pictures.made_for.0,
+        pictures.made_for.1,
+        pictures.made_for.2,
+        inputs.render[0],
+        inputs.render[1],
+        inputs.depth_inverted,
+        inputs.vectors_jittered,
+        inputs.vectors_at_output,
+        inputs.jitter[0],
+        inputs.jitter[1],
+    )
 }
 
 pub(super) fn interpolate(
@@ -153,7 +267,8 @@ pub(super) fn interpolate(
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
     map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
     map.set_resource(c"DLSSG.OutputInterpolated", pictures.generated[0].as_raw());
-    map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
+    let real = output_real();
+    map.set_resource(c"DLSSG.OutputReal", if real { feature.real.as_raw() } else { std::ptr::null_mut() });
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", 1);
     map.set_u32(c"DLSSG.MultiFrameIndex", 1);
@@ -208,10 +323,8 @@ pub(super) fn interpolate(
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(
-        c"DLSSG.ColorBuffersHDR",
-        u32::from(pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0),
-    );
+    let hdr = pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0;
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(reset));
@@ -248,9 +361,21 @@ pub(super) fn interpolate(
             std::ptr::null(),
         )
     };
+    static FIRST: AtomicBool = AtomicBool::new(true);
     if succeeded(result) {
+        if FIRST.swap(false, Relaxed) {
+            tracing::info!(
+                result = format_args!("{result:#x}"),
+                inputs = %evaluation_inputs(feature, pictures, inputs, vectors, hdr, reset, previous.is_some(), real),
+                "MetalFX frame generation: first evaluation accepted"
+            );
+        }
         Ok(())
     } else {
-        Err(format!("MetalFX evaluation failed ({result:#x})"))
+        FIRST.store(false, Relaxed);
+        Err(format!(
+            "MetalFX evaluation failed ({result:#x}); {}",
+            evaluation_inputs(feature, pictures, inputs, vectors, hdr, reset, previous.is_some(), real)
+        ))
     }
 }

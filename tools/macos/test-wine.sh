@@ -9,7 +9,7 @@ mkdir -p "$(dirname "$WINEPREFIX")"
 # Cargo splits runner strings on spaces, including those in a CrossOver path.
 stage="$(mktemp -d /tmp/vodka-wine.XXXXXX)"
 runner="$stage/run"
-trap 'rm -f "$runner" "$stage/d3dcompiler_47.dll" "$stage/test.exe"; rmdir "$stage"' EXIT
+trap 'rm -f "$runner" "$stage/d3dcompiler_47.dll" "$stage/test.exe" "$stage/.staged" "$stage/nvngx_dlss.dll" "$stage/nvngx_dlssg.dll"; rmdir "$stage"' EXIT
 # Native FXC resolves beside the executable. Keep both files out of the
 # shared Cargo output directory and use the launcher's verified compiler.
 if [ "${VODKA_TEST_FXC:-0}" = 1 ]; then
@@ -17,11 +17,18 @@ if [ "${VODKA_TEST_FXC:-0}" = 1 ]; then
     cp "$fxc" "$stage/d3dcompiler_47.dll"
     export WINEDLLOVERRIDES="d3dcompiler_47=n,b;$WINEDLLOVERRIDES"
 fi
+# MetalFX through D3DMetal's NGX bridge: the bridge looks for these names
+# beside the executable, so run a staged copy (see vodka_ngx_markers).
+if [ "${VODKA_TEST_NGX:-0}" = 1 ]; then
+    vodka_ngx_markers "$stage"
+    : > "$stage/.staged"
+    export D3DM_ENABLE_METALFX=1 WINEDLLOVERRIDES="nvngx=b;$WINEDLLOVERRIDES"
+fi
 cat > "$runner" <<'RUNNER'
 #!/bin/sh
 set -eu
 stage="$(dirname "$0")"
-if [ -f "$stage/d3dcompiler_47.dll" ]; then
+if [ -f "$stage/d3dcompiler_47.dll" ] || [ -f "$stage/.staged" ]; then
     cp "$1" "$stage/test.exe"
     shift
     set -- "$stage/test.exe" "$@"
