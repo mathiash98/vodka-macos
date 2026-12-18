@@ -37,6 +37,16 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+/// Burley SSS resolve passes whose `v_cmp_eq_f32` zero fallback guards
+/// `v_rcp_f32(sum_w)` against RDNA2 FTZ subnormal weight sums on Metal.
+const METAL_FTZ_ZERO_CMP_HASHES: &[u64] = &[
+    0x0606_143b_82b9_8517,
+    0x3fda_1840_1a28_1695,
+    0x7146_7c35_bb72_1a24,
+    0xe070_816c_3b88_9df0,
+    0xeb05_09de_8210_a2ee,
+];
+
 fn water_ray_accepted(s: &mut Shader, c: usize, id: V) -> V {
     let mask = s.m.i32(super::by_hash::WATER_REJECT_BIT);
     let rejected = s.m.bin(c, Bin::And, id, mask);
@@ -15683,6 +15693,32 @@ impl<'a> Lower<'a> {
                     let lt = self.s.m.cmp(c, pred::OLT, a, b);
                     let gt = self.s.m.cmp(c, pred::OGT, a, b);
                     self.s.m.bin(c, Bin::Or, lt, gt)
+                } else if ty == "f32"
+                    && op == "eq"
+                    && super::host_metal()
+                    && METAL_FTZ_ZERO_CMP_HASHES.contains(&super::by_hash::current_hash())
+                    && let Some(other) = if self.s.m.float_k(a) == Some(0.0) {
+                        Some(b)
+                    } else if self.s.m.float_k(b) == Some(0.0) {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                {
+                    // Console RDNA2 (MODE.fp_denorm_32 = 0) and Windows D3D12
+                    // drivers flush f32 subnormals to zero in `v_cmp_eq_f32`.
+                    // Apple Silicon / Metal preserves subnormals, so a
+                    // subnormal Burley SSS weight sum in (0, 2^-128] misses
+                    // the `sum_w == 0` fallback while `v_rcp_f32(sum_w)`
+                    // overflows to +inf, producing bright blue/cyan dots on
+                    // skin. Checking `(|bits| < 0x0080_0000)` matches ±0.0
+                    // and all ±subnormals while staying false for normals,
+                    // ±inf and NaN.
+                    let bits = self.as_int(other);
+                    let mask = self.s.m.i32(0x7fff_ffff);
+                    let mag = self.s.m.bin(c, Bin::And, bits, mask);
+                    let min_normal = self.s.m.i32(0x0080_0000);
+                    self.s.m.cmp(c, pred::IULT, mag, min_normal)
                 } else {
                     let p = match op {
                         "lt" => pred::OLT,
@@ -19790,6 +19826,71 @@ pub(super) mod int_image_load_tests {
         let names = emit();
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn metal_sss_zero_cmp_flushes_subnormals() {
+        // As the Burley SSS resolve passes: `v_rcp_f32` guarded by
+        // `v_cmp_eq_f32 vcc, 0, v5` + `v_cndmask_b32`. On Metal, f32
+        // subnormals are preserved unless compared as `|bits| < 0x0080_0000`.
+        const CHILD: &str = "VODKA_TEST_METAL_SSS_FTZ";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
+            return;
+        }
+        // v_rcp_f32 v6, v5; v_cmp_eq_f32 vcc, 0, v5; v_cndmask_b32 v0, v6, 1.0, vcc
+        let v_rcp_f32_v6_v5 = vop1(0x02a, 6, 256 + 5);
+        let v_cmp_eq_f32_vcc_0_v5 = 0x7C00_0000 | (0x02 << 17) | (5 << 9) | 128;
+        let v_cndmask_v0_v6_1_vcc = vop2(0x01, 0, 242, 256 + 6);
+        let emit_preds_and_consts = || {
+            let dxil = emit_image_load_cs(&[
+                v_rcp_f32_v6_v5,
+                v_cmp_eq_f32_vcc_0_v5,
+                v_cndmask_v0_v6_1_vcc,
+            ]);
+            let mut preds = Vec::new();
+            let mut int_consts = Vec::new();
+            dxil_records(&dxil, |block, code, ops| match (block, code) {
+                (11, 4) => {
+                    let mag = (ops[0] >> 1) as u32;
+                    let v = if ops[0] & 1 != 0 { mag.wrapping_neg() } else { mag };
+                    int_consts.push(v);
+                }
+                (12, 28) => preds.push(ops[2]),
+                _ => {}
+            });
+            (preds, int_consts)
+        };
+        // Non-Metal keeps plain `fcmp oeq` even for a Burley SSS hash.
+        {
+            let _guard = super::super::by_hash::enter_hash(super::METAL_FTZ_ZERO_CMP_HASHES[0]);
+            let (preds, int_consts) = emit_preds_and_consts();
+            assert!(preds.contains(&(super::pred::OEQ as u64)), "{preds:?}");
+            assert!(!int_consts.contains(&0x0080_0000), "{int_consts:?}");
+        }
+        super::super::set_host_metal(true);
+        // Unrelated hashes stay on plain `fcmp oeq` even on Metal.
+        {
+            let _other = super::super::by_hash::enter_hash(1);
+            let (preds, int_consts) = emit_preds_and_consts();
+            assert!(preds.contains(&(super::pred::OEQ as u64)), "{preds:?}");
+            assert!(!int_consts.contains(&0x0080_0000), "{int_consts:?}");
+        }
+        // Every affected Burley SSS hash flushes subnormals on Metal.
+        for &hash in super::METAL_FTZ_ZERO_CMP_HASHES {
+            let _guard = super::super::by_hash::enter_hash(hash);
+            let (preds, int_consts) = emit_preds_and_consts();
+            assert!(preds.contains(&(super::pred::IULT as u64)), "{hash:#018x}: {preds:?}");
+            assert!(!preds.contains(&(super::pred::OEQ as u64)), "{hash:#018x}: {preds:?}");
+            assert!(int_consts.contains(&0x7fff_ffff), "{hash:#018x}: {int_consts:?}");
+            assert!(int_consts.contains(&0x0080_0000), "{hash:#018x}: {int_consts:?}");
+        }
     }
 
     #[test]
