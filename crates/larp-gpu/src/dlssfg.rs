@@ -1276,11 +1276,11 @@ impl Pictures {
         // and textures of ours in their states of rest.
         unsafe {
             if let Some(composite) = &self.composite
-                && whole && format.0 == self.made_for.2 && !crate::hdr::hdr_active()
+                && whole && format.0 == self.made_for.2
                 && let Some(table) = composite.table(source)
             {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                composite.record(host, list, back, size, table);
+                composite.record(host, list, back, size, table, self.sampled_hud.is_some());
             } else {
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1291,8 +1291,9 @@ impl Pictures {
                     if !whole {
                         crate::planes::record(host, list, back, size, format, source, DXGI_FORMAT(self.made_for.2), false);
                     }
+                    let convert_hdr_ui = self.sampled_hud.is_none();
                     for (plane, viewed) in &self.over {
-                        crate::planes::record(host, list, back, size, format, plane, *viewed, true);
+                        crate::planes::record_with_hdr(host, list, back, size, format, plane, *viewed, true, convert_hdr_ui);
                     }
                 }
             }
@@ -1812,8 +1813,9 @@ impl Presenting {
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        let compatible = can_composite(format, count, over.len(), crate::hdr::hdr_active());
-        let sample_format = if compatible { hud_sample_format(size, &over_descs[0], over[0].1) } else { None };
+        let hdr = crate::hdr::hdr_active();
+        let compatible = can_composite(format, count, over.len(), hdr);
+        let sample_format = if compatible { hud_sample_format(size, &over_descs[0], over[0].1, hdr) } else { None };
         if let Some(p) = self.pictures.as_ref().filter(|p| {
             p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
                 && if p.sampled_hud.is_some() {
@@ -1894,10 +1896,11 @@ impl Presenting {
 // The 3:1 sample lands on one RGBA8 texel. At 2:1 save the full
 // filtered value so the translucent HUD is rounded only after blending.
 // Both 1080p RGBA32F and 4K RGBA8 occupy 32 bits per source texel.
-fn hud_sample_format(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+fn hud_sample_format(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT, hdr: bool) -> Option<DXGI_FORMAT> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
     };
     if (hud.Width, hud.Height) != (3840, 2160)
         || hud.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -1908,6 +1911,9 @@ fn hud_sample_format(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FOR
     {
         return None;
     }
+    if hdr {
+        return matches!(size, [1280, 720] | [1920, 1080]).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
     match size {
         [1280, 720] => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
         [1920, 1080] => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
@@ -1915,10 +1921,12 @@ fn hud_sample_format(size: [u32; 2], hud: &D3D12_RESOURCE_DESC, viewed: DXGI_FOR
     }
 }
 
-// Preserve HDR's conversion pass.
 fn can_composite(format: DXGI_FORMAT, generated: usize, overlays: usize, hdr: bool) -> bool {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-    format == DXGI_FORMAT_R8G8B8A8_UNORM && generated == 1 && overlays == 1 && !hdr
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    let expected = if hdr { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+    format == expected && generated == 1 && overlays == 1
 }
 
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: bool) -> Option<Feature> {

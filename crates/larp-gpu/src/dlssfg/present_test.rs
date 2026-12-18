@@ -15,26 +15,34 @@ fn only_sample_exact_shader_readable_hud() {
         ..Default::default()
     };
     let size = [1280, 720];
-    assert_eq!(hud_sample_format(size, &plane, rgba), Some(rgba));
+    assert_eq!(hud_sample_format(size, &plane, rgba, false), Some(rgba));
     let float = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
-    assert_eq!(hud_sample_format([1920, 1080], &plane, rgba), Some(float));
-    assert!(hud_sample_format([2560, 1440], &plane, rgba).is_none());
-    assert!(hud_sample_format(size, &plane, DXGI_FORMAT::default()).is_none());
+    let half = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    assert_eq!(hud_sample_format([1920, 1080], &plane, rgba, false), Some(float));
+    assert_eq!(hud_sample_format([1920, 1080], &plane, rgba, true), Some(half));
+    assert_eq!(hud_sample_format(size, &plane, rgba, true), Some(half));
+    assert!(hud_sample_format([2560, 1440], &plane, rgba, false).is_none());
+    assert!(hud_sample_format([2560, 1440], &plane, rgba, true).is_none());
+    assert!(hud_sample_format(size, &plane, DXGI_FORMAT::default(), false).is_none());
     plane.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-    assert!(hud_sample_format(size, &plane, rgba).is_none());
+    assert!(hud_sample_format(size, &plane, rgba, false).is_none());
     plane.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     plane.Height = 2400;
-    assert!(hud_sample_format(size, &plane, rgba).is_none());
+    assert!(hud_sample_format(size, &plane, rgba, false).is_none());
 }
 
 #[test]
-fn composite_only_with_one_sdr_pair_and_hud() {
+fn composite_only_with_one_sdr_or_hdr10_pair_and_hud() {
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let hdr10 = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
     assert!(can_composite(rgba, 1, 1, false));
+    assert!(can_composite(hdr10, 1, 1, true));
     for (generated, overlays) in [(0, 1), (2, 1), (1, 0), (1, 2)] {
         assert!(!can_composite(rgba, generated, overlays, false));
+        assert!(!can_composite(hdr10, generated, overlays, true));
     }
     assert!(!can_composite(rgba, 1, 1, true));
+    assert!(!can_composite(hdr10, 1, 1, false));
     assert!(!can_composite(DXGI_FORMAT::default(), 1, 1, false));
 }
 
@@ -185,7 +193,7 @@ fn compare_pair([width, height]: [u32; 2], compact: bool, full_pattern: bool) {
         over_for: vec![(3840, 2160, format.0)],
     };
     let original = compact.then(|| texture(&hud, D3D12_RESOURCE_STATE_COPY_DEST).unwrap());
-    let output = hud_sample_format([width, height], &hud, format).unwrap();
+    let output = hud_sample_format([width, height], &hud, format, false).unwrap();
     let mut scaled = compact.then(|| (texture(&D3D12_RESOURCE_DESC { Format: output, ..back }, OVER_REST).unwrap(), output));
     let mut sample = compact.then(|| crate::planes::HudSample::new(device, format, output).unwrap());
     if compact {
