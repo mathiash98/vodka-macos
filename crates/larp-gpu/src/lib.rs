@@ -60,6 +60,7 @@ mod mvfg;
 mod fgfix;
 pub mod framewarp;
 pub mod rr;
+pub(crate) mod anisotropy;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
