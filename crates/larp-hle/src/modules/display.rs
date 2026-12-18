@@ -186,14 +186,14 @@ fn screenshot_with(
         Ok(value) => put(result, value),
         Err(e) => {
             static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the data directory and try again in photo mode (said once)"));
+            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the photo folder and try again in photo mode (said once)"));
             E_FAIL
         }
     }
 }
 
 fn save_screenshot() -> Screenshot {
-    let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
+    let folder = super::photo_folder::photo_folder()?;
     let (id, png) = larp_gpu::capture::photo::capture_png()?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -204,7 +204,7 @@ fn save_screenshot() -> Screenshot {
     let path = folder.join(format!("{local_id}.png"));
     larp_core::policy::ensure_outside_repo(&path)?;
     write_new(&path, |file| file.write_all(&png))?;
-    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    tracing::info!(path = %path.display(), "screenshot: saved PNG");
     Ok(result)
 }
 

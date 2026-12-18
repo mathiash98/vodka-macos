@@ -62,7 +62,8 @@ const RECORD: usize = 32;
 const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
-    "LARP_DATA_DIR",
+    "LARP_DATA_DIR", "LARP_PHOTO_DIR",
+    "LARP_PHOTO_DIR",
     "LARP_LOADED_DETILE",
     "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",

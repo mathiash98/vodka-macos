@@ -13,6 +13,14 @@ windows() { printf 'Z:%s' "$1" | tr / '\134'; }
 mkdir -p "$LARP_MACOS_HOME/cache/d3dmetal-$metal_version/pipelines" "$LARP_MACOS_HOME/data"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(windows "$LARP_MACOS_HOME/cache/d3dmetal-$metal_version")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(windows "$LARP_MACOS_HOME/data")}"
+if [ -n "${LARP_PHOTO_DIR:-}" ]; then
+    case "$LARP_PHOTO_DIR" in
+        /*)
+            mkdir -p "$LARP_PHOTO_DIR"
+            export LARP_PHOTO_DIR="$(windows "$LARP_PHOTO_DIR")"
+            ;;
+    esac
+fi
 export LARP_SHADER_REPLACE="${LARP_SHADER_REPLACE:-$(windows "$ROOT/target/shader-replace")}"
 
 if [ "${1:-}" = run ]; then
