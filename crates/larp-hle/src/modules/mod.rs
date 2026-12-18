@@ -20,6 +20,7 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
+mod photo_folder;
 pub mod placement;
 pub mod speech;
 pub mod storage;
