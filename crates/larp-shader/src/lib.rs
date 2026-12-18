@@ -73,6 +73,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
+        include_str!("emit/atomics.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/link.rs"),
         include_str!("emit/mesh_link.rs"),

@@ -30,6 +30,8 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+#[path = "atomics.rs"]
+mod atomics;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -16213,7 +16215,6 @@ impl<'a> Lower<'a> {
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
             let (ty, component) = if wide {
-                self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
             } else {
                 (self.s.t.i32, 0x105)
@@ -16229,6 +16230,31 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
+            if wide && super::atomic_locks() {
+                // A globally coherent uint2 view preserves both halves. Do not
+                // advertise either native 64-bit atomic capability to Metal.
+                let h = self.handle(site, src, false, (kind | 0x5000, 0x205))?;
+                let comparand = compare.then(|| self.join64(vals[2], vals[3]));
+                let at = self.begin_guarded(guard);
+                let mut locks = atomics::Emitter {
+                    s: &mut self.s,
+                    stage: self.x.native.stage,
+                    cur: self.cur,
+                };
+                let (lo, hi) = locks.locked_atomic64(h, &cs, coords, op, value, comparand, cache.glc);
+                self.cur = locks.cur;
+                if cache.glc {
+                    let old = self.end_guarded(at, &[(lo, vals[0]), (hi, vals[1])]);
+                    self.write(inst, Reg::V(reg), old[0], None);
+                    self.write(inst, Reg::V(reg + 1), old[1], None);
+                } else {
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
+            if wide {
+                self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
+            }
             let h = self.handle(site, src, false, (kind | 0x1000, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {

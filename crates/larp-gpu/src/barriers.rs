@@ -1750,7 +1750,7 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
-pub(crate) fn after_histogram_clear(list: &HostList) {
+pub(crate) fn after_compute_write(list: &HostList) {
     let global = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
     record(&list.list7, &[global], &[]);
 }

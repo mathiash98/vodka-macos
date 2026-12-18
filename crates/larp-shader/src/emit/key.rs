@@ -32,6 +32,7 @@ pub fn manifest() -> Option<&'static Manifest> {
 }
 
 pub const LATER_SWITCHES: &[&str] = &[
+    "LARP_ATOMIC_LOCKS",
     "LARP_HOST_FLOAT",
     "LARP_AMD_FAST_FP",
     "LARP_KILLS_GO_ON",

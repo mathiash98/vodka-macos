@@ -68,7 +68,10 @@
 //!
 //! * **Texture atomics** use a scalar integer UAV. The host binds R32_UINT
 //!   for 32-bit operations and R32G32_UINT for 64-bit operations. The latter
-//!   require SM 6.6 atomic support on typed and descriptor-heap resources.
+//!   require SM 6.6 atomic support on typed and descriptor-heap resources
+//!   unless [`atomic_locks`] is enabled. That path uses a coherent uint2
+//!   image and a zeroed raw UAV at `u255`, space 1. Allocate one dword
+//!   per lock and one extra dword for the count of timed-out attempts.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -161,6 +164,7 @@ pub use shader::{
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
 };
+pub use shader::{ATOMIC_LOCKS, ATOMIC_LOCKS_GAVE_UP_AT, SLOT_ATOMIC_LOCKS};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
@@ -183,6 +187,13 @@ pub fn set_host_metal(on: bool) {
 /// Included in the shader and pipeline cache keys.
 pub fn host_metal() -> bool {
     HOST_METAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Use WinMac-style 32-bit lock words for wide image atomics on Metal.
+/// The host sets this switch before either shader preparation or play.
+pub fn atomic_locks() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_metal() && *ENABLED.get_or_init(|| std::env::var("LARP_ATOMIC_LOCKS").as_deref() == Ok("1"))
 }
 
 /// The loop limit without an override: 2^20.

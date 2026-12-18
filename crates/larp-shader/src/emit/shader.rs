@@ -239,6 +239,13 @@ pub fn mesh_report_slot() -> u32 {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+
+/// Raw globally coherent root UAV reserved for Metal's emulated image atomics.
+pub const SLOT_ATOMIC_LOCKS: u8 = 255;
+/// Number of 32-bit locks, indexed by a masked hash of the texel coordinates.
+pub const ATOMIC_LOCKS: u32 = 1 << 16;
+/// Byte offset of the timeout counter following the lock words.
+pub const ATOMIC_LOCKS_GAVE_UP_AT: u32 = ATOMIC_LOCKS * 4;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
@@ -836,7 +843,8 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        let coherent = if slot == SLOT_ATOMIC_LOCKS { 0x4000 } else { 0 };
+        let h = self.annotate(block, h, 11 | 0x1000 | coherent, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
@@ -1311,6 +1319,12 @@ impl Shader {
                 let first = list.len();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     let n = first + n;
+                    let coherent = if slot == SLOT_ATOMIC_LOCKS {
+                        let yes = self.m.bool(true);
+                        self.m.md_value(yes)
+                    } else {
+                        no
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -1319,7 +1333,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
