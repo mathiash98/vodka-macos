@@ -7143,6 +7143,13 @@ impl State {
                 );
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_ATOMIC_LOCKS {
+                    let Some(address) = crate::atomic_locks::address(list) else { return false };
+                    // SAFETY: the matching root parameter is a volatile raw UAV.
+                    // All lists retain the same device-lifetime lock table.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, address) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -7917,8 +7924,40 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        self.after_compute(list, p);
+    }
+
+    /// The title keeps its output in UAV layout between dispatch and barrier.
+    /// Only touch views the current compute program actually binds.
+    fn after_compute(&mut self, list: &HostList, p: &HostPipeline) {
         if crate::pipeline::orders_histogram(self.pipeline as This) {
-            crate::barriers::after_histogram_clear(list);
+            crate::barriers::after_compute_write(list);
+        }
+        let Some(role) = crate::pipeline::ambient_role(self.pipeline as This) else { return };
+        let Some(stage) = p.stages.first() else { return };
+        let image = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            stage.translated().used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else { return None };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            match (view, kind) {
+                (View::Unordered(r, ..), ResourceType::Uav) | (View::Shader(r, _), ResourceType::Srv) if r != 0 => Some(r),
+                _ => None,
+            }
+        };
+        let Some(output) = image(ResourceType::Uav, role.output()) else {
+            once!("ambient light: output table slot not found");
+            return;
+        };
+        let depth = match role {
+            crate::ambient::Role::Diffuse => image(ResourceType::Srv, crate::ambient::DEPTH),
+            crate::ambient::Role::Reflections => None,
+        };
+        if crate::ambient::record(list, role, output, depth) {
+            // The pass sets its own descriptor heap, compute root and pipeline.
+            self.after_foreign(list);
         }
     }
 
@@ -12552,9 +12591,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
-            if crate::pipeline::orders_histogram(self.pipeline as This) {
-                crate::barriers::after_histogram_clear(list);
-            }
+            self.after_compute(list, p);
         } else {
             inc_drawn();
         }

@@ -935,6 +935,11 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
     order_histogram: bool,
+    ambient: Option<crate::ambient::Role>,
+}
+
+pub(crate) fn ambient_role(this: This) -> Option<crate::ambient::Role> {
+    if this.is_null() { None } else { pipeline(this).ambient }
 }
 
 pub(crate) fn orders_histogram(this: This) -> bool {
@@ -1193,6 +1198,8 @@ fn hand_out(
         host,
         quad,
         builder,
+        ambient: shaders.iter().find(|s| s.stage == "compute")
+            .and_then(|s| crate::ambient::role(&s.container, &s.hash)),
         order_histogram: larp_core::host::on_macos()
             && shaders.iter().any(|s| s.stage == "compute" && clears_histogram(&s.container)),
         shaders,

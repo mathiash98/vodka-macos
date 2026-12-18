@@ -1402,6 +1402,7 @@ impl HostPipeline {
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::SLOT_ATOMIC_LOCKS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
