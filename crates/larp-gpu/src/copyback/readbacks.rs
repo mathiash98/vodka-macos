@@ -537,7 +537,35 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        if crate::barriers::barrier_prune_enabled() {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_UAV_BARRIER,
+            };
+            use windows::core::Interface;
+            let mut seen = Vec::with_capacity(copies.len());
+            let mut uavs = Vec::with_capacity(copies.len());
+            for c in copies {
+                let raw = c.shadow.buffer.as_raw();
+                if !seen.contains(&raw) {
+                    seen.push(raw);
+                    uavs.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                // SAFETY: borrows `c.shadow.buffer` for the barrier call only.
+                                pResource: std::mem::ManuallyDrop::new(std::mem::transmute_copy(&c.shadow.buffer)),
+                            }),
+                        },
+                    });
+                }
+            }
+            if !uavs.is_empty() {
+                list.ResourceBarrier(&uavs);
+            }
+        } else {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

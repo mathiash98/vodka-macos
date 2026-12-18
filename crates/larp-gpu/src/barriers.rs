@@ -107,6 +107,29 @@ const SYNC_RESOLVE: u32 = 0x400;
 const SYNC_CLEAR_UAV: u32 = 0x8000;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
+/// Every GPU stage that can legally touch a buffer resource (excludes
+/// graphics output stages: `SYNC_RENDER_TARGET`, `SYNC_DEPTH_STENCIL`,
+/// `SYNC_RESOLVE`). Used when narrowing `SYNC_ALL` on buffer barriers.
+const BUFFER_ALL_SYNC: u32 = SYNC_INDEX_INPUT
+    | SYNC_ALL_SHADING
+    | SYNC_COPY
+    | SYNC_CLEAR_UAV
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+/// Strictly read-only `D3D12_BARRIER_ACCESS` bits (no writes, no `COMMON`, no `NO_ACCESS`).
+const READ_ONLY_ACCESS: u32 = 0x1
+    | ACCESS_CONSTANT_BUFFER
+    | 0x4
+    | ACCESS_DEPTH_STENCIL_READ
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RESOLVE_SOURCE
+    | 0x1_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
@@ -1025,6 +1048,173 @@ fn barrier_merge_enabled() -> bool {
     *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
 }
 
+/// Opt-in TBDR barrier pruning & stage narrowing (`LARP_BARRIER_PRUNE=1`, default off).
+pub(crate) fn barrier_prune_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_BARRIER_PRUNE").ok().as_deref().map(str::trim), Some("1" | "on" | "true")))
+}
+
+fn is_read_only_access(access: u32) -> bool {
+    access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && (access & !READ_ONLY_ACCESS) == 0
+}
+
+/// Narrows `SYNC_ALL` on a single barrier side to the exact union of D3D12
+/// Enhanced Barrier stages that can legally perform `access` (or operate in
+/// `layout` when `access == ACCESS_COMMON`). Non-`SYNC_ALL` scopes are left
+/// untouched so already-narrow or split sync masks are preserved verbatim.
+fn narrow_sync_for_access(sync: u32, access: u32, layout: Option<u32>) -> u32 {
+    if sync != SYNC_ALL {
+        return sync;
+    }
+    if access == ACCESS_NO_ACCESS {
+        return SYNC_NONE;
+    }
+    if access == ACCESS_COMMON {
+        return match layout {
+            None => BUFFER_ALL_SYNC,
+            Some(LAYOUT_RENDER_TARGET) => SYNC_RENDER_TARGET,
+            Some(LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ) => SYNC_DEPTH_STENCIL,
+            Some(LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST | 22 | 23 | 25 | 26) => SYNC_COPY,
+            Some(LAYOUT_RESOLVE_SOURCE | LAYOUT_RESOLVE_DEST) => SYNC_RESOLVE,
+            Some(LAYOUT_SHADER_RESOURCE | 21 | 27 | 28) => SYNC_ALL_SHADING,
+            Some(LAYOUT_UNORDERED_ACCESS | 20 | 29) => SYNC_ALL_SHADING | SYNC_CLEAR_UAV,
+            Some(LAYOUT_SHADING_RATE_SOURCE) => SYNC_PIXEL_SHADING,
+            Some(LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) => {
+                SYNC_ALL_SHADING | SYNC_COPY | SYNC_DEPTH_STENCIL | SYNC_RESOLVE
+            }
+            Some(_) => SYNC_ALL,
+        };
+    }
+    const KNOWN: u32 = 0x1
+        | 0x2
+        | 0x4
+        | 0x8
+        | 0x10
+        | 0x20
+        | 0x40
+        | 0x80
+        | 0x100
+        | 0x200
+        | 0x400
+        | 0x800
+        | 0x1000
+        | 0x2000
+        | 0x1_0000;
+    if access & !KNOWN != 0 {
+        return SYNC_ALL;
+    }
+    let mut out = 0u32;
+    if access & 0x1 != 0 {
+        out |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING;
+    }
+    if access & 0x2 != 0 {
+        out |= SYNC_ALL_SHADING;
+    }
+    if access & 0x4 != 0 {
+        out |= SYNC_INDEX_INPUT;
+    }
+    if access & 0x8 != 0 {
+        out |= SYNC_RENDER_TARGET;
+    }
+    if access & 0x10 != 0 {
+        out |= SYNC_ALL_SHADING | SYNC_CLEAR_UAV;
+    }
+    if access & (0x20 | 0x40) != 0 {
+        out |= SYNC_DEPTH_STENCIL;
+    }
+    if access & 0x80 != 0 {
+        out |= SYNC_ALL_SHADING;
+    }
+    if access & 0x100 != 0 {
+        out |= SYNC_VERTEX_SHADING;
+    }
+    if access & 0x200 != 0 {
+        out |= SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING;
+    }
+    if access & (0x400 | 0x800) != 0 {
+        out |= SYNC_COPY;
+    }
+    if access & (0x1000 | 0x2000) != 0 {
+        out |= SYNC_RESOLVE;
+    }
+    if access & 0x1_0000 != 0 {
+        out |= SYNC_PIXEL_SHADING;
+    }
+    if out & SYNC_ALL_SHADING != 0 {
+        out &= !(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_NON_PIXEL_SHADING);
+    }
+    if out == 0 { SYNC_ALL } else { out }
+}
+
+fn narrow_texture_sync(t: &mut Texture) {
+    if (t.sync[0] | t.sync[1]) & SYNC_SPLIT != 0 {
+        return;
+    }
+    t.sync[0] = narrow_sync_for_access(t.sync[0], t.access[0], Some(t.layout[0]));
+    t.sync[1] = narrow_sync_for_access(t.sync[1], t.access[1], Some(t.layout[1]));
+}
+
+fn narrow_buffer_sync(b: &mut Buffer) {
+    if (b.sync[0] | b.sync[1]) & SYNC_SPLIT != 0 {
+        return;
+    }
+    b.sync[0] = narrow_sync_for_access(b.sync[0], b.access[0], None);
+    b.sync[1] = narrow_sync_for_access(b.sync[1], b.access[1], None);
+}
+
+fn combine_sync(a: u32, b: u32) -> u32 {
+    if a == SYNC_NONE {
+        b
+    } else if b == SYNC_NONE {
+        a
+    } else if (a | b) & SYNC_ALL != 0 {
+        SYNC_ALL
+    } else {
+        a | b
+    }
+}
+
+/// Fuses two consecutive texture barriers on the exact same `(resource, sub)`
+/// with zero intervening GPU work into `prev`. Returns `true` if fused.
+fn try_fuse_texture(prev: &mut Texture, next: Texture) -> bool {
+    if prev.resource != next.resource
+        || prev.sub != next.sub
+        || ((prev.sync[0] | prev.sync[1] | next.sync[0] | next.sync[1]) & SYNC_SPLIT != 0)
+        || next.flags != 0
+    {
+        return false;
+    }
+    if prev.layout[1] != next.layout[0] || prev.layout[1] == LAYOUT_UNDEFINED {
+        return false;
+    }
+    if prev.layout[0] == prev.layout[1] && prev.flags == 0 {
+        let Some(a0) = merge_access(prev.access[0], next.access[0]) else {
+            return false;
+        };
+        prev.sync = [combine_sync(prev.sync[0], next.sync[0]), next.sync[1]];
+        prev.access = [a0, next.access[1]];
+        prev.layout = [prev.layout[0], next.layout[1]];
+        return true;
+    }
+    if next.layout[0] == next.layout[1] {
+        let Some(a1) = merge_access(prev.access[1], next.access[1]) else {
+            return false;
+        };
+        prev.sync = [prev.sync[0], combine_sync(prev.sync[1], next.sync[1])];
+        prev.access = [prev.access[0], a1];
+        return true;
+    }
+    if next.layout[1] != LAYOUT_UNDEFINED
+        && (prev.sync[0] != SYNC_NONE || prev.layout[0] == LAYOUT_UNDEFINED)
+    {
+        prev.sync = [prev.sync[0], next.sync[1]];
+        prev.access = [prev.access[0], next.access[1]];
+        prev.layout = [prev.layout[0], next.layout[1]];
+        return true;
+    }
+    false
+}
+
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
 /// in place within a single call (see [`dedup_globals_with`]), collapses the
 /// slice to `[FULL]` when `FULL` is already present.
@@ -1228,6 +1418,14 @@ impl Read {
         self.widen();
         self.host_access();
         dedup_globals(&mut self.kept);
+        if barrier_prune_enabled() {
+            for texture in &mut self.textures {
+                narrow_texture_sync(texture);
+            }
+            self.kept.retain(|g| {
+                has_split(*g) || !(is_read_only_access(g.access[0]) && is_read_only_access(g.access[1]))
+            });
+        }
         if compute {
             for global in &mut self.kept {
                 *global = sanitize_compute_global(global);
@@ -1437,6 +1635,21 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    if barrier_prune_enabled() && !barriers.is_empty() {
+        let mut narrowed: smallvec::SmallVec<[Buffer; 4]> = smallvec::SmallVec::from_slice(barriers);
+        for b in &mut narrowed {
+            narrow_buffer_sync(b);
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: narrowed.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: narrowed.as_ptr().cast() },
+        };
+        // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
+        // resources and `narrowed` lives through this call on an open list.
+        unsafe { list.list7.Barrier(&[group]) };
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1950,24 +2163,64 @@ impl Batch {
     /// A failed merge leaves both sides intact. The caller must record and
     /// clear this batch before accepting the new one.
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
-        self.try_merge_with(globals, textures, mixed_barriers_enabled())
+        self.try_merge_with_fuse(globals, textures, mixed_barriers_enabled(), barrier_prune_enabled())
     }
 
+    #[cfg(test)]
     fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
+        self.try_merge_with_fuse(globals, textures, mixed, false)
+    }
+
+    fn try_merge_with_fuse(&mut self, globals: &[Global], textures: &[Texture], mixed: bool, fuse: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
+        let mut fuse_targets: smallvec::SmallVec<[Option<usize>; 8]> = smallvec::SmallVec::new();
         if !self.is_empty() {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
             }
             if ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
             {
                 return false;
+            }
+            // Check texture overlaps against existing textures in this batch.
+            // When `fuse` is enabled (LARP_BARRIER_PRUNE=1), an exact-subresource
+            // chain (`L0 -> L1 -> L2`) with no intervening GPU work and no other
+            // overlapping entry can fuse in-place into `L0 -> L2`.
+            let fuse_start = if self.globals.is_empty() { 0 } else { self.prefix };
+            let mut has_overlap = false;
+            for (bi, b) in textures.iter().enumerate() {
+                let mut match_idx: Option<usize> = None;
+                let mut can_fuse = fuse && globals.is_empty();
+                // Do not fuse if another incoming texture in the same slice overlaps `b`.
+                if can_fuse
+                    && textures.iter().enumerate().any(|(oi, o)| {
+                        oi != bi && o.resource == b.resource && subresources_overlap(o.sub, b.sub)
+                    })
+                {
+                    can_fuse = false;
+                }
+                for (ai, a) in self.textures.iter().enumerate() {
+                    if a.resource == b.resource && subresources_overlap(a.sub, b.sub) {
+                        has_overlap = true;
+                        if can_fuse && ai >= fuse_start && match_idx.is_none() {
+                            let mut probe = *a;
+                            if try_fuse_texture(&mut probe, *b) {
+                                match_idx = Some(ai);
+                                continue;
+                            }
+                        }
+                        return false;
+                    }
+                }
+                if fuse {
+                    fuse_targets.push(match_idx);
+                }
+            }
+            if !has_overlap {
+                fuse_targets.clear();
             }
             if !self.textures.is_empty() && !globals.is_empty() {
                 // G,T,G needs two distinct global groups. Never deduplicate
@@ -1987,7 +2240,18 @@ impl Batch {
                 dedup_globals(&mut self.globals);
             }
         }
-        self.textures.extend_from_slice(textures);
+        if !fuse_targets.is_empty() {
+            for (b, target) in textures.iter().zip(fuse_targets.into_iter()) {
+                if let Some(ai) = target {
+                    let fused = try_fuse_texture(&mut self.textures[ai], *b);
+                    debug_assert!(fused);
+                } else {
+                    self.textures.push(*b);
+                }
+            }
+        } else {
+            self.textures.extend_from_slice(textures);
+        }
         true
     }
 
@@ -2074,6 +2338,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if invalidates_twin {
             list.invalidate_twin_contents();
+        }
+        if barrier_prune_enabled() {
+            read.textures.retain(|t| {
+                t.layout[0] != t.layout[1]
+                    || t.flags != 0
+                    || ((t.sync[0] | t.sync[1]) & SYNC_SPLIT != 0)
+                    || !(is_read_only_access(t.access[0]) && is_read_only_access(t.access[1]))
+            });
         }
         if !read.twins.is_empty() {
             list.flush_pending_barriers();
@@ -3688,5 +3960,58 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
+    }
+
+    #[test]
+    fn narrow_sync_for_access_replaces_sync_all_with_exact_legal_stages() {
+        assert_eq!(narrow_sync_for_access(SYNC_ALL, ACCESS_RENDER_TARGET, Some(LAYOUT_RENDER_TARGET)), SYNC_RENDER_TARGET);
+        assert_eq!(
+            narrow_sync_for_access(SYNC_ALL, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, Some(LAYOUT_GENERIC_READ)),
+            SYNC_ALL_SHADING | SYNC_COPY
+        );
+        assert_eq!(
+            narrow_sync_for_access(SYNC_ALL, ACCESS_DEPTH_STENCIL_WRITE, Some(LAYOUT_DEPTH_STENCIL_WRITE)),
+            SYNC_DEPTH_STENCIL
+        );
+        assert_eq!(
+            narrow_sync_for_access(SYNC_ALL, ACCESS_UNORDERED_ACCESS, Some(LAYOUT_UNORDERED_ACCESS)),
+            SYNC_ALL_SHADING | SYNC_CLEAR_UAV
+        );
+        assert_eq!(narrow_sync_for_access(SYNC_ALL, ACCESS_COMMON, Some(LAYOUT_RENDER_TARGET)), SYNC_RENDER_TARGET);
+        assert_eq!(narrow_sync_for_access(SYNC_ALL, ACCESS_COMMON, Some(LAYOUT_COMMON)), SYNC_ALL);
+        assert_eq!(narrow_sync_for_access(SYNC_ALL, ACCESS_COMMON, None), BUFFER_ALL_SYNC);
+        assert_eq!(narrow_sync_for_access(SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, Some(LAYOUT_GENERIC_READ)), SYNC_PIXEL_SHADING);
+        assert_eq!(narrow_sync_for_access(SYNC_ALL, ACCESS_NO_ACCESS, Some(LAYOUT_UNDEFINED)), SYNC_NONE);
+    }
+
+    #[test]
+    fn batch_try_merge_fuses_consecutive_transition_chain_when_enabled() {
+        let res = 0x1234usize as *mut core::ffi::c_void;
+        let sub = [0, 1, 0, 1, 0, 1];
+        let t1 = Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_COPY],
+            access: [ACCESS_RENDER_TARGET, ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE],
+            resource: res,
+            sub,
+            flags: 0,
+        };
+        let t2 = Texture {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE],
+            resource: res,
+            sub,
+            flags: 0,
+        };
+        let mut without_fuse = Batch::new(&[], &[t1]);
+        assert!(!without_fuse.try_merge_with_fuse(&[], &[t2], true, false));
+
+        let mut with_fuse = Batch::new(&[], &[t1]);
+        assert!(with_fuse.try_merge_with_fuse(&[], &[t2], true, true));
+        assert_eq!(with_fuse.textures.len(), 1);
+        assert_eq!(with_fuse.textures[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(with_fuse.textures[0].sync, [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]);
+        assert_eq!(with_fuse.textures[0].access, [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
     }
 }
