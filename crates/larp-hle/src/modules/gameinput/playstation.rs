@@ -25,6 +25,12 @@ use super::{
 };
 
 const SONY: u16 = 0x054C;
+
+/// Set while the pad's speaker plays (`haptics::padspeaker`): the DualSense
+/// output report then routes the right audio channel to the speaker and sets
+/// its volume (the values Linux uses without headphones).
+pub(super) static SPEAKER_ROUTE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
 const DONGLE: u16 = 0x0BA0;
@@ -1246,7 +1252,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1376,6 +1382,13 @@ fn encode_report(
             if triggers.left[0] != 0 {
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
+            }
+            if SPEAKER_ROUTE.load(std::sync::atomic::Ordering::Relaxed) && r.len() > common + 37 {
+                r[common] |= 0x80 | 0x20; // audio control valid, speaker volume valid
+                r[common + 1] |= 0x80; // audio control 2 valid
+                r[common + 5] = 0x64; // speaker volume
+                r[common + 7] = 0x30; // right channel to the speaker, headphones muted
+                r[common + 37] = 0x02; // speaker preamp +6 dB
             }
             if let Some([red, green, blue]) = lightbar
                 && r.len() > common + 46
@@ -2186,6 +2199,7 @@ mod host {
         } else {
             false
         };
+        let mut sent_speaker = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -2214,7 +2228,12 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let speaker = kind == Sony::DualSense
+                && super::SPEAKER_ROUTE.load(std::sync::atomic::Ordering::Relaxed);
+            if (wanted != sent
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || speaker != sent_speaker)
                 && reports.output > 0
                 && !wrote.is_null()
                 && retry.ready(Instant::now())
@@ -2239,6 +2258,7 @@ mod host {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = lightbar;
+                    sent_speaker = speaker;
                     retry = OutputRetry::default();
                 } else if retry.failed(Instant::now()) && !RELEASING.load(Ordering::Acquire) {
                     tracing::info!(

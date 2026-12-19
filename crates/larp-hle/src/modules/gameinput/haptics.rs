@@ -36,6 +36,8 @@ use std::sync::Mutex;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
+#[cfg(windows)]
+mod padspeaker;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -848,12 +850,25 @@ unsafe fn sfx_mix_group(base: usize) -> Option<usize> {
     unsafe { group_with_id(base, SFX_MIX_ID) }
 }
 
+/// The index of the group at `group` in the `count` groups at `groups`;
+/// `None` when it is not the start of one of them.
+#[cfg(windows)]
+fn group_index(groups: usize, count: usize, group: usize) -> Option<usize> {
+    let offset = group.checked_sub(groups).filter(|_| groups != 0)?;
+    (offset % GROUP_SIZE == 0 && offset / GROUP_SIZE < count).then_some(offset / GROUP_SIZE)
+}
+
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
     // SAFETY: the displaced prologue reads this live group's output object.
     unsafe {
         cadence::observe(group);
+    }
+    #[cfg(windows)]
+    // SAFETY: the title's live group on its mixer thread, image mapped.
+    unsafe {
+        padspeaker::observe(IMAGE.load(Ordering::Relaxed), group);
     }
     let feedback = super::Feedback::current();
     if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
@@ -1361,6 +1376,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    padspeaker::init();
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
@@ -1571,6 +1587,15 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            // The pad's speaker plays on channels 1 and 2 while this runs.
+            struct Speaker;
+            impl Drop for Speaker {
+                fn drop(&mut self) {
+                    super::padspeaker::connected(false);
+                }
+            }
+            super::padspeaker::connected(channels >= 4);
+            let _speaker = Speaker;
             let mut applied = Feedback::default();
             tracing::info!(
                 name,
@@ -1866,9 +1891,15 @@ mod player {
                     }
                 }
                 let write_n = if stream { want } else { got };
+                super::padspeaker::update_route();
+                // Haptics only while the title's feedback allows them; the
+                // speaker (channels 1 and 2) plays whenever it has sound.
+                let haptic = if applied.allows() { write_n } else { 0 };
+                let write_n = haptic.max(super::padspeaker::waiting().min(want));
+                frames[haptic..write_n].fill([0.0; 2]);
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if write_n > 0 && applied.allows() {
+                if write_n > 0 {
                     let data = render.GetBuffer(write_n as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
@@ -1890,7 +1921,7 @@ mod player {
                     // (recommended 0.8); footsteps, crash blasts and on-foot
                     // haptics keep the full gain.
                     interleave_boosted(&frames[..write_n], gain * vehicle_scale, channels, out, boost, thresh, floor);
-                    if (pulse_stream || on_coil || crash.is_some()) && channels >= 4 {
+                    if haptic > 0 && (pulse_stream || on_coil || crash.is_some()) && channels >= 4 {
                         let bass_target = if on_coil {
                             let input_peak = frames[..write_n].iter().fold(0.0f32, |m, f| {
                                 m.max(f[0].abs()).max(f[1].abs())
@@ -1951,6 +1982,7 @@ mod player {
                             }
                         }
                     }
+                    super::padspeaker::mix_into(out, channels, write_n);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
