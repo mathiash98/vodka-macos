@@ -23,7 +23,7 @@ class Start(unittest.TestCase):
         for name in ("Start VODKA.command", "start-macos.sh"):
             shutil.copy2(Path(__file__).resolve().parents[2]/name, self.root/name)
         shutil.copy2(Path(__file__).with_name("play.py"), tools)
-        for name in ("setup.py", "translator.py"):
+        for name in ("setup.py", "translator.py", "audio_follow.py"):
             (tools/name).write_text("import sys,json; print(json.dumps([%r, *sys.argv[1:]]))" % name)
         self.pref = self.root/".cache/default-runtime"
         self.pref.parent.mkdir()
@@ -50,6 +50,10 @@ class Start(unittest.TestCase):
         result = self.invoke(*args, **kwargs)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
+
+    def test_setup_audio_does_not_launch_a_game_or_replace_an_active_driver(self):
+        self.assertEqual(self.options("--setup-audio"), ["audio_follow.py", "--install"])
+        self.assertEqual(self.invoke("--setup-audio", FAKE_PROCESS="/a/vodka.exe").returncode, 1)
 
     def test_finder_and_shell_share_the_full_preset(self):
         expected = ["translator.py", "crossarch", "--thread-qos", "--output", "1080p",
@@ -100,6 +104,8 @@ class Start(unittest.TestCase):
         route = ["translator.py", "crossarch", "--thread-qos", "--output", "1080p",
                  "--vsync", "--play", "--arm64ec", "--series-x", "--benchmark"]
         self.assertEqual(self.options("--benchmark"), route)
+        self.assertEqual(self.options("--benchmark", "--rush-hour", "--series-s"),
+                         [arg for arg in route if arg not in ("--vsync", "--series-x")] + ["--rush-hour", "--series-s"])
         opts = ["--name", "road", "--record", "drive", "--seconds", "36"]
         self.assertEqual(self.options("--benchmark", *opts), route + opts)
         self.assertEqual(self.invoke("--benchmark", FAKE_PROCESS="/a/vodka.exe").returncode, 1)

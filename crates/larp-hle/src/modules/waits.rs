@@ -9,6 +9,7 @@ use crate::{HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
+#[cfg(not(target_arch = "arm64ec"))]
 #[unsafe(naked)]
 extern "system" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<false>)
@@ -16,9 +17,32 @@ extern "system" fn Sleep(_ms: u32) {
 
 // Choose the entry point when registering imports. Regular Sleep calls
 // have no audio bookkeeping, TLS lookups or extra timing checks.
+#[cfg(not(target_arch = "arm64ec"))]
 #[unsafe(naked)]
 extern "system" fn timed_Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<true>)
+}
+
+// Capture the guest return address on the x64 stack before crossing to
+// ARM64EC. Reading the native link register would point to a dispatch thunk.
+#[cfg(target_arch = "arm64ec")]
+unsafe extern "system" {
+    #[link_name = "vodka_x64_Sleep"]
+    safe fn Sleep(ms: u32);
+    #[link_name = "vodka_x64_timed_Sleep"]
+    safe fn timed_Sleep(ms: u32);
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[unsafe(no_mangle)]
+extern "system" fn vodka_arm_Sleep(ms: u32, caller: usize) {
+    sleep_from::<false>(ms, caller);
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[unsafe(no_mangle)]
+extern "system" fn vodka_arm_timed_Sleep(ms: u32, caller: usize) {
+    sleep_from::<true>(ms, caller);
 }
 
 /// `Sleep(ms)` called from `caller`.

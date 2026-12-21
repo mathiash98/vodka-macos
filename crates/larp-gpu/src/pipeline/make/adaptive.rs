@@ -651,6 +651,15 @@ pub(super) fn record_depth_stall(g: &GraphicsState, depth: bool) -> bool {
     single_target(g) || (depth && g.targets.NumRenderTargets == 3 && g.is_depth_tested_geometry())
 }
 
+// A six-target material blocked two recording workers for up to 347 ms.
+// These states must never feed single-target predictions. Admit only a
+// successful mesh/pixel draw with a long wait, or its exact saved hitch key.
+pub(super) fn exact_material_stall(
+    g: &GraphicsState, depth: bool, mesh_pixel: bool, long_wait: bool,
+) -> bool {
+    depth && mesh_pixel && long_wait && g.targets.NumRenderTargets == 6 && g.is_depth_tested_geometry()
+}
+
 // Snapshot references under the lock and build the index after releasing it.
 fn recovery_inputs<'a>(
     map: &HashMap<String, Arc<Pending>>,
@@ -1093,6 +1102,14 @@ mod tests {
         assert!(!single_target(&state(3)));
         assert!(!record_depth_stall(&state(6), true));
         assert!(!record_depth_stall(&state(0), true));
+        assert!(exact_material_stall(&state(6), true, true, true));
+        assert!(!exact_material_stall(&state(6), false, true, true));
+        assert!(!exact_material_stall(&state(6), true, false, true));
+        assert!(!exact_material_stall(&state(6), true, true, false));
+        assert!(!exact_material_stall(&state(4), true, true, true));
+        let mut no_depth = GraphicsState::default();
+        no_depth.targets.NumRenderTargets = 6;
+        assert!(!exact_material_stall(&no_depth, true, true, true));
         let live = Arc::new(Pending::new(shaders.clone(), Some(state(6))));
         let late = Pending::new(shaders.clone(), Some(state(1)));
         let shadow = Pending::new(shaders, Some(state(0)));

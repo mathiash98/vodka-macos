@@ -881,25 +881,54 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
 fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) -> Result<()> + Sync) -> Result<()> {
     let failure = std::sync::OnceLock::new();
     std::thread::scope(|scope| {
-        spawn_workers(scope, threads, || {
+        with_workers(scope, threads, None, || {
             if let Err(error) = work(host) {
                 let _ = failure.set(error);
             }
-        })
+        }, std::convert::identity)
     })?;
     failure.into_inner().map_or(Ok(()), Err)
 }
 
 /// Fast preparation and translation-only jobs still translate shader cache misses.
-fn spawn_workers<'scope, 'env: 'scope>(
+/// Run the producer after starting the pool and before joining it. The
+/// producer must close its queue even on a partial startup failure.
+fn with_workers<'scope, 'env: 'scope, R>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     threads: usize,
+    status: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
     work: impl Fn() + Copy + Send + 'scope,
-) -> std::io::Result<()> {
+    produce: impl FnOnce(std::io::Result<()>) -> R,
+) -> R {
+    // A scope can finish after the last Rust closure drops, before the OS
+    // thread finishes DLL detach. Under ARM64EC Wine that race can hang
+    // LdrShutdownProcess even after all the shader files are on disk.
+    let mut workers = Vec::with_capacity(threads);
+    let mut result = Ok(());
     for _ in 0..threads {
-        larp_gpu::pipeline::worker_builder().spawn_scoped(scope, work)?;
+        match larp_gpu::pipeline::worker_builder().spawn_scoped(scope, work) {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
     }
-    Ok(())
+    // Joining before discovery leaves prepare-shaders stuck on an empty
+    // queue. Let the producer close it, including during unwinding. Catch
+    // only to join every OS thread, never to reuse partial shader state.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(result)));
+    let mut panic = None;
+    for worker in workers.into_iter().chain(status) {
+        if let Err(payload) = worker.join() {
+            panic.get_or_insert(payload);
+        }
+    }
+    let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+    result
 }
 
 /// How many threads translate (`jobs`, else every one of `logical`
@@ -1048,6 +1077,68 @@ mod tests {
 
     /// Stands in for the host device: counts how many are made.
     struct Device(u32);
+
+    #[test]
+    fn shader_discovery_feeds_workers_before_join_and_closes_on_error() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for fail in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let rx = Mutex::new(rx);
+            let processed = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let work = || loop {
+                    match lock(&rx).recv_timeout(Duration::from_secs(5)) {
+                        Ok(n) => { processed.fetch_add(n, Ordering::Relaxed); }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => panic!("discovery blocked on its workers"),
+                    }
+                };
+                let result = with_workers(scope, 2, None, work, |started| {
+                    started.unwrap();
+                    tx.send(7).unwrap();
+                    drop(tx);
+                    if fail { Err("scan failed") } else { Ok(()) }
+                });
+                assert_eq!(result.is_err(), fail);
+                assert_eq!(processed.load(Ordering::Relaxed), 7);
+            });
+        }
+    }
+
+    #[test]
+    fn shader_discovery_joins_workers_and_listener_on_panic() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for producer_panics in [true, false] {
+            let (send, recv) = mpsc::channel::<()>();
+            let recv = Mutex::new(recv);
+            let done = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let finish = || {
+                    let _ = lock(&recv).recv_timeout(Duration::from_secs(5));
+                    done.fetch_add(1, Ordering::SeqCst);
+                };
+                let status = scope.spawn(finish);
+                let worker = move || {
+                    finish();
+                    assert!(producer_panics, "worker failed");
+                };
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    with_workers(scope, 1, Some(status), worker, |started| {
+                        let _close = send;
+                        started.unwrap();
+                        assert!(!producer_panics, "producer failed");
+                    });
+                }));
+                assert!(outcome.is_err());
+                assert_eq!(done.load(Ordering::SeqCst), 2);
+            });
+        }
+    }
 
     #[test]
     fn one_host_is_made_and_every_worker_shares_it() {

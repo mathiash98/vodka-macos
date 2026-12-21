@@ -227,7 +227,7 @@ pub(super) fn spawn_vehicle(
         return Err(RouteError("the vehicle create native gave no task".into()));
     }
     // SAFETY: checked helper, live task from the create native, and a holder of ours.
-    let pin: extern "win64" fn(*mut u64, u64) =
+    let pin: extern "system" fn(*mut u64, u64) =
         unsafe { std::mem::transmute(n.title_base() + PIN) };
     pin(holder.as_mut_ptr(), task);
     if holder[0] as u32 == 0 {
@@ -264,7 +264,7 @@ impl Spawning {
             return Err(RouteError("the vehicle create task lost its holder".into()));
         };
         // SAFETY: checked helper and live holder, and the task's status is done.
-        let unpin: extern "win64" fn(*mut u64, u64) =
+        let unpin: extern "system" fn(*mut u64, u64) =
             unsafe { std::mem::transmute(n.title_base() + UNPIN) };
         unpin(holder.as_mut_ptr(), 0);
         if q[0x20..0x28] != [0; 8] {

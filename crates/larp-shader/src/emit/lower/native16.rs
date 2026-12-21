@@ -17,11 +17,12 @@ pub(super) enum Mode {
     Arithmetic,
     Extended,
     Widen,
+    Color,
 }
 
 impl Mode {
     pub(super) fn extended(self) -> bool {
-        matches!(self, Self::Extended | Self::Widen)
+        matches!(self, Self::Extended | Self::Widen | Self::Color)
     }
 }
 
@@ -30,6 +31,7 @@ fn requested(metal: bool, value: Option<&str>) -> Mode {
         (true, Some("1")) => Mode::Arithmetic,
         (true, Some("extended")) => Mode::Extended,
         (true, Some("widen")) => Mode::Widen,
+        (true, Some("color")) => Mode::Color,
         _ => Mode::Off,
     }
 }
@@ -110,7 +112,7 @@ impl Lower<'_> {
     /// FPExt consumes just the selected half. Keep source modifiers on the
     /// widened result, including the original negative-zero subtraction.
     pub(super) fn widen_half(&mut self, bits: V) -> V {
-        if self.native_f16 == Mode::Widen && self.fast_fp() {
+        if matches!(self.native_f16, Mode::Widen | Mode::Color) && self.fast_fp() {
             let value = self.native_half(bits, false, false);
             self.s.m.cast(self.cur, Cast::FpExt, value, self.s.t.f32)
         } else {
@@ -305,6 +307,12 @@ mod tests {
         settings.later.push((name, "extended".into()));
         assert_ne!(arithmetic, signature_of(&settings));
         assert_ne!(before, signature_of(&settings));
+        settings.later.pop();
+        settings.later.push((name, "widen".into()));
+        let widen = signature_of(&settings);
+        settings.later.pop();
+        settings.later.push((name, "color".into()));
+        assert_ne!(widen, signature_of(&settings));
     }
 
     #[test]
@@ -316,6 +324,8 @@ mod tests {
         assert_eq!(requested(true, Some("1")), Mode::Arithmetic);
         assert_eq!(requested(true, Some("extended")), Mode::Extended);
         assert_eq!(requested(true, Some("widen")), Mode::Widen);
+        assert_eq!(requested(true, Some("color")), Mode::Color);
+        assert_eq!(requested(false, Some("color")), Mode::Off);
         assert_eq!(requested(false, Some("widen")), Mode::Off);
         let add = vop3(0x132, 0, 257, 258, 0);
         check_abi(&emit(false, &add), false);

@@ -160,13 +160,16 @@ class Paths(unittest.TestCase):
                  patch.object(sys, "argv", ["setup.py", "--setup-crossarch", str(self.game)]), \
                  patch.object(setup, "require_tools"), patch.object(setup, "compiler", return_value=self.game), \
                  patch("translator.resolve_runtime", return_value=(wine, lib, "4.0b4")) as resolve, \
-                 patch("packages.build_arm64ec") as native, \
+                 patch("audio_follow.setup_default") as audio, \
+                 patch("packages.build_arm64ec_host") as host, patch("packages.build_arm64ec") as native, \
                  patch.object(setup, "pick", side_effect=AssertionError("unexpected picker")), \
                  patch.object(setup.os, "chdir"), patch.object(setup.subprocess, "run") as build, patch("builtins.print"):
                 setup.main()
                 resolve.assert_called_once_with("crossarch", saved, install=True)
+                audio.assert_called_once_with(wine, lib)
                 native.assert_called_once_with()
-                build.assert_called_once_with(["sh", "tools/macos/build.sh"], check=True)
+                host.assert_called_once_with()
+                build.assert_not_called()
                 self.assertEqual(setup.json.loads(config.read_text()), dict(saved, game=str(self.game)))
                 self.assertEqual(setup.os.environ["VODKA_COMPARE_TRANSLATOR"], "crossarch")
                 self.assertEqual(setup.os.environ["VODKA_GPTK_LIB"], str(lib))
@@ -181,13 +184,21 @@ class Paths(unittest.TestCase):
              patch.object(setup.platform, "mac_ver", return_value=("27.2.1",)), \
              patch.object(sys, "argv", ["setup.py", "--setup-crossarch", "--if-needed"]), \
              patch.object(setup, "compiler", return_value=self.game), patch.object(setup, "save_paths") as save, \
+             patch("audio_follow.setup_default"), \
              patch("translator.resolve_runtime", return_value=(self.game, self.root, "4.0b4")), \
-             patch("translator.BINARY", binary), patch("translator.KERNELS", dll), \
+             patch("translator.BINARY", binary), patch("translator.EC_HOST", binary), patch("translator.KERNELS", dll), \
+             patch("packages.build_arm64ec_host") as host, \
              patch("packages.build_arm64ec") as native, patch.object(setup, "require_tools") as require, \
              patch.object(setup.os, "chdir"), patch.object(setup.subprocess, "run") as build, patch("builtins.print"):
-            binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR")
-            binary.chmod(0o755)
             with patch.object(sys, "argv", [*sys.argv, "--no-arm64ec"]):
+                setup.main()
+                host.assert_not_called()
+                native.assert_not_called()
+                build.assert_called_once_with(["sh", "tools/macos/build.sh"], check=True)
+                build.reset_mock()
+                require.reset_mock()
+                binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
+                binary.chmod(0o755)
                 setup.main()
                 native.assert_not_called()
                 build.assert_not_called()
@@ -195,16 +206,18 @@ class Paths(unittest.TestCase):
                 require.reset_mock()
             setup.main()
             require.assert_called_once_with(False, build=True)
-            build.assert_called_once()
+            host.assert_called_once()
+            build.assert_not_called()
             native.assert_called_once()
-            binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
+            binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC ARM64EC host executable, x64 guest hooks")
             setup.main()
             require.assert_called_with(False, build=False)
             self.assertEqual(native.call_count, 2)
             dll.write_bytes(b"installed")
             setup.main()
             self.assertEqual(native.call_count, 2)
-            build.assert_called_once()
+            host.assert_called_once()
+            build.assert_not_called()
             save.assert_not_called()
 
     def test_ready_binary_only_needs_probe_compiler(self):

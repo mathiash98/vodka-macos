@@ -12,6 +12,7 @@ static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
 struct Session {
     rush: bool,
     output: [u32; 2],
+    series_s: bool,
     framegen: bool,
     exit_at: Option<u64>,
     drive: bool,
@@ -148,7 +149,15 @@ pub(super) fn arm() {
         _ => return finish("invalid benchmark resolution"),
     };
     let framegen = rush && std::env::var("LARP_FRAME_GENERATION").as_deref() == Ok("2x");
+    let series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
+    if series_s
+        && (!rush || framegen || output != [1920, 1080]
+            || std::env::var("LARP_FRAME_RATE").as_deref() != Ok("0"))
+    {
+        return finish("invalid Series S benchmark preset");
+    }
     let _ = SESSION.set(Mutex::new(Session {
+        series_s,
         rush,
         output,
         framegen,
@@ -187,7 +196,9 @@ pub(super) fn picker() -> bool {
     };
     let seconds = state.duration / 1_000_000;
     let [w, h] = state.output;
-    let rate = if state.framegen {
+    let rate = if state.series_s {
+        "Uncapped"
+    } else if state.framegen {
         "30 FPS + 2x FG"
     } else {
         "30 FPS cap"
@@ -206,7 +217,11 @@ pub(super) fn picker() -> bool {
             row(
                 Band::Title,
                 Tone::Heading,
-                "VODKA  /  SERIES X BENCHMARK".into(),
+                if state.series_s {
+                    "VODKA  /  SERIES S BENCHMARK".into()
+                } else {
+                    "VODKA  /  SERIES X BENCHMARK".into()
+                },
             ),
             row(
                 Band::Selected,
@@ -216,7 +231,11 @@ pub(super) fn picker() -> bool {
             row(
                 Band::Plain,
                 Tone::Text,
-                format!("{w}x{h} native   Hardware RT   {rate}"),
+                if state.series_s {
+                    format!("1280x720 -> {w}x{h}   Hardware RT   {rate}")
+                } else {
+                    format!("{w}x{h} native   Hardware RT   {rate}")
+                },
             ),
             row(
                 Band::Plain,
@@ -234,7 +253,7 @@ pub(crate) fn active() -> bool {
 }
 
 // The title unlocks a temporary camera before it has rendered the street.
-// Require continuous control for three seconds *after* the first 1:1 frame.
+// Require continuous control for three seconds *after* the first frame at the requested sizes.
 // This settling time is outside the captured and scored window.
 #[derive(Default)]
 struct Ready(Option<u64>);
@@ -265,13 +284,16 @@ pub(super) fn apply(
     if state.start.is_none() {
         let [w, h] = state.output;
         let sizes = larp_gpu::dlss::evaluated_sizes();
-        let rendered = sizes == Some([w, h, w, h]);
+        let [iw, ih] = if state.series_s { [1280, 720] } else { [w, h] };
+        let rendered = sizes == Some([iw, ih, w, h]);
         if state.rush && sizes.is_some() && !rendered {
             tracing::error!(
                 ?sizes,
                 w,
                 h,
-                "Rush Hour requires native render and output sizes"
+                iw,
+                ih,
+                "Rush Hour render or output size does not match the preset"
             );
             state.finished = true;
             finish("unexpected render size");
@@ -366,6 +388,11 @@ pub(super) fn apply(
                     right_x: input.right_x,
                     right_y: input.right_y,
                 }
+            }
+            Sample::MissedAction => {
+                state.finished = true;
+                finish("Rush Hour missed action");
+                PadState::default()
             }
             Sample::Done(success) => {
                 state.finished = true;

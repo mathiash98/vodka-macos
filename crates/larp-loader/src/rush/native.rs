@@ -164,7 +164,7 @@ impl Natives<'_> {
         };
         // SAFETY: a handler found by its id at install, of the shape `fn(context*)`; the cells
         // are what its body reads (bounded by the validated ABI).
-        let f: extern "win64" fn(*mut Context) = unsafe { std::mem::transmute(handler) };
+        let f: extern "system" fn(*mut Context) = unsafe { std::mem::transmute(handler) };
         f(&mut context);
         ret
     }

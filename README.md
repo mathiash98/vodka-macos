@@ -3,7 +3,8 @@
 Run your own unpacked Xbox Series game **version 1.0.2.1** on Apple silicon
 with hardware ray tracing. VODKA builds locally and uses Apple's D3DMetal.
 On **macOS 27 or newer**, the default is **CrossArch + [ARM64EC](#arm64ec-on-crossarch)**.
-Selected CPU tasks run natively on Apple silicon. Setup can download
+VODKA's loader, renderer, shader translator and audio code run natively on
+Apple silicon. CrossArch translates the x64 game. Setup can download
 the ARM64 MetalSharp Wine app with GPTK included. You don't need CrossOver
 or CrossOver Preview for this path.
 
@@ -22,8 +23,11 @@ or CrossOver Preview for this path.
    tools, Homebrew packages, Rust, [MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0)
    (1.6 GB), the Microsoft shader compiler and
    [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202)
-   (125 MB) for ARM64EC. VODKA checks these three downloads against pinned
-   SHA-256 hashes.
+   (125 MB) for ARM64EC. If you don't have the Microsoft import libraries,
+   setup also offers to install msitools and download 289 MB of build packages.
+   VODKA checks the Wine, shader compiler, LLVM-MinGW and Microsoft package
+   downloads against pinned SHA-256 hashes. CrossArch also offers an 84 MB
+   Wine source download for automatic audio switching.
 5. Keep Terminal open. VODKA builds, tests CrossArch and the GPU, prepares
    shaders and launches the game. The first build and full prewarm can take
    several minutes. Wait for the pipeline counter before playing.
@@ -57,13 +61,25 @@ Run these from the VODKA folder. Close the game before changing setup.
 | Test Wine, CrossArch and the GPU after setup | `./start-macos.sh --play --probe` |
 | Try [Series X at native 1080p](docs/macos.md#series-x-at-native-1080p) with hardware RT, a 30 FPS cap and frame generation off | `./start-macos.sh --play --series-x` |
 | Start sooner with selective shader loading | `./start-macos.sh --play --selective` |
-| Skip the native DLL for one launch | `./start-macos.sh --play --no-arm64ec` |
+| Use the x64 host without the native DLL once | `./start-macos.sh --play --no-arm64ec` |
 
 **Already have MetalSharp Wine?** Put the complete signed
 [ARM64 app](https://github.com/metalsharp/MetalSharp-Wine/releases/download/v15.0/MetalSharp-Wine-15.0-arm64.zip)
 next to **Start VODKA.command**. Setup can also use
 `target/macos/MetalSharp-Wine.app` or [a custom location](#crossarch-on-apple-silicon).
 The launcher leaves your app and game files in place.
+
+### Switch to AirPods during a game
+
+CrossArch follows **Control Center → Sound** by default during play and
+benchmarks. Accept the Wine source download during setup to build the
+private MetalSharp Wine v15 audio driver. Choose AirPods or the Mac speakers
+while playing and allow a moment for playback to switch.
+
+If you skipped setup, close the game and run `./start-macos.sh --setup-audio`
+to retry. For a USB interface or other device that has trouble switching, launch
+with `LARP_MACOS_AUDIO_FOLLOW_DEFAULT=0 ./start-macos.sh --play`.
+See [audio setup and troubleshooting](docs/macos.md#switch-audio-outputs-during-play).
 
 ### Run the scripted Rush Hour benchmark
 
@@ -77,6 +93,12 @@ Series X with hardware ray tracing. It defaults to native 1920×1080 with
 frame generation off. Add `--1440p` for native 2304×1440 (16:10) or
 `--framegen` for MetalFX 2×. You can combine both options. The report
 counts real and generated frames separately.
+
+For an **uncapped Series S** run, use
+`./start-macos.sh --benchmark --rush-hour --series-s`. This preset renders
+1280×720, upscales to 1920×1080 with MetalFX and keeps hardware RT on.
+VSync and frame generation are off. The console line in the log shows
+the selected profile even when the shared executable has a Series X build label.
 
 Add `--name default` to reuse the frozen save from an existing recording.
 The recording itself stays unchanged.
@@ -391,7 +413,7 @@ F9, sound and Apple controller input.
 | `--output 1080p` or `--output 4k` | Upscale 1280×720 to the selected resolution. The game HUD renders at 4K. |
 | `--vsync` | Synchronize presentation and disable tearing. |
 | `--prewarm` | Run full shader and pipeline preparation. The comparison launcher otherwise uses selective prewarming. |
-| `--arm64ec` | Use the [native DLL](#arm64ec-on-crossarch) with CrossArch and `--play` or `--run`. |
+| `--arm64ec` | Select the [native host and DLL](#arm64ec-on-crossarch) with CrossArch and `--play`. Paired `--run` tests change only the DLL on a shared x64 host. |
 | `--draw-history DIR` | Use draw and quad lists from an earlier runtime's pipelines directory as read-only scheduling hints. |
 
 The play prefix has its own executable, bindings and mods folder. **Progress
@@ -408,25 +430,27 @@ as `pipelines: live prewarm queued`. Comparison runs ignore requests.
 
 ### ARM64EC on CrossArch
 
-The ARM64EC DLL runs large texture tiling and detiling jobs, descriptor
-layout decoding and zlib decompression as native ARM64 code. CrossArch
-still translates the x64 game, and D3DMetal handles graphics.
+**Start VODKA.command**, `./start-macos.sh --play`, and Rush Hour use the
+ARM64EC release executable and helper DLL by default on macOS 27 or newer.
+CrossArch runs the x64 game and a few short guest hooks. D3DMetal handles
+graphics. The DLL handles large texture conversions, descriptor decoding
+and decompression.
 
-**Start VODKA.command**, `./start-macos.sh --play` and
-`./start-macos.sh --setup-crossarch` enable ARM64EC by default.
-Setup reuses `arm64ec-w64-mingw32-clang` on your PATH or offers to download
-[LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202).
-To point to an existing installation, set `VODKA_LLVM_MINGW` to its root.
+For setup without playing, run `./start-macos.sh --setup-crossarch`.
+Setup installs the Rust ARM64EC target if needed and looks for LLVM-MinGW
+on your PATH. To use your own tools, set `VODKA_LLVM_MINGW` to the compiler
+root and `VODKA_ARM64EC_SDK` to the [import library root](tools/macos/arm64ec/README.md).
+Setup can reuse a local WinMac SDK read-only. It asks before downloading
+missing tools or libraries.
 
-Look for `ARM64EC enabled` in the play log under
-`~/.cache/vodka-macos/translator-comparison/.play/crossarch-ec/`.
-This mode uses **your regular story save** and a separate shader cache.
-If you played without ARM64EC before, expect a longer first prewarm.
+Look for `VODKA host: ARM64EC release` in Terminal and
+`ARM64EC host executable, x64 guest hooks` in the game log. Regular play
+uses **your regular story save**. The benchmark works on a copy.
+Expect a longer first prewarm if you previously used the x64 preset.
 
-To skip the DLL and its compiler for one launch, run
-`./start-macos.sh --play --no-arm64ec`. For setup only, run
-`./start-macos.sh --setup-crossarch --no-arm64ec`. The explicit
-`--arm64ec` flag still works. See the [comparison guide](tools/macos/arm64ec/README.md)
+For the x64 host without the DLL, run `./start-macos.sh --play --no-arm64ec`.
+Use `./start-macos.sh --setup-crossarch --no-arm64ec` to prepare that host
+without playing. See the [comparison guide](tools/macos/arm64ec/README.md)
 for paired runs with copied saves.
 
 For the playtest settings below, [install and select FSR 4](docs/macos.md#experimental-fsr-4)
@@ -434,7 +458,8 @@ first, then use `./start-macos.sh --play --selective`. Only install
 the hook from a checkout you trust. Its builder runs locally. MetalFX is
 the default upscaler.
 
-**M5 Pro playtest, December 20, 2026.** The game reached its **30 native FPS**
+**M5 Pro playtest, December 20, 2026.** This earlier run used the x64
+host with the ARM64EC helper DLL. The game reached its **30 native FPS**
 cap during play. Over five minutes from the first generated frame, it
 averaged **27.5 native FPS** and **53.9 successful presents/s** including
 generated frames. The median of the one-second render samples was **29.6 FPS**.
@@ -450,9 +475,11 @@ requires a second run on the same route with the DLL disabled.
 
 For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same
 release into `target/macos/` as `MetalSharp-Wine-x86_64.app`. Use **copied
-saves** and quit the first session before launching the second.
+saves** and quit the first session before launching the second. Both
+runtimes need the same x64 executable for this test.
 
 ```sh
+./start-macos.sh --setup-crossarch --no-arm64ec
 ./start-macos.sh --compare-runtime rosetta --probe
 ./start-macos.sh --compare-runtime crossarch --thread-qos --run city1
 ./start-macos.sh --compare-runtime rosetta --thread-qos --run city1

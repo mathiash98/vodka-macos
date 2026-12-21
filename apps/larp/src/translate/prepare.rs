@@ -461,11 +461,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let history = start.elapsed();
     let mut blocked = Duration::ZERO;
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
-        let _producer = Close(&queue);
-        std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
+        let producer = Close(&queue);
+        let status = std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
             queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
         })?;
-        super::spawn_workers(scope, threads, || {
+        let work = || {
             let _worker = Close(&queue);
             let mut stubs = VertexStubs::default();
             while let Some((bytes, hash)) = queue.take(&slots) {
@@ -515,23 +515,29 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                     journal.consume(id);
                 }
             }
-        })?;
-        let mut reporter = ScanReporter::new(print_status);
-        let counts = scan(
-            &paths,
-            Some(&cfg.cache_dir),
-            |bytes, hash, on_wait| {
-                let before = Instant::now();
-                queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
-                blocked += before.elapsed();
-                Ok(())
-            },
-            |files, unique| reporter.report(files, unique, lock(&stats).done),
-        )?;
-        let mut s = lock(&stats);
-        s.total = Some(counts.0);
-        s.report(print_status);
-        Ok((counts, start.elapsed().saturating_sub(blocked + history)))
+        };
+        super::with_workers(scope, threads, Some(status), work, |started| -> Result<_> {
+            // Drop on EOF, scan error or partial worker startup before any
+            // join. This wakes both the consumers and the status listener.
+            let _producer = producer;
+            started?;
+            let mut reporter = ScanReporter::new(print_status);
+            let counts = scan(
+                &paths,
+                Some(&cfg.cache_dir),
+                |bytes, hash, on_wait| {
+                    let before = Instant::now();
+                    queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
+                    blocked += before.elapsed();
+                    Ok(())
+                },
+                |files, unique| reporter.report(files, unique, lock(&stats).done),
+            )?;
+            let mut s = lock(&stats);
+            s.total = Some(counts.0);
+            s.report(print_status);
+            Ok((counts, start.elapsed().saturating_sub(blocked + history)))
+        })
     })?;
 
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);

@@ -23,7 +23,8 @@ class Comparison(unittest.TestCase):
         (self.data/"slot").write_bytes(b"original")
         self.config = self.root/"launcher.json"
         self.config.write_text("{}")
-        for target in [patch.object(t.setup, "CONFIG", self.config), patch.object(t, "HOME", self.root),
+        for target in [patch("audio_follow.OUTPUT", self.root/"audio-follow"),
+                       patch.object(t.setup, "CONFIG", self.config), patch.object(t, "HOME", self.root),
                        patch.object(t.setup, "HOME", self.root), patch.object(t.platform, "mac_ver", return_value=("27.2.1",))]:
             target.start()
             self.addCleanup(target.stop)
@@ -46,10 +47,12 @@ class Comparison(unittest.TestCase):
 
     def test_prefix_and_paths_cannot_inherit_session(self):
         with patch.dict(os.environ, WINE_THREAD_QOS="2", WINEPREFIX="regular", LARP_DATA_DIR="regular", LARP_CACHE_DIR="regular",
-                        LARP_RESOLUTION="640x360", LARP_HEAP_SCATTER="1", ROSETTA_ADVERTISE_AVX="1"):
+                        LARP_RESOLUTION="640x360", LARP_HEAP_SCATTER="1", ROSETTA_ADVERTISE_AVX="1",
+                        D3DM_SAMPLE_NAN_TO_ZERO="0", D3DM_MIN_LOD_CLAMP="0", D3DM_FLUSH_POS_INF_TO_NAN="0"):
             env = t.settings(self.root, "crossarch", self.wine, self.lib)
         self.assertEqual(env["WINEPREFIX"], str(self.root/"prefix"))
-        for key in ("WINE_THREAD_QOS", "LARP_DATA_DIR", "LARP_CACHE_DIR", "ROSETTA_ADVERTISE_AVX", "LARP_HEAP_SCATTER"):
+        for key in ("WINE_THREAD_QOS", "LARP_DATA_DIR", "LARP_CACHE_DIR", "ROSETTA_ADVERTISE_AVX", "LARP_HEAP_SCATTER",
+                    "D3DM_SAMPLE_NAN_TO_ZERO", "D3DM_MIN_LOD_CLAMP", "D3DM_FLUSH_POS_INF_TO_NAN"):
             self.assertNotIn(key, env)
         self.assertEqual(env["LARP_RESOLUTION"], "1280x720")
         self.assertEqual(env["LARP_PERF_OVERLAY"], "1")
@@ -143,7 +146,8 @@ class Comparison(unittest.TestCase):
         self.config.write_text(json.dumps({"game": str(game), "wine": "wine", "gptk": "lib"}))
         (self.root/"data").mkdir()
         (self.root/"data/save").write_bytes(b"save")
-        with patch.object(t, "BINARY", binary), patch("builtins.print"), \
+        ec_host = self.root/"native.exe"
+        with patch.multiple(t, BINARY=binary, EC_HOST=ec_host), patch("builtins.print"), \
                 patch.object(t.setup, "wine_path", return_value=self.wine), \
                 patch.object(t.setup, "resolve_game", return_value=game), \
                 patch.object(t.setup, "gptk_path", return_value=self.lib), \
@@ -250,18 +254,24 @@ class Comparison(unittest.TestCase):
                         self.assertEqual(x[key], "1")
                 series = ["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--1440p"]
                 with patch.dict(os.environ, LARP_THIN_THREADS="6", LARP_DSTORAGE_WORKERS="8", LARP_INFLATE="libdeflate",
-                                LARP_MACOS_RT_VERTEX_COPY="1", LARP_MACOS_RT_SPECIALIZE="1"):
+                                LARP_MACOS_RT_VERTEX_COPY="1", LARP_MACOS_RT_SPECIALIZE="1", LARP_MACOS_BARRIER_LOOKAHEAD="1",
+                                LARP_MACOS_NATIVE_F16="color"):
                     t.main(series)
                 x = run.call_args.kwargs["env"]
+                self.assertNotIn("LARP_MACOS_NATIVE_F16", x)
                 self.assertNotIn("LARP_MACOS_RT_VERTEX_COPY", x)
+                self.assertNotIn("LARP_MACOS_BARRIER_LOOKAHEAD", x)
                 self.assertNotIn("LARP_THIN_THREADS", x)
                 self.assertNotIn("LARP_DSTORAGE_WORKERS", x)
                 self.assertNotIn("LARP_INFLATE", x)
                 self.assertEqual(x["LARP_RESOLUTION"], "2304x1440")
                 self.assertEqual(x["LARP_FRAME_GENERATION"], "off")
                 self.assertTrue(x["WINEPREFIX"].endswith("crossarch-x1080/prefix"))
-                binary.write_bytes(b"VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC Rush Hour")
                 bench = [*series, "--arm64ec", "--vsync", "--thread-qos", "--benchmark", "--rush-hour"]
+                with patch.object(t, "KERNELS", dll), self.assertRaisesRegex(ValueError, "--setup-crossarch"):
+                    t.main(bench)
+                ec_host.write_bytes(t.EC_MARKER + b" VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC Rush Hour")
+                ec_host.chmod(0o755)
                 with patch.object(t, "KERNELS", dll), patch.dict(os.environ, VODKA_BATCH_READBACKS="1"):
                     with patch.dict(os.environ, LARP_BARRIER_PRUNE="0"), self.assertRaisesRegex(ValueError, "requires LARP_BARRIER_PRUNE"):
                         t.main(bench)
@@ -272,12 +282,12 @@ class Comparison(unittest.TestCase):
                         t.main(bench)
                     with patch.dict(os.environ, LARP_MACOS_RT_SPECIALIZE="1"), self.assertRaisesRegex(ValueError, "Rebuild.*LARP_MACOS_RT_VERTEX_COPY"):
                         t.main(bench)
-                shader_flags = ("LARP_MACOS_RT_VERTEX_COPY", "LARP_MACOS_RT_SPECIALIZE",
+                shader_flags = ("LARP_MACOS_BARRIER_LOOKAHEAD", "LARP_MACOS_RT_VERTEX_COPY", "LARP_MACOS_RT_SPECIALIZE",
                                 "LARP_MACOS_GI_PROBES", "LARP_SUBMIT_AHEAD", "LARP_MACOS_FOLIAGE_V2", "LARP_TEXTURE_AT_CACHE",
                                 "LARP_PIXEL_WAVE_SKIP", "LARP_WATER_TAPS", "LARP_SUN_TILE_PACK", "LARP_MACOS_VIEW_SCAN", "LARP_MACOS_SPLIT_UNORM",
                                 "LARP_MESH_DECLARED_PRUNE", "LARP_MACOS_MESH_PACK", "LARP_MACOS_MESH_DEPTH",
-                                "LARP_MACOS_SAT_MUL", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32", "LARP_ONE_QUEUE", "LARP_HEAP_DIRECT", "LARP_OBJECT_DIRECT")
-                binary.write_bytes(binary.read_bytes() + b" VODKA_BATCH_READBACKS LARP_MACOS_FOLIAGE LARP_MACOS_EC_RECORDS "
+                                "LARP_MACOS_SAT_MUL", "LARP_MACOS_LATE_SRV", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32", "LARP_ONE_QUEUE", "LARP_HEAP_DIRECT", "LARP_OBJECT_DIRECT")
+                ec_host.write_bytes(ec_host.read_bytes() + b" VODKA_BATCH_READBACKS LARP_MACOS_FOLIAGE LARP_MACOS_EC_RECORDS "
                                    + " ".join(shader_flags).encode())
                 with patch.object(t, "KERNELS", dll), patch.object(t.host_pressure, "wait_for_cooldown"), \
                         patch.object(t.host_pressure, "monitor"), patch.object(t.benchmark_clocks, "monitor"), \
@@ -294,12 +304,43 @@ class Comparison(unittest.TestCase):
                         t.main(bench)
                     with patch.dict(os.environ, LARP_DSTORAGE_WORKERS="0"), self.assertRaisesRegex(ValueError, "LARP_DSTORAGE_WORKERS"):
                         t.main(bench)
+                    for key in ("LARP_HEAP_COALESCE", "LARP_HEAP_GAP", "LARP_RT_FAST_TRACE",
+                                "D3DM_SAMPLE_NAN_TO_ZERO", "D3DM_MIN_LOD_CLAMP", "D3DM_FLUSH_POS_INF_TO_NAN"):
+                        with patch.dict(os.environ, {key: "typo"}):
+                            self.assertRaisesRegex(ValueError, key, t.main, bench)
+                    settings = dict(LARP_HEAP_COALESCE="1", LARP_HEAP_GAP="4096", LARP_RT_FAST_TRACE="all", LARP_MACOS_NATIVE_F16="color",
+                                    D3DM_SAMPLE_NAN_TO_ZERO="0", D3DM_MIN_LOD_CLAMP="0", D3DM_FLUSH_POS_INF_TO_NAN="1")
+                    with patch.dict(os.environ, LARP_HEAP_DIRECT="0", D3DM_BOUNDS_CHECK="0",
+                                    D3DM_POSITION_INVARIANCE="0", **settings):
+                        with self.assertRaisesRegex(ValueError, "isolated D3DMetal pipeline caches"):
+                            t.main(bench)
+                        ec_host.write_bytes(ec_host.read_bytes() + b" D3DM_SAMPLE_NAN_TO_ZERO D3DM_MIN_LOD_CLAMP D3DM_FLUSH_POS_INF_TO_NAN")
+                        with patch("audio_follow.configure_play", autospec=True) as audio:
+                            t.main(bench)
+                            audio.assert_called_once()
+                            self.assertIs(audio.call_args.args[0], run.call_args.kwargs["env"])
+                        self.assertEqual({k: run.call_args.kwargs["env"][k] for k in settings}, settings)
+                        self.assertNotIn("D3DM_BOUNDS_CHECK", run.call_args.kwargs["env"])
+                        self.assertNotIn("D3DM_POSITION_INVARIANCE", run.call_args.kwargs["env"])
                     with patch.dict(os.environ, LARP_HEAP_DIRECT="parallel"):
                         with self.assertRaisesRegex(ValueError, "Rebuild for LARP_HEAP_DIRECT=parallel"):
                             t.main(bench)
-                        binary.write_bytes(binary.read_bytes() + b" LARP_HEAP_DIRECT=parallel")
+                        ec_host.write_bytes(ec_host.read_bytes() + b" LARP_HEAP_DIRECT=parallel")
                         t.main(bench)
                         self.assertEqual(run.call_args.kwargs["env"]["LARP_HEAP_DIRECT"], "parallel")
+                    series_s = [arg for arg in bench if arg not in ("--vsync", "--1440p", "--series-x")] + ["--series-s"]
+                    with self.assertRaisesRegex(ValueError, "Series S Rush Hour"):
+                        t.main(series_s)
+                    ec_host.write_bytes(ec_host.read_bytes() + b" invalid Series S benchmark preset")
+                    t.main(series_s)
+                    self.assertIn("series-s", run.call_args.args[0])
+                    preset = run.call_args.kwargs["env"]
+                    self.assertNotIn("LARP_VSYNC", preset)
+                    self.assertNotIn("LARP_NO_TEARING", preset)
+                    for key, expected in dict(LARP_RT="hardware", LARP_FRAME_RATE="0", LARP_FRAME_GENERATION="off",
+                                              LARP_UPSCALER="dlss", LARP_UPSCALER_SCALE="0.66666667",
+                                              LARP_RESOLUTION="1920x1080").items():
+                        self.assertEqual(preset[key], expected)
                     t.main([*bench, "--framegen", "--no-vsync"])
                 x = run.call_args.kwargs["env"]
                 self.assertEqual(x["LARP_SHADER_PROFILES"], "*=wideloads")
@@ -322,6 +363,8 @@ class Comparison(unittest.TestCase):
                 self.assertEqual(x["LARP_FRAME_GENERATOR"], "dlss")
                 self.assertEqual(x["LARP_FRAME_GENERATION"], "2x")
                 self.assertEqual(x["LARP_MVFG_FALLBACK"], "0")
+                self.assertEqual(x["VODKA_PROFILE"], "release")
+                self.assertEqual((Path(x["VODKA_COMPARE_BIN"])/"vodka.exe").read_bytes(), ec_host.read_bytes())
                 self.assertEqual(x["LARP_RT"], "hardware")
                 self.assertEqual(x["LARP_FRAME_RATE"], "30")
             history = self.root/"past session"/"pipelines"

@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 
 pub struct Kernels {
+    pub record_uploads: Option<RecordUploads>,
     scatter: Option<Scatter>,
     diff: Option<Diff>,
     pub descriptors: Option<DescriptorKernels>,
@@ -23,6 +24,25 @@ pub struct Kernels {
         u32,
     ),
 }
+
+/// One borrowed D3D12 copy. Only the command data crosses the ABI. The
+/// resources themselves remain owned by the host through fence retirement.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Upload {
+    pub to: usize,
+    pub from: usize,
+    pub at: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub class: usize,
+}
+
+/// The native renderer borrows an open graphics command list and the
+/// resource interfaces for the duration of this call. Zero means rejected
+/// before recording any command. Counts are (regions, bytes) by copy class.
+pub type RecordUploads =
+    unsafe extern "C" fn(*mut c_void, *const Upload, usize, *mut [u64; 8]) -> i32;
 
 /// Destination offsets are inside a single private mapped cut. Borrowing
 /// the source prevents the caller from moving or reusing a scratch vector
@@ -156,20 +176,20 @@ impl DescriptorKernels {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(all(windows, any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu"))))]
 static NATIVE: std::sync::OnceLock<Kernels> = std::sync::OnceLock::new();
 
 #[inline]
 pub fn kernels() -> Option<&'static Kernels> {
-    #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+    #[cfg(all(windows, any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu"))))]
     return NATIVE.get();
-    #[cfg(not(all(windows, target_arch = "x86_64", target_env = "gnu")))]
+    #[cfg(not(all(windows, any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu")))))]
     None
 }
 
 /// Called once, before starting workers. A requested experiment must never
 /// silently report x64 timings for a missing DLL or a mismatched ABI.
-#[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(all(windows, any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu"))))]
 pub fn enable() -> std::io::Result<()> {
     use std::io::Error;
     use std::os::windows::ffi::OsStrExt;
@@ -214,6 +234,7 @@ pub fn enable() -> std::io::Result<()> {
     }
     NATIVE
         .set(Kernels {
+            record_uploads: optional!(c"vodka_record_uploads_v1", RecordUploads),
             scatter: optional!(c"vodka_scatter_copy_v1", Scatter),
             diff: optional!(c"vodka_diff_runs_v1", Diff),
             // Preserve compatibility with installed DLLs for ordinary play.
@@ -234,10 +255,10 @@ pub fn enable() -> std::io::Result<()> {
         .map_err(|_| Error::other("ARM64EC already initialized"))
 }
 
-#[cfg(not(all(windows, target_arch = "x86_64", target_env = "gnu")))]
+#[cfg(not(all(windows, any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu")))))]
 pub fn enable() -> std::io::Result<()> {
     Err(std::io::Error::other(
-        "ARM64EC kernels require the macOS x64 cross build",
+        "ARM64EC kernels require a supported Windows cross build",
     ))
 }
 

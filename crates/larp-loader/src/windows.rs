@@ -92,9 +92,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         crate::console_insn::maybe_start_clzero_stats_reporter();
         let mut wanted = crate::rosetta::wanted();
         wanted.insertq &= !loaded.info.is_dll();
+        wanted.clwb &= !loaded.info.is_dll();
         if wanted.any() {
             // SAFETY: just mapped, and no title code has run.
-            let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) };
+            let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) }
+                .context("applying Apple translation fixes to the mapped image")?;
             let translator = if larp_core::host::on_crossarch() { "CrossArch" } else { "Rosetta" };
             tracing::info!(image = %loaded.path.display(), "code replaced for {translator}: {patched}");
             if !patched.unconfirmed.is_empty() || patched.out_of_reach != 0 {

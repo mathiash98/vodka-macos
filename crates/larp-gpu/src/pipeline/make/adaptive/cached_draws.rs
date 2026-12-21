@@ -238,7 +238,7 @@ fn recover(
         return Recovered::default();
     }
     let mut stalled = VecDeque::new();
-    let mut three_target = VecDeque::new();
+    let mut multi_target = VecDeque::new();
     let mut recent = VecDeque::new();
     let mut companions = VecDeque::new();
     let mut last_was_recent = false;
@@ -289,7 +289,8 @@ fn recover(
                 // Only a complete creation record with both a prior draw
                 // and a successful slow compile qualifies. Never synthesize
                 // a multi-target state from a different shader pair.
-                3 if depth && stalled_before => &mut three_target,
+                3 if depth && stalled_before => &mut multi_target,
+                6 if exact_material_stall(&state, depth, !vertex, hitches.contains(&key)) => &mut multi_target,
                 _ if vertex => return true,
                 1 if !hitches.is_empty() || !rank.is_empty() => {
                     last_was_recent = true;
@@ -301,7 +302,7 @@ fn recover(
             missing.remove(&key);
             bucket.push_front((key, state, record.shaders));
             // Preserve ranked hints even if their creation records are old.
-            if bucket.len() > limit && stalled_before && !rank.is_empty() && matches!(targets, 1 | 3) {
+            if bucket.len() > limit && stalled_before && !rank.is_empty() && matches!(targets, 1 | 3 | 6) {
                 let victim = bucket.iter().enumerate()
                     .max_by_key(|(_, (k, _, _))| rank.get(k.as_str()).copied().unwrap_or(usize::MAX))
                     .map(|(i, _)| i).unwrap();
@@ -341,7 +342,7 @@ fn recover(
         companions = other;
     }
     if !rank.is_empty() {
-        for bucket in [&mut stalled, &mut three_target] {
+        for bucket in [&mut stalled, &mut multi_target] {
             bucket.make_contiguous().sort_by_key(|(k, _, _)| rank.get(k.as_str()).copied().unwrap_or(usize::MAX));
         }
     }
@@ -349,7 +350,7 @@ fn recover(
     // optional six-target draws, even with extended hitch history.
     // Reserve at most two existing stall slots, newest first. The
     // overall reader budget stays unchanged.
-    for draw in three_target.into_iter().take((limit / 8).min(2)).rev() {
+    for draw in multi_target.into_iter().take((limit / 8).min(2)).rev() {
         stalled.push_front(draw);
     }
     companions.extend(recent);
@@ -380,7 +381,8 @@ fn recover(
         if !depth_pair(&pair, depth) || shaders[0].stage != pair[0].0 || shaders[1].stage != "pixel" {
             continue;
         }
-        let priority = record_depth_stall(&state, depth);
+        let priority = record_depth_stall(&state, depth)
+            || exact_material_stall(&state, depth, pair[0].0 == "mesh", hitches.contains(&key));
         let p = Pending::new(shaders, Some(state));
         if p.key() == key && eligible(&p) {
             if priority {
@@ -613,6 +615,36 @@ mod tests {
         assert!(repeat.priority.iter().any(|p| p.key() == key));
         history.remove(&key);
         absent(recover(history, 144, &hitches, true, Some(Depth::Recent(hints)), || false));
+    }
+
+    #[test]
+    #[ignore = "requires a cloned cache and a confirmed six-target mesh stall"]
+    fn replay_exact_six_target_stall() {
+        let dir = std::path::PathBuf::from(std::env::var_os("VODKA_REPLAY_DIR").unwrap());
+        crate::pipeline::blobs::use_pipeline_cache(dir);
+        let history = created::drawn();
+        let mut hitches = created::hitches();
+        let key = std::env::var("VODKA_REPLAY_SIX").unwrap();
+        assert!(history.contains(&key) && hitches.contains(&key));
+        let hints = Some(Depth::Recent(std::slice::from_ref(&key)));
+        let read = |drawn, waits: &HashSet<String>, mode| {
+            let draws = recover(drawn, 144, waits, false, mode, || false);
+            assert!(draws.spare.is_empty() && draws.priority.len() <= 36);
+            let multi: Vec<_> = draws.priority.iter().filter_map(|p| {
+                let targets = p.graphics.as_ref()?.targets.NumRenderTargets;
+                (targets > 1).then_some((p.key(), targets))
+            }).collect();
+            assert!(multi.len() <= 2);
+            multi.contains(&(key.as_str(), 6))
+        };
+        assert!(read(history.clone(), &hitches, hints));
+        assert!(!read(history.clone(), &hitches, None));
+        let mut missing = history.clone();
+        missing.remove(&key);
+        assert!(!read(missing, &hitches, hints));
+        hitches.remove(&key);
+        // A recent hint alone does not prove the six-target wait reached 250 ms.
+        assert!(!read(history, &hitches, hints));
     }
 
     #[test]

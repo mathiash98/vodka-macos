@@ -33,6 +33,8 @@ pub mod rush;
 mod hooks;
 pub mod prepare;
 mod after;
+#[cfg(test)]
+mod guest_test;
 mod relocate;
 mod replay;
 pub mod resolve;

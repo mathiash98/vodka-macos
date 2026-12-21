@@ -312,6 +312,7 @@ impl Lights {
 
 #[derive(Default)]
 struct Driver {
+    waiting_for_seat: bool,
     speed: f32,
     fast_seconds: f32,
     peak_kmh: f32,
@@ -319,20 +320,35 @@ struct Driver {
 }
 
 impl Driver {
-    // The entry animation can put the player at the seat at 17.8 s but
-    // report the vehicle a few ticks later. Recheck only in the existing
-    // 200 ms lead-in. Neither the route clock nor the 18 s drive moves.
+    // A late door animation reached the seat at 18 s on two consecutive
+    // runs before the game confirmed entry. Keep polling with neutral input
+    // near the first car only. Never force entry or shift the route clock.
     fn ready(
+        &mut self,
         last: f32,
         t: f32,
         at: [f32; 3],
-        using_car: impl FnOnce() -> bool,
+        pressed: bool,
+        car: Ped,
+        vehicle: impl FnOnce() -> Ped,
     ) -> Result<bool, String> {
-        if (last < DRIVE as f32 || (last < LAUNCH && t >= LAUNCH)) && !using_car() {
-            if (DEPARTURE..DRIVE as f32).contains(&t) {
+        if last < DRIVE as f32 || self.waiting_for_seat || (last < LAUNCH && t >= LAUNCH) {
+            let current = vehicle();
+            if current == car {
+                self.waiting_for_seat = false;
+            } else if current == [0; 2] && (DEPARTURE..DRIVE as f32).contains(&t) {
                 return Ok(false);
+            } else if current == [0; 2] && pressed && distance(at, CAR) < 1.5
+                && (DRIVE as f32..DRIVE as f32 + 1.25).contains(&t)
+            {
+                if !self.waiting_for_seat {
+                    tracing::warn!(t, ?at, "Rush hour: route disturbance waiting for seat");
+                    self.waiting_for_seat = true;
+                }
+                return Ok(false);
+            } else {
+                return Err(format!("Missed the driver's seat at {t:.1} s near {at:?}"));
             }
-            return Err(format!("Missed the driver's seat at {t:.1} s near {at:?}"));
         }
         Ok(true)
     }
@@ -847,8 +863,8 @@ impl Run {
             // a missed entry instead of teleporting or shifting the timer.
             let goal = road(t);
             let [a, b] = self.ped;
-            if Driver::ready(last, t, at, || {
-                call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) == car
+            if self.driver.ready(last, t, at, self.stick.boarding.is_some(), car, || {
+                call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2)
             })? {
                 if last < LAUNCH && t >= LAUNCH {
                     self.driver = Driver::default();
@@ -914,7 +930,7 @@ impl Run {
                 && distance(at, camera) <= 20.;
             if !valid
                 || !downtown::visible(n, true)
-                || (driving && !in_car)
+                || (driving && !in_car && !self.driver.waiting_for_seat)
                 || ((53.0..APPROACH).contains(&t) && in_car)
             {
                 return Err(format!(
@@ -927,6 +943,10 @@ impl Run {
             }
         }
         Ok(Step::Playing(elapsed))
+    }
+
+    pub(super) fn missed_action(&self) -> bool {
+        self.pursuit.missed_action
     }
 
     pub(super) fn release(&mut self, n: &Natives<'_>) {
@@ -960,14 +980,32 @@ impl Run {
 #[test]
 fn rush_hour_boarding_rechecks_until_drive_without_forcing_entry() {
     let seat = [-793.2006, -17.371868, 1.9452028];
-    assert!(Driver::ready(17.76, 17.8, seat, || true).unwrap());
-    assert!(!Driver::ready(17.76, 17.8, seat, || false).unwrap());
-    assert!(!Driver::ready(17.8, 17.91, seat, || false).unwrap());
-    assert!(Driver::ready(17.91, 17.96, seat, || true).unwrap());
-    assert!(Driver::ready(17.96, 18., seat, || false).is_err());
-    assert!(Driver::ready(17.76, 18.04, seat, || false).is_err());
-    assert!(Driver::ready(18., 18.04, seat, || panic!("already checked")).unwrap());
-    assert!(Driver::ready(LAUNCH - 0.04, LAUNCH, seat, || false).is_err());
+    let car = [1, 2];
+    let mut driver = Driver::default();
+    assert!(driver.ready(17.76, 17.8, seat, true, car, || car).unwrap());
+    assert!(!driver.ready(17.76, 17.8, seat, true, car, || [0; 2]).unwrap());
+    assert!(!driver.ready(17.8, 17.91, seat, true, car, || [0; 2]).unwrap());
+    assert!(driver.ready(17.91, 17.96, seat, true, car, || car).unwrap());
+    assert!(driver.ready(17.96, 18., seat, false, car, || [0; 2]).is_err());
+    assert!(driver.ready(17.76, 18.04, START, true, car, || [0; 2]).is_err());
+    assert!(driver.ready(18., 18.04, seat, true, car, || panic!("already checked")).unwrap());
+    assert!(driver.ready(LAUNCH - 0.04, LAUNCH, seat, true, car, || [0; 2]).is_err());
+}
+
+#[test]
+fn rush_hour_delayed_seat_never_drives_before_confirmation() {
+    let at = [-793.2199, -17.430157, 2.5758448];
+    let car = [1, 2];
+    let mut driver = Driver::default();
+    assert!(driver.ready(17.98, 18.02, at, true, car, || [2, 1]).is_err());
+    assert!(!driver.ready(17.98, 18.02, at, true, car, || [0; 2]).unwrap());
+    assert!(driver.waiting_for_seat);
+    assert!(!driver.ready(18.02, 18.12, at, true, car, || [0; 2]).unwrap());
+    assert!(driver.ready(18.12, 18.25, at, true, car, || car).unwrap());
+    assert!(!driver.waiting_for_seat);
+    let mut missed = Driver::default();
+    assert!(!missed.ready(17.98, 18.01, at, true, car, || [0; 2]).unwrap());
+    assert!(missed.ready(18.01, 19.25, at, true, car, || [0; 2]).is_err());
 }
 
 #[test]

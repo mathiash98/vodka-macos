@@ -7,15 +7,16 @@ usage() {
     cat <<'HELP'
 VODKA for Apple silicon
   ./start-macos.sh                         Set up and play using the default runtime
-  ./start-macos.sh --play                  CrossArch + ARM64EC, 1080p, full prewarm
+  ./start-macos.sh --play                  CrossArch + ARM64EC host, 1080p, full prewarm
   ./start-macos.sh --play --series-x       Native 1080p, hardware RT, 30 FPS cap, no frame generation
   ./start-macos.sh --play --series-x --1440p    Native 2304x1440 (16:10), hardware RT
   ./start-macos.sh --benchmark --record drive    Record a 36-second drive from a save copy
   ./start-macos.sh --benchmark             Replay your saved benchmark automatically
   ./start-macos.sh --benchmark --rush-hour Run PengVIn's scripted 150-second benchmark
   ./start-macos.sh --play --selective      Start sooner with selective prewarming
-  ./start-macos.sh --play --no-arm64ec     Use CrossArch without the native DLL
-  ./start-macos.sh --setup-crossarch       Build CrossArch + ARM64EC without playing
+  ./start-macos.sh --play --no-arm64ec     Use the x64 host without the native DLL
+  ./start-macos.sh --setup-audio           Retry live output setup for CrossArch play and benchmarks
+  ./start-macos.sh --setup-crossarch       Set up CrossArch + ARM64EC host and DLL
   ./start-macos.sh --setup-crossarch --choose   Select a moved game
   ./start-macos.sh --play --check          Check CrossArch runtime files only
   ./start-macos.sh --play --probe          Test CrossArch and GPU without the game
@@ -36,6 +37,8 @@ CrossArch play options
 Benchmark options
   --benchmark [--name NAME] [--record drive|run [--seconds 10-600]]
   --benchmark --rush-hour [--name NAME] [--1440p] [--framegen]
+  --benchmark --rush-hour --series-s [--name NAME]
+      Series S, 720p to 1080p, hardware RT, uncapped, no generated frames
   Benchmarks default to Series X, native 1080p, hardware RT and a private save.
   Rush Hour copies the current save or a named recording's starting save.
   --1440p selects 2304x1440 (16:10). --framegen requests MetalFX 2x.
@@ -82,6 +85,12 @@ check_running() {
         exit 1
     fi
 }
+if [ "${1:-}" = --setup-audio ]; then
+    shift
+    cd "$root"
+    check_running
+    exec /usr/bin/python3 -B tools/macos/audio_follow.py --install "$@"
+fi
 if [ "${1:-}" = --benchmark ]; then
     shift
     cd "$root"
@@ -90,6 +99,11 @@ if [ "${1:-}" = --benchmark ]; then
         exit 1
     fi
     check_running
+    for arg in "$@"; do
+        if [ "$arg" = --series-s ]; then
+            exec /usr/bin/python3 -B tools/macos/play.py crossarch --thread-qos --output 1080p --play --arm64ec --benchmark "$@"
+        fi
+    done
     exec /usr/bin/python3 -B tools/macos/play.py crossarch --thread-qos --output 1080p --vsync --play --arm64ec --series-x --benchmark "$@"
 fi
 if [ "${1:-}" = --play ]; then

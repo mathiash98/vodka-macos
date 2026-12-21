@@ -1,7 +1,7 @@
 # VODKA on Apple silicon
 
-This fork cross-compiles the Windows x64 CLI and runs it with Wine and
-D3DMetal. On macOS 27 or later, the default launcher selects
+This fork builds VODKA for Windows ARM64EC and runs the x64 game through
+Wine and D3DMetal. On macOS 27 or later, the default launcher selects
 [CrossArch](../README.md#crossarch-on-apple-silicon) with ARM64EC and offers to install ARM64
 MetalSharp Wine with bundled GPTK. Earlier macOS versions use Rosetta 2.
 See the [runtime measurements](../README.md#gameplay-results-on-one-m5-pro)
@@ -29,7 +29,7 @@ zero generated frames and zero DXR builds. Exclude it from gameplay results.
 
 Start with [the macOS launcher](../README.md#quick-start). Use
 `./start-macos.sh --setup-crossarch "/path/to/game"` to select the game
-and build without playing. Append `--no-arm64ec` to skip the native DLL.
+and build without playing. Append `--no-arm64ec` to build the x64 host without the DLL.
 `./start-macos.sh --play --check` checks runtime files without installing
 anything. For x64 Wine use `--setup` to build and `--check` to validate paths.
 The launcher accepts a folder or a renamed executable for the known
@@ -86,7 +86,7 @@ Set these options before launch. Omit them to use the usual settings.
 For example, from a configured main checkout or ZIP, run
 `LARP_ANISOTROPY=16 LARP_PHOTO_DIR="$HOME/Pictures/Game" ./start-macos.sh --play`.
 In a built development branch, use
-`./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --prewarm`
+`./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --prewarm`
 with the same environment variables.
 
 | Option | Effect |
@@ -123,7 +123,7 @@ For 16:10, run `./start-macos.sh --play --series-x --1440p`. This requests
 size to request MetalFX 2×. A generated frame does not advance the game.
 60 displayed FPS requires 30 real FPS and successful interpolation.
 
-On a development branch with the game and ARM64EC DLL already built, use
+On a development branch with the ARM64EC host and DLL already installed, use
 
 ```sh
 ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --series-x --prewarm
@@ -170,21 +170,38 @@ python3 tools/macos/fsr4.py --install --inline-metal4 --source /path/to/fsr4-nat
 LARP_MACOS_FSR4_INLINE=1 ./start-macos.sh --play --fsr4 full-rg
 ```
 
-**Follow the default sound output** requires the signed MetalSharp Wine
-v15 app, trusted matching [Wine source](https://github.com/metalsharp/MetalSharp-Wine/tree/fd68ac7c0611e34f83c2ede1614b05d448afbb12)
-and an ARM64 Wine build directory containing its generated headers.
-The commands below build a private CoreAudio driver, check it without
-playing sound and select a separate Wine prefix. The signed app stays
-untouched. Shared playback that opened the default output follows changes
-in macOS Sound. Capture, exclusive streams and explicitly selected other
-outputs stay on their original devices. Allow a short pause during a
-switch. Adapted from [soulsded's MacBox work](https://github.com/srt54558/macbox-gdk/commit/79e1cb7).
+#### Switch audio outputs during play
 
-```sh
-python3 tools/macos/audio_follow.py --build --source /path/to/wine --headers /path/to/wine-build
-python3 tools/macos/audio_follow.py --probe
-LARP_MACOS_AUDIO_FOLLOW_DEFAULT=1 ./start-macos.sh --play
-```
+Live switching is the default for CrossArch play and benchmarks with
+MetalSharp Wine v15. The first interactive setup asks
+before downloading an 84 MB [pinned Wine source archive](https://github.com/metalsharp/MetalSharp-Wine/tree/fd68ac7c0611e34f83c2ede1614b05d448afbb12).
+It checks the archive digest, generates the audio headers with Wine’s
+own IDL compiler and builds a private ARM64 CoreAudio driver. The signed
+Wine app and the original prefix stay untouched. The launcher enables
+the driver after a silent probe passes. If you decline, VODKA remembers
+that choice in this checkout. To retry, close the game and run
+`./start-macos.sh --setup-audio` in Terminal. Unattended launches reuse
+the installed driver and never prompt for a download.
+
+Start normally. Select **Control Center → Sound → AirPods** or pick the
+Mac speakers. The driver checks the default every half second and moves
+shared playback when the new device is ready. Allow a brief interruption.
+It leaves microphones, exclusive streams and other explicitly selected
+outputs alone. A failed handoff keeps the old output active and retries.
+Look for `vodkaaudio: switched render device` in the game log.
+
+If the device or driver fails the startup check, the launcher warns and
+uses standard Wine audio. Use `LARP_MACOS_AUDIO_FOLLOW_DEFAULT=0` for a
+single launch with the standard driver, or `=1` to require the private
+driver and stop on a failed check. Run `python3 tools/macos/audio_follow.py --probe`
+to check the installation without starting the game.
+
+For an offline build, supply the matching source tarball with
+`./start-macos.sh --setup-audio --archive PATH`. Developers with a matching
+Wine source and build directory can still use `tools/macos/audio_follow.py
+--build --source PATH --headers PATH` and request the driver with
+`LARP_MACOS_AUDIO_FOLLOW_DEFAULT=1`. Adapted from
+[soulsded’s MacBox work](https://github.com/srt54558/macbox-gdk/commit/79e1cb7).
 
 #### Replaying a gameplay benchmark
 
@@ -196,6 +213,12 @@ use a free-roam save with control of the player. The game loads the
 starting location, sets the clock to 17:45 and requests sunny weather.
 Allow time for streaming, vehicle creation and an eight-second warmup.
 There are 150 measured seconds and a two-second cooldown.
+
+Add `--series-s` for an uncapped 1280×720 to 1920×1080 MetalFX run with
+hardware ray tracing and no generated frames. This preset requires the
+updated CrossArch executable. The report checks the console profile,
+MetalFX input and output, applied frame cap (zero), VSync, generated
+frame count and actual DXR builds. Compare runs within one preset.
 
 Rush Hour steers toward fixed waypoints, adjusts velocity and clears
 blocking ambient vehicles. It checks both vehicle entries before driving.
@@ -1755,7 +1778,9 @@ up to 64 additional predictions per loading worker.
   only exact previous draw keys, rechecks each resolved pipeline and
   spends at most one slot per worker on those reconstructed states.
   Successful one- and three-target depth draws that wait at least
-  250 ms leave long-term hints. A separate local list keeps the latest
+  250 ms leave long-term hints. Six-target mesh/pixel draws qualify
+  only after a successful wait of at least 250 ms and require the full
+  original graphics state for replay. A separate local list keeps the latest
   128 distinct depth pipelines that took at least 100 ms. Several such
   waits can delay a single frame. The reader gives recent stalls priority
   over the order in which materials were originally created.
@@ -1769,7 +1794,7 @@ up to 64 additional predictions per loading worker.
 
   Depth replay still takes at most two of eight recovery slots per worker.
   It reserves one slot per two workers for neighbouring materials when
-  available. At most two stall slots go to exact three-target records.
+  available. Exact three- and six-target records share at most two stall slots.
   Vertex/pixel pairs require a recorded stall, an exact prior draw and
   the original graphics state, including the input layout. They never
   supply a state to another shader pair. Series X retains its own

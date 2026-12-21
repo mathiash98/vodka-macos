@@ -1,5 +1,6 @@
 """Check private audio driver activation without running Wine or opening a device."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,81 @@ class AudioFollow(unittest.TestCase):
             change = patch.object(audio, name, path)
             change.start()
             self.addCleanup(change.stop)
+
+    @patch("audio_follow.enable")
+    def test_install_is_remembered_for_play_and_can_be_disabled(self, enable):
+        with patch.dict(os.environ, {}, clear=True):
+            audio.configure_play(self.env, self.home, Path("wine"))
+            enable.assert_not_called()
+            marker = self.home / "enabled"
+            marker.write_text(audio.signature())
+            audio.configure_play(self.env, self.home, Path("wine"))
+            enable.assert_called_once_with(self.env, self.home, Path("wine"))
+            enable.reset_mock()
+            os.environ["LARP_MACOS_AUDIO_FOLLOW_DEFAULT"] = "0"
+            audio.configure_play(self.env, self.home, Path("wine"))
+            enable.assert_not_called()
+
+    @patch("audio_follow.sys.stdin.isatty", return_value=True)
+    @patch("audio_follow.build_pinned")
+    @patch("audio_follow.enable")
+    def test_default_setup_probes_once_and_reuses_verified_install(self, enable, build, tty):
+        with patch.dict(os.environ, {}, clear=True):
+            wine = Path("wine")
+            for _ in range(2):
+                audio.setup_default(wine, Path("lib"))
+            build.assert_called_once_with(wine, None)
+            enable.assert_called_once()
+            self.assertEqual((self.home / "enabled").read_text().strip(), audio.signature())
+            audio.configure_play(self.env, self.home, wine)
+            self.assertEqual(enable.call_count, 2)
+
+    @patch("audio_follow.sys.stdin.isatty", return_value=False)
+    @patch("audio_follow.install", side_effect=SystemExit("declined"))
+    def test_no_prompts_on_opt_out_headless_or_after_decline(self, install, tty):
+        with patch.dict(os.environ, {}, clear=True):
+            audio.setup_default(None, None)
+            self.assertFalse((self.home / "declined").exists())
+            tty.return_value = True
+            with patch.dict(os.environ, LARP_MACOS_AUDIO_FOLLOW_DEFAULT="0"):
+                audio.setup_default(None, None)
+            install.assert_not_called()
+            for _ in range(2):
+                audio.setup_default(None, None)
+            install.assert_called_once()
+            self.assertTrue((self.home / "declined").is_file())
+
+    @patch("audio_follow.sys.stdin.isatty", return_value=True)
+    @patch("audio_follow.build_pinned")
+    @patch("audio_follow.enable", side_effect=ValueError("probe failed"))
+    def test_failed_setup_does_not_mark_driver_ready(self, enable, build, tty):
+        with patch.dict(os.environ, {}, clear=True):
+            audio.setup_default(Path("wine"), Path("lib"))
+            self.assertFalse((self.home / "enabled").exists())
+            self.assertFalse((self.home / "declined").exists())
+
+    @patch("audio_follow.enable", side_effect=ValueError("device unavailable"))
+    def test_auto_falls_back_but_explicit_activation_reports_error(self, enable):
+        with patch.dict(os.environ, {}, clear=True):
+            (self.home / "enabled").write_text(audio.signature())
+            audio.configure_play(self.env, self.home, Path("wine"))
+            enable.assert_called_once()
+            self.assertEqual(self.env, self.original)
+            self.driver.write_bytes(b"changed")
+            audio.configure_play(self.env, self.home, Path("wine"))
+            enable.assert_called_once()
+            os.environ["LARP_MACOS_AUDIO_FOLLOW_DEFAULT"] = "1"
+            with self.assertRaisesRegex(ValueError, "device unavailable"):
+                audio.configure_play(self.env, self.home, Path("wine"))
+
+    @patch("audio_follow.runtime")
+    @patch("audio_follow.shutil.which", return_value="gcc")
+    @patch("audio_follow.subprocess.run")
+    def test_refuses_wrong_source_archive_before_extraction(self, run, which, runtime):
+        (self.home / "widl").touch(mode=0o755)
+        with self.assertRaisesRegex(ValueError, "incompatible MetalSharp"):
+            audio.build_pinned(self.home / "wine", self.probe)
+        run.assert_not_called()
 
     @patch("audio_follow.runtime")
     @patch("audio_follow.subprocess.run")

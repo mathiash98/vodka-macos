@@ -92,9 +92,50 @@ class Route(unittest.TestCase):
         self.assertFalse(result["comparable"])
         self.assertEqual(result["frames"], 1499)
         self.assertEqual(result["disturbances"], [{"kind": "system pause", "t": 140.53}])
+        unscored = lines[-1].replace("benchmark end complete", "benchmark end Rush Hour missed action")
+        result, _ = b.inspect(lines[:-1] + [unscored], "rush-hour", 150, None)
+        self.assertEqual(result["frames"], 1499)
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["disturbances"], [dict(kind="missed action")])
+        for event, expected in (
+                ("missed charge t=85.6 placed=2 expected=3",
+                 dict(kind="missed charge", t=85.6, placed=2, expected=3)),
+                ("missed pistol burst t=92.01 aim=89.25",
+                 dict(kind="missed pistol burst", t=92.01, aim=89.25))):
+            missed = "2027-01-15T08:01:32Z WARN Rush hour: " + event
+            result, _ = b.inspect(lines[:-1] + [missed, unscored], "rush-hour", 150, None)
+            self.assertEqual(result["frames"], 1499)
+            self.assertFalse(result["valid"])
+            self.assertFalse(result["comparable"])
+            self.assertEqual(result["disturbances"], [expected])
         del lines[40]
         result, _ = b.inspect(lines, "rush-hour", 150, None)
         self.assertFalse(result["valid"])
+
+    def test_series_s_requires_actual_uncapped_720p_and_hardware_rt(self):
+        lines = [line.replace("Xbox Series X", "Xbox Series S").replace("input=1920x1080", "input=1280x720")
+                 for line in list(take())[:7]]
+        lines.extend(["settings the title's first settings apply: ours put in: frame_rate 0 (the title's 30)",
+                      "swap chain: presenting to a window vsync=false sync_interval=0"])
+        start = dt.datetime(2027, 1, 15, 8, tzinfo=dt.timezone.utc)
+        for i in range(1, 1501):
+            t = start + dt.timedelta(milliseconds=i * 100)
+            lines.append(f"{t.isoformat()} WARN hitch: frame interval exceeded threshold dt_ms=100 draws=4000")
+        lines.append("2027-01-15T08:02:32Z INFO benchmark end complete")
+        def score(rows):
+            return b.inspect(rows, b.RUSH_HOUR, 150, None, series_s=True)[0]
+        result = score(lines)
+        self.assertTrue(result["valid"], result["reasons"])
+        self.assertEqual(result["preset"], dict(console="Series S", render="1280x720", output="1920x1080",
+                                                 fps_cap=0, upscaler="MetalFX", frame_generation="off",
+                                                 ray_tracing="hardware"))
+        for before, after in [("Xbox Series S", "Xbox Series X"), ("frame_rate 0", "frame_rate 30"),
+                              ("vsync=false", "vsync=true"), ("sync_interval=0", "sync_interval=1"),
+                              ("input=1280", "input=1920"), ("output=1920", "output=1280"),
+                              ("generated=0", "generated=2"), ("recorded=1", "recorded=0")]:
+            with self.subTest(before=before):
+                self.assertFalse(score([line.replace(before, after) for line in lines])["valid"])
 
     def test_rush_hour_named_seed_is_verified_and_read_only(self):
         take = self.home / "benchmarks" / "default"
@@ -172,7 +213,7 @@ class Route(unittest.TestCase):
         self.assertNotIn("LARP_CAPTURE", normal)
         self.assertNotIn("LARP_CAPTURE_FRAMES", normal)
         direct = {"LARP_ONE_QUEUE": "1", "LARP_HEAP_DIRECT": "1", "LARP_OBJECT_DIRECT": "1",
-                  "LARP_MACOS_RT_SPECIALIZE": "1", "LARP_MACOS_RT_VERTEX_COPY": "1",
+                  "LARP_MACOS_RT_SPECIALIZE": "1", "LARP_MACOS_RT_VERTEX_COPY": "1", "LARP_MACOS_BARRIER_LOOKAHEAD": "1",
                   "LARP_MACOS_FOLIAGE": "1", "LARP_MACOS_FOLIAGE_V2": "1",
                   "LARP_TEXTURE_AT_CACHE": "1", "LARP_PIXEL_WAVE_SKIP": "1", "LARP_WATER_TAPS": "1",
                   "LARP_SUN_TILE_PACK": "1",
@@ -181,11 +222,17 @@ class Route(unittest.TestCase):
                   "LARP_MACOS_HITCH_REPLAY": "history", "LARP_INFLATE": "libdeflate"}
         session.configure(direct.copy())
         self.assertEqual(session.experiments, direct)
+        session.configure({"LARP_MACOS_NATIVE_F16": "color"})
+        self.assertEqual(session.experiments["LARP_MACOS_NATIVE_F16"], "color")
+        streaming = {"LARP_HEAP_COALESCE": "1", "LARP_HEAP_GAP": "4096", "LARP_RT_FAST_TRACE": "all",
+                     "D3DM_SAMPLE_NAN_TO_ZERO": "0", "D3DM_MIN_LOD_CLAMP": "0", "D3DM_FLUSH_POS_INF_TO_NAN": "1"}
+        session.configure(streaming.copy())
+        self.assertEqual(session.experiments, streaming)
         replay = {"LARP_MACOS_FAST_RCP": "1", "LARP_MACOS_NATIVE_F16": "extended",
                   "LARP_MACOS_FOLIAGE": "1", "LARP_MACOS_EC_RECORDS": "1",
                   "LARP_BARRIER_PRUNE": "1", "VODKA_BATCH_READBACKS": "1",
                   "LARP_MESH_DECLARED_PRUNE": "1", "LARP_MACOS_MESH_PACK": "1", "LARP_MACOS_MESH_DEPTH": "1",
-                  "LARP_MACOS_SAT_MUL": "1", "LARP_MACOS_WAVE_PAIR": "1", "LARP_MACOS_MASK32": "1"}
+                  "LARP_MACOS_SAT_MUL": "1", "LARP_MACOS_LATE_SRV": "1", "LARP_MACOS_WAVE_PAIR": "1", "LARP_MACOS_MASK32": "1"}
         replay.update(LARP_SHADER_PROFILES="*=wideloads", LARP_MACOS_VIEW_SCAN="1")
         session.configure(replay, visuals=True, motion=True)
         self.assertEqual(session.experiments["LARP_SHADER_PROFILES"], "*=wideloads")
@@ -202,7 +249,7 @@ class Route(unittest.TestCase):
         self.assertEqual(session.experiments["LARP_MACOS_EC_RECORDS"], "1")
         self.assertEqual(session.experiments["VODKA_BATCH_READBACKS"], "1")
         for key in ("LARP_MESH_DECLARED_PRUNE", "LARP_MACOS_MESH_PACK", "LARP_MACOS_MESH_DEPTH",
-                    "LARP_MACOS_SAT_MUL", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32"):
+                    "LARP_MACOS_SAT_MUL", "LARP_MACOS_LATE_SRV", "LARP_MACOS_WAVE_PAIR", "LARP_MACOS_MASK32"):
             self.assertEqual(session.experiments[key], "1")
         result = dict(start="2027-01-15T08:00:00Z", end="2027-01-15T08:00:06Z",
                       comparable=True, reasons=[])

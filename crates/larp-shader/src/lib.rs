@@ -78,6 +78,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/mesh_link.rs"),
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/metal_color.rs"),
         include_str!("emit/bitcode/opt/metal_interpolation.rs"),
         include_str!("emit/bitcode/opt/metal_masks.rs"),
         include_str!("emit/bitcode/opt/metal_pages.rs"),

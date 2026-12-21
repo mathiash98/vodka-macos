@@ -143,6 +143,7 @@ pub(super) struct Pursuit {
     pistol: Weapon,
     c4: Weapon,
     crossing_fire: bool,
+    pub(super) missed_action: bool,
     stick: LookStick,
     police: Police,
     charges: u64,
@@ -160,6 +161,7 @@ impl Pursuit {
             pistol: Weapon::new(n, ped, PISTOL),
             c4: Weapon::new(n, ped, C4),
             crossing_fire: false,
+            missed_action: false,
             stick: LookStick::default(),
             police: Police::default(),
             charges: 0,
@@ -220,8 +222,11 @@ impl Pursuit {
                     .take()
                     .zip(self.pistol.count(n, self.ped))
                     .map_or(0, |(before, after)| before.saturating_sub(after));
+                // A missed input still leaves a useful highway trace. Mark the
+                // changed workload so the scorer excludes it from comparisons.
                 if shots == 0 {
-                    return Err(format!("No pistol shots after the explosion at {aim:.1} s"));
+                    self.missed_action = true;
+                    tracing::warn!(t, aim, "Rush hour: missed pistol burst");
                 }
                 tracing::info!(
                     t,
@@ -277,7 +282,13 @@ impl Pursuit {
         if crossed(DRAW) || crossed(REDRAW) {
             let expected = CHARGES[usize::from(t >= FLEE)];
             if self.used != expected as u64 {
-                return Err(format!("Placed {} of {expected} C4 charges", self.used));
+                // Continue a single missed throw. Keep the original timing
+                // and require both explosions and the police search at finish.
+                if self.used != (expected - 1) as u64 {
+                    return Err(format!("Placed {} of {expected} C4 charges", self.used));
+                }
+                self.missed_action = true;
+                tracing::warn!(t, placed = self.used, expected, "Rush hour: missed charge");
             }
             self.pistol
                 .refill(n, self.ped, if t < FLEE { 60 } else { 8 })?;

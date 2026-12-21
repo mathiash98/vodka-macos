@@ -181,6 +181,7 @@ static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPT
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_track_cell"))]
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
     let cells = TRACK_CACHE.with(|cache| {
@@ -221,6 +222,7 @@ static SHADOW_VIEWS: [Shard<ViewKey, usize>; SHARDS] = [const { Shard::EMPTY }; 
 /// (they have one descriptor), and a use begins and ends within one call
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_shadow_view"))]
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
     let view = VIEW_CACHE.with(|cache| {
@@ -981,25 +983,8 @@ mod tests {
     // was replaced by a `jmp` to the split stub (`SiteHook::Jump`): the stub
     // must make the call itself, with the arguments and stack of the call
     // site, and come back to the instruction after it with the result.
-    std::arch::global_asm!(
-        "
-        .globl larp_test_site_5120
-    larp_test_site_5120:
-        push rbx
-        sub rsp, 0x20
-        mov rbx, rsp
-        jmp larp_light_at_5120
-        .globl larp_test_resume_5120
-    larp_test_resume_5120:
-        cmp rbx, rsp
-        jne 2f
-        add rsp, 0x20
-        pop rbx
-        ret
-    2:
-        ud2
-        "
-    );
+    #[cfg(not(target_arch = "arm64ec"))]
+    std::arch::global_asm!(include_str!("light_tests_x64.s"));
 
     unsafe extern "C" {
         fn larp_test_site_5120(a: u64, b: u64) -> u64;
@@ -1020,37 +1005,6 @@ mod tests {
             assert_eq!(unsafe { larp_test_site_5120(a, b) }, a.wrapping_mul(3) ^ b);
         }
     }
-
-    std::arch::global_asm!(
-        "
-        .globl larp_test_site_3f
-    larp_test_site_3f:
-        push rbx
-        push rdi
-        push rbp
-        push r12
-        sub rsp, 0x28
-        mov rbp, rsp
-        mov rbx, r8
-        mov rdi, r9
-        mov r12, r9
-        jmp larp_light_at_3f
-        .globl larp_test_resume_3f
-    larp_test_resume_3f:
-        cmp rbp, rsp
-        jne 2f
-        cmp rdi, r12
-        jne 2f
-        add rsp, 0x28
-        pop r12
-        pop rbp
-        pop rdi
-        pop rbx
-        ret
-    2:
-        ud2
-        "
-    );
 
     unsafe extern "C" {
         fn larp_test_site_3f(a: u64, b: u64, fake_rbx: u64, fake_rdi: u64) -> u64;
@@ -1144,226 +1098,9 @@ unsafe extern "C" {
 // the slot and the kind on the stack, returns the cell in rax and keeps
 // every other register and the flags; the two that clear keep the flags
 // themselves, the others stand before a `test` or a `cmp`.
+#[cfg(not(target_arch = "arm64ec"))]
 std::arch::global_asm!(
-    "
-    .globl larp_track_cell
-larp_track_cell:
-    pushfq
-    push rbp
-    mov rbp, rsp
-    push rcx
-    push rdx
-    push r8
-    push r9
-    push r10
-    push r11
-    lea rsp, [rsp - 0x80]
-    and rsp, -16
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    movups [rsp + 0x60], xmm4
-    movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
-    call {cell}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    movups xmm4, [rsp + 0x60]
-    movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    pop rbp
-    popfq
-    ret
-
-    .globl larp_shadow_view
-larp_shadow_view:
-    pushfq
-    push rbp
-    mov rbp, rsp
-    push rcx
-    push rdx
-    push r8
-    push r9
-    push r10
-    push r11
-    lea rsp, [rsp - 0x80]
-    and rsp, -16
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    movups [rsp + 0x60], xmm4
-    movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
-    call {view}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    movups xmm4, [rsp + 0x60]
-    movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    pop rbp
-    popfq
-    ret
-
-    .globl larp_shadow_view_r12
-larp_shadow_view_r12:
-    pushfq
-    cmp eax, 80
-    jae 1f
-    mov rax, [rax + rdx]
-    mov r12, [rax + rcx*8]
-    popfq
-    ret
-1:  push rdx
-    push rax
-    push rcx
-    call larp_shadow_view
-    lea rsp, [rsp + 24]
-    mov r12, rax
-    popfq
-    ret
-
-    .globl larp_shadow_view_r15
-larp_shadow_view_r15:
-    pushfq
-    cmp eax, 80
-    jae 1f
-    mov rax, [rax + rdx]
-    mov r15, [rax + rcx*8]
-    popfq
-    ret
-1:  push rdx
-    push rax
-    push rcx
-    call larp_shadow_view
-    lea rsp, [rsp + 24]
-    mov r15, rax
-    popfq
-    ret
-
-    .globl larp_track_load_first
-larp_track_load_first:
-    cmp edi, 5
-    jae 1f
-    mov r12, [r13 + rdi*8]
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov r12, [rax]
-    pop rax
-    ret
-
-    .globl larp_track_store_first
-larp_track_store_first:
-    cmp edi, 5
-    jae 1f
-    mov [r13 + rdi*8], r12
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov [rax], r12
-    pop rax
-    ret
-
-    .globl larp_track_clear_second
-larp_track_clear_second:
-    pushfq
-    cmp edi, 5
-    jae 1f
-    mov qword ptr [r13 + rdi*8 + 0x28], 0
-    popfq
-    ret
-1:  push rax
-    push r13
-    push rdi
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov qword ptr [rax], 0
-    pop rax
-    popfq
-    ret
-
-    .globl larp_track_load_second
-larp_track_load_second:
-    cmp r12d, 5
-    jae 1f
-    mov rbx, [r14 + r12*8 + 0x28]
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov rbx, [rax]
-    pop rax
-    ret
-
-    .globl larp_track_store_second
-larp_track_store_second:
-    cmp r12d, 5
-    jae 1f
-    mov [r14 + r12*8 + 0x28], rbx
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 1
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov [rax], rbx
-    pop rax
-    ret
-
-    .globl larp_track_clear_first
-larp_track_clear_first:
-    pushfq
-    cmp r12d, 5
-    jae 1f
-    mov qword ptr [r14 + r12*8], 0
-    popfq
-    ret
-1:  push rax
-    push r14
-    push r12
-    push 0
-    call larp_track_cell
-    lea rsp, [rsp + 24]
-    mov qword ptr [rax], 0
-    pop rax
-    popfq
-    ret
-    ",
+    include_str!("track_x64.s"),
     cell = sym track_cell,
     view = sym shadow_view,
 );
@@ -2951,9 +2688,8 @@ fn light_prof_now_us() -> u64 {
 #[inline]
 unsafe fn read_tls_base() -> usize {
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
-    let table: *const usize;
     unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+        let table = larp_core::host::thread_tls_array() as *const usize;
         *table.add(idx)
     }
 }
@@ -3443,6 +3179,7 @@ unsafe fn clear_p11_rt_active_flag(gctx: usize) {
 /// Part B (`role == 2`), or Part C (`role == 3`), binds the pure per-thread
 /// `gctx` deferred lighting globals (zero draws), writes the exact `rdi`
 /// value the target block expects to `out_rdi`, and returns the target jump address.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_light_at_3f"))]
 extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role != 2 && role != 3 && role != 4 {
@@ -3502,6 +3239,7 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
 /// Called by `larp_light_at_5120` (`0x15b5120: call 0x50ccb70`, right after
 /// depth copy + `UnlockRT(0x4fa7ab0)`, at exact RT-depth=0, crossing=0).
 /// In 4-way split mode, Part A1 (`role == 1`) jumps directly to Epilog.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_light_at_5120"))]
 extern "C" fn on_light_at_5120() -> usize {
     if TLS_LIGHT_TIER.with(Cell::get) != 4 {
         return 0;
@@ -3514,6 +3252,7 @@ extern "C" fn on_light_at_5120() -> usize {
 
 /// Called by `larp_light_at_49` (`0x15b5c66`). For Part A (`role == 1` in 2/3-way)
 /// or Part A2 (`role == 4` in 4-way), signals `PART_A_DONE` and returns Epilog.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_light_at_49"))]
 extern "C" fn on_light_at_49() -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role != 1 && role != 4 {
@@ -3526,6 +3265,7 @@ extern "C" fn on_light_at_49() -> usize {
 /// Called by `larp_p11_at_58` (`0x1258b62: call 0x369a50`, Marker `0x58`).
 /// For P11 Part B (`role == 2`), binds the per-worker viewport (`0x5003ee0`)
 /// and depth/color global (`0x50cc3c0(0)`), then jumps to `0x12590b2` (`0x6d`).
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_p11_at_58"))]
 extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
     if TLS_P11_ROLE.with(Cell::get) != 2 {
         return 0;
@@ -3564,6 +3304,7 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
 /// For P11 Part A (`role == 1`), closes the render-target active flag set at
 /// `0x1258f70` (`EndRenderTargets`, `0x4addf0`) and returns Epilog (`0x1259375`).
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_p11_at_6d"))]
 extern "C" fn on_p11_at_6d() -> usize {
     if TLS_P11_ROLE.with(Cell::get) == 1 {
         // SAFETY: P11 Part A runs on a subrender worker with live TLS and `gctx`.
@@ -3583,6 +3324,7 @@ extern "C" fn on_p11_at_6d() -> usize {
 ///   directly to Epilog (`0x15b6d84`).
 /// - Part C (`role == 3`) waits for the configured sync point before calling
 ///   `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_subrender_on_light_at_63b4"))]
 extern "C" fn on_light_at_63b4() -> usize {
     if TLS_LIGHT_TIER.with(Cell::get) < 3 {
         return 0;
@@ -3667,181 +3409,9 @@ unsafe extern "C" {
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
 // and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
+#[cfg(not(target_arch = "arm64ec"))]
 std::arch::global_asm!(
-    "
-    .globl larp_light_at_3f
-larp_light_at_3f:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x70
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    mov rcx, rbx
-    lea rdx, [rsp + 0x60]
-    call {on_3f}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    mov r10, [rsp + 0x60]
-    add rsp, 0x70
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {marker_target}]
-    jmp qword ptr [rip + {resume_3f}]
-1:
-    mov rdi, r10
-    jmp rax
-
-    .globl larp_light_at_5120
-larp_light_at_5120:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x60
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    call {on_5120}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {target_5120}]
-    jmp qword ptr [rip + {resume_5120}]
-1:
-    jmp rax
-
-    .globl larp_light_at_49
-larp_light_at_49:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x60
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    call {on_49}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {marker_target}]
-    jmp qword ptr [rip + {resume_49}]
-1:
-    jmp rax
-
-    .globl larp_light_at_63b4
-larp_light_at_63b4:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x60
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    call {on_63b4}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {target_63b4}]
-    jmp qword ptr [rip + {resume_63b4}]
-1:
-    jmp rax
-
-    .globl larp_p11_at_58
-larp_p11_at_58:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x60
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    mov rcx, rdi
-    call {on_p11_58}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {marker_target}]
-    jmp qword ptr [rip + {resume_p11_58}]
-1:
-    jmp rax
-
-    .globl larp_p11_at_6d
-larp_p11_at_6d:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x60
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    call {on_p11_6d}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    add rsp, 0x60
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    test rax, rax
-    jnz 1f
-    call qword ptr [rip + {marker_target}]
-    jmp qword ptr [rip + {resume_p11_6d}]
-1:
-    jmp rax
-    ",
+    include_str!("lighting_x64.s"),
     on_3f = sym on_light_at_3f,
     on_5120 = sym on_light_at_5120,
     on_49 = sym on_light_at_49,

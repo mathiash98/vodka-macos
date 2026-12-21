@@ -691,6 +691,16 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+/// A mip copy may also transition the old chain out of shader-read. Keep
+/// its compute fence even when the destination has never been published.
+pub(crate) fn private_upload_batch(ops: &[Op]) -> bool {
+    !ops.is_empty() && ops.iter().all(|op| match op {
+        Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.private_first_upload(),
+        Op::Shows { hosted, .. } => hosted.private_first_upload(),
+        Op::Copy { .. } => false,
+    })
+}
+
 struct Operations {
     ops: Vec<Op>,
     // Parallel to just the loaded Shows, in the same critical section.
@@ -4560,6 +4570,29 @@ mod loaded_tests {
 
     fn upload(d: &LoadedDetile) -> Option<Op> {
         Some(Op::Upload { into: d.hosted.clone(), buffer: buffer(), copies: vec![(0, Default::default())] })
+    }
+
+    #[test]
+    fn private_mip_batches_exclude_earlier_readers_and_retained_levels() {
+        let a = Hosted::for_compaction_test(0);
+        let b = Hosted::for_compaction_test(0);
+        let upload = |into| Op::Upload { into, buffer: buffer(), copies: vec![(0, Default::default())] };
+        assert!(!private_upload_batch(&[]));
+        let mut batch = vec![upload(a.clone()), Op::Shows { handle: 1, hosted: a.clone() }];
+        assert!(private_upload_batch(&batch));
+        batch.push(Op::Copy { from: b.clone(), into: a.clone(), subresources: vec![(0, 0)] });
+        assert!(!private_upload_batch(&batch));
+        batch.pop();
+        batch.push(upload(b.clone()));
+        assert!(private_upload_batch(&batch));
+        b.drained();
+        assert!(!private_upload_batch(&batch));
+        batch.pop();
+        a.set_sent(1);
+        assert!(!private_upload_batch(&batch));
+        let failed = Hosted::for_compaction_test(0);
+        failed.failed_for_test();
+        assert!(!private_upload_batch(&[upload(failed)]));
     }
 
     fn fixture() -> (Record, Arc<Shape>, Arc<Hosted>) {

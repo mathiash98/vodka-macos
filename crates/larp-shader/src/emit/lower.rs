@@ -34,6 +34,10 @@ mod halves;
 #[path = "meshcounts.rs"]
 mod meshcounts;
 mod native16;
+
+pub(super) fn metal_color16() -> bool {
+    native16::enabled() == native16::Mode::Color
+}
 use super::meshexact::MeshExact;
 
 type Why = &'static str;

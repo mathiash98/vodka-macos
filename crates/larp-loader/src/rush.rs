@@ -50,6 +50,7 @@ const ACTIVE: u8 = 1;
 const MEASURING: u8 = 2;
 const COMPLETE: u8 = 3;
 const FAILED: u8 = 4;
+const MISSED_ACTION: u8 = 5;
 static STATUS: AtomicU8 = AtomicU8::new(WAITING);
 static HOOK: OnceLock<Hook> = OnceLock::new();
 
@@ -63,6 +64,7 @@ pub fn arm() -> bool {
 pub enum Sample {
     Running(Pad, bool),
     Done(bool),
+    MissedAction,
 }
 
 pub fn sample() -> Sample {
@@ -70,6 +72,7 @@ pub fn sample() -> Sample {
         s @ (ACTIVE | MEASURING) => {
             Sample::Running(rush_hour::driver_pad().unwrap_or_default(), s == MEASURING)
         }
+        MISSED_ACTION => Sample::MissedAction,
         other => Sample::Done(other == COMPLETE),
     }
 }
@@ -119,10 +122,9 @@ fn read(at: u64, out: &mut [u8]) -> bool {
 
 fn title_block() -> Option<usize> {
     let slot = crate::tls::title_tls_index()?;
-    let table: usize;
     // SAFETY: the slot assigned when the executable was loaded, on a title thread.
     unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+        let table = larp_core::host::thread_tls_array();
         if table == 0 {
             return None;
         }
@@ -310,7 +312,10 @@ impl State {
                     Ok(rush_hour::Step::Started) => tracing::info!("Rush Hour warmup started"),
                     Ok(rush_hour::Step::Playing(t)) if t >= WARMUP + DURATION + COOLDOWN => {
                         run.release(n);
-                        STATUS.store(COMPLETE, Ordering::Release);
+                        // Preserve this outcome even if the per-action log was
+                        // filtered. Only the unmodified workload can score.
+                        let outcome = if run.missed_action() { MISSED_ACTION } else { COMPLETE };
+                        STATUS.store(outcome, Ordering::Release);
                         return Ok(());
                     }
                     Ok(rush_hour::Step::Playing(t)) if t >= WARMUP => {

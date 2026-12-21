@@ -1574,6 +1574,19 @@ struct ChunkCut<'a> {
 trait ChunkStaging {
     fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>>;
     fn taken(&mut self, arena: Option<usize>, number: u64);
+    fn scatter(
+        chunk: &[CoalescedBlock],
+        writes: &[ShardedSmallWrite],
+        scratches: &[Vec<u8>],
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> bool {
+        let Some(api) = larp_arm64ec::kernels() else { return false };
+        let mut spans = smallvec::SmallVec::<[larp_arm64ec::CopySpan<'_>; 64]>::new();
+        snapshot_spans(chunk, writes, scratches, |offset, bytes| {
+            spans.push(larp_arm64ec::CopySpan::new(offset, bytes));
+        });
+        spans.len() >= 2 && api.scatter(dst, &spans)
+    }
 }
 
 struct SubmitUploads<'a> {
@@ -1611,53 +1624,44 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
     &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
 }
 
-/// Send disjoint snapshots straight to the mapped cut, skipping the CPU
-/// assembly buffer. Never pass a title pointer to the native DLL: gaps
-/// require fault-tolerant reads, overlaps require chronological replay.
-fn scatter_snapshots(
+fn copy_into_cut(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: the exclusive cut cannot overlap a borrowed snapshot or
+    // replay buffer. All source bytes are initialized.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
+}
+
+/// Keep a single gap or overlapping block from demoting an entire 256 KiB
+/// cut to CPU assembly. Only immutable shard snapshots go to ARM64EC. Leave
+/// holes for guarded reads, ordered overlap replay and unsubmitted padding.
+fn snapshot_spans<'a>(
     chunk: &[CoalescedBlock],
     writes: &[ShardedSmallWrite],
-    scratches: &[Vec<u8>],
-    dst: &mut [std::mem::MaybeUninit<u8>],
-) -> bool {
-    if dst.len() < 16 * 1024 {
-        return false;
-    }
-    let Some(api) = larp_arm64ec::kernels() else { return false };
-    let mut spans = smallvec::SmallVec::<[larp_arm64ec::CopySpan<'_>; 64]>::new();
+    scratches: &'a [Vec<u8>],
+    mut visit: impl FnMut(usize, &'a [u8]),
+) {
     let mut offset = 0;
     for block in chunk {
-        if block.has_overlap {
-            return false;
-        }
-        let mut cursor = block.start;
-        for w in &writes[block.first..block.first + block.count] {
-            if cursor != w.at {
-                return false;
+        if !block.has_overlap {
+            for w in &writes[block.first..block.first + block.count] {
+                debug_assert!(w.at >= block.start && w.at + u64::from(w.len) <= block.end);
+                visit(offset + (w.at - block.start) as usize, shard_bytes(scratches, w));
             }
-            let bytes = shard_bytes(scratches, w);
-            spans.push(larp_arm64ec::CopySpan::new(offset, bytes));
-            cursor += bytes.len() as u64;
-            offset += bytes.len();
         }
-        if cursor != block.end {
-            return false;
-        }
-        offset = offset.next_multiple_of(16);
+        offset += ((block.end - block.start) as usize).next_multiple_of(16);
     }
-    spans.len() >= 2 && api.scatter(dst, &spans)
 }
 
 /// Coalesces one conflict-free epoch. GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
-fn flush_sharded_batch(
+fn flush_sharded_batch<S: ChunkStaging>(
     writes: &mut [ShardedSmallWrite],
     scratches: &[Vec<u8>],
     heap_start: usize,
     cards_own: &[(usize, usize)],
     max_gap: u64,
     number: u64,
-    staging: &mut impl ChunkStaging,
+    staging: &mut S,
     blocks: &mut Vec<CoalescedBlock>,
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
@@ -1685,8 +1689,8 @@ fn flush_sharded_batch(
             return;
         };
         let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
-        let scattered = !direct && scatter_snapshots(chunk, writes, scratches, data);
-        if !direct && !scattered && block_buf.len() < bytes {
+        let scattered = !direct && bytes >= 16 * 1024 && S::scatter(chunk, writes, scratches, data);
+        if !direct && block_buf.len() < bytes && (!scattered || chunk.iter().any(|b| b.has_overlap)) {
             // Retain the high-water length across epochs. Never zero padding
             // again or grow geometrically beyond the submit retention cap.
             block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
@@ -1697,8 +1701,23 @@ fn flush_sharded_batch(
         for block in chunk {
             let len = (block.end - block.start) as usize;
             let group = &mut writes[block.first..block.first + block.count];
-            let seq = if scattered {
-                group.iter().map(|w| w.seq).max().expect("nonempty block")
+            let seq = if scattered && !block.has_overlap {
+                let mut cursor = block.start;
+                let mut seq = 0;
+                for w in group.iter() {
+                    if cursor < w.at {
+                        // The coalescer already excluded card-owned and queued
+                        // writes from this gap. Never read the mapped cut back.
+                        let start = rel + (cursor - block.start) as usize;
+                        let end = rel + (w.at - block.start) as usize;
+                        let gap = &mut data[start..end];
+                        take(heap_start + cursor as usize, gap.as_mut_ptr().cast(), gap.len());
+                    }
+                    cursor = w.at + u64::from(w.len);
+                    seq = seq.max(w.seq);
+                }
+                debug_assert_eq!(cursor, block.end);
+                seq
             } else if direct {
                 borrowed = Some(shard_bytes(scratches, &group[0]));
                 group[0].seq
@@ -1709,7 +1728,10 @@ fn flush_sharded_batch(
                 };
                 if block.has_overlap {
                     let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
-                    if let Some(snapshot) = snapshot {
+                    if scattered {
+                        // This whole block was excluded from the native spans.
+                        copy_into_cut(&mut data[rel..rel + len], snapshot.unwrap_or(dst));
+                    } else if let Some(snapshot) = snapshot {
                         if count == 1 {
                             borrowed = Some(snapshot);
                         } else {
@@ -1747,10 +1769,7 @@ fn flush_sharded_batch(
         }
         if !scattered {
             let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
-            let dst = &mut data[..src.len()];
-            // SAFETY: src is either the one snapshot or the complete assembled
-            // chunk. The separate mapped cut has room for all padded blocks.
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
+            copy_into_cut(&mut data[..src.len()], src);
         }
         staging.taken(arena, number);
     }
@@ -1888,9 +1907,12 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                    // Reserve before reading, as for direct staging below. If this
+                    // thread stalls after taking the snapshot, a newer overlapping
+                    // upload from another shard must still win at submission.
+                    let seq = next_seq();
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
-                    let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
                     s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
                     s.pending_small.push(ShardedSmallWrite {
@@ -3930,6 +3952,27 @@ mod coalesce_tests {
     }
 
     impl ChunkStaging for TestArena {
+        // Model the native scatter contract on machines without the DLL.
+        fn scatter(
+            chunk: &[CoalescedBlock],
+            writes: &[ShardedSmallWrite],
+            scratches: &[Vec<u8>],
+            dst: &mut [std::mem::MaybeUninit<u8>],
+        ) -> bool {
+            if larp_arm64ec::kernels().is_some() {
+                return SubmitUploads::scatter(chunk, writes, scratches, dst);
+            }
+            let mut spans = Vec::new();
+            snapshot_spans(chunk, writes, scratches, |off, src| spans.push((off, src)));
+            if spans.len() < 2 {
+                return false;
+            }
+            for (off, src) in spans {
+                copy_into_cut(&mut dst[off..off + src.len()], src);
+            }
+            true
+        }
+
         fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>> {
             assert!(bytes <= CHUNK_BUDGET && bytes.is_multiple_of(16));
             let offset = self.bytes.len();
@@ -3956,6 +3999,57 @@ mod coalesce_tests {
                 unsafe { byte.assume_init() }
             }).collect()
         }
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+    #[ignore = "run separately under CrossArch with vodka_arm64ec.dll beside the test executable"]
+    fn native_mixed_upload() {
+        larp_arm64ec::enable().expect("load the ARM64EC kernels");
+        assert!(larp_arm64ec::kernels().is_some());
+        // The untouched CPU buffer assertion also fails on a silent fallback.
+        chunk_scatter_preserves_holes_overlaps_padding_and_protected_bytes();
+    }
+
+    #[test]
+    fn chunk_scatter_preserves_holes_overlaps_padding_and_protected_bytes() {
+        let heap: Vec<u8> = (0..32_768).map(|n| (n % 127) as u8).collect();
+        let base = heap.as_ptr() as usize;
+        let mut expected = heap.clone();
+        let mut writes = Vec::new();
+        let mut scratch = [Vec::new(), Vec::new()];
+        // Include an overwritten prefix and a later full overwrite. Native
+        // spans must resume at the padded offset after each skipped block.
+        let ranges = [(0, 4096), (4113, 4096), (8256, 110), (8250, 20),
+                      (8400, 12), (8399, 30), (8500, 4096), (12605, 4096)];
+        for (i, (at, len)) in ranges.into_iter().enumerate() {
+            let buf = &mut scratch[i % 2];
+            let byte = 128 + i as u8;
+            writes.push(ShardedSmallWrite {
+                at: at as u64, len: len as u16, seq: i as u64 + 1, shard: (i % 2) as u8,
+                scratch_off: buf.len() as u32,
+            });
+            buf.resize(buf.len() + len, byte);
+            expected[at..at + len].fill(byte);
+        }
+        let mut arena = TestArena::default();
+        let mut queued = Vec::new();
+        let mut temp = vec![0x77; CHUNK_BUDGET];
+        flush_sharded_batch(
+            &mut writes, &scratch, base, &[(base + 8220, base + 8224)], 48, 7,
+            &mut arena, &mut Vec::new(), &mut temp, &mut queued,
+        );
+        assert_eq!(arena.cuts.len(), 1);
+        assert_eq!(queued.iter().map(|q| (q.at, q.len, q.seq)).collect::<Vec<_>>(),
+                   [(0, 8209, 2), (8250, 179, 6), (8500, 8201, 8)]);
+        for q in &queued {
+            let start = q.at as usize;
+            assert_eq!(arena.contents(q), expected[start..start + q.len as usize]);
+            let end = (q.offset + q.len) as usize;
+            // SAFETY: TestArena fills all padding before staging.
+            assert!(arena.bytes[end..end.next_multiple_of(16)].iter().all(|b| unsafe { b.assume_init() } == 0xee));
+        }
+        assert!(temp[..8209].iter().all(|&b| b == 0x77));
     }
 
     #[test]

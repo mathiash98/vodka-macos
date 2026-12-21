@@ -75,3 +75,40 @@ def build_arm64ec():
         env["VODKA_LLVM_MINGW"] = str(install(LLVM))
     print("Building the ARM64EC DLL…", flush=True)
     subprocess.run(["sh", "tools/macos/arm64ec/build.sh"], cwd=setup.ROOT, env=env, check=True)
+
+
+def build_arm64ec_host():
+    import arm64ec_sdk
+    import translator
+
+    target = "arm64ec-pc-windows-msvc"
+    env = os.environ.copy()
+    targets = subprocess.check_output(["rustup", "target", "list", "--installed"],
+                                      cwd=setup.ROOT, text=True)
+    if target not in targets.splitlines():
+        setup.approve(f"Install the Rust target {target} for this project's toolchain")
+        subprocess.run(["rustup", "target", "add", target], cwd=setup.ROOT, check=True)
+    compiler = shutil.which(Path(LLVM.executable).name)
+    if env.get("VODKA_LLVM_MINGW"):
+        llvm = Path(env["VODKA_LLVM_MINGW"]).expanduser().resolve()
+    elif compiler:
+        llvm = Path(compiler).absolute().parent.parent
+    else:
+        llvm = install(LLVM)
+    for tool in [LLVM.executable, "bin/arm64ec-w64-mingw32-clang++", "bin/llvm-lib", "bin/lld-link"]:
+        if not os.access(llvm / tool, os.X_OK):
+            raise ValueError(f"Missing {llvm / tool}. Use a complete LLVM-MinGW installation with VODKA_LLVM_MINGW.")
+    env.update(VODKA_LLVM_MINGW=str(llvm), VODKA_ARM64EC_SDK=str(arm64ec_sdk.resolve()),
+               CARGO_TARGET_DIR=str(setup.ROOT / "target"))
+    subprocess.run(["sh", "tools/macos/build.sh", "--arm64ec"],
+                   cwd=setup.ROOT, env=env, check=True)
+    source = setup.ROOT / "target" / target / "release/vodka.exe"
+    dest = translator.EC_HOST
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".host-") as tmp:
+        staged = Path(tmp) / "vodka.exe"
+        shutil.copy2(source, staged)
+        if not translator.binary_ready(True, binary=staged):
+            raise ValueError("The release build is missing the ARM64EC host. Existing installation unchanged.")
+        staged.replace(dest)
+    print(f"Installed VODKA ARM64EC release host: {dest}", flush=True)

@@ -1233,11 +1233,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // the exact key already recorded by ready() for the next launch.
         if larp_core::host::on_macos() && !p.computes() && !p.lasting() && !bulk_building() {
             let depth = adaptive::depth_replay(std::env::var("LARP_MACOS_HITCH_REPLAY").ok().as_deref());
+            let long_wait = waited >= adaptive::hitch_threshold(depth);
+            let mesh_pixel = matches!(p.shaders.as_slice(), [m, s] if m.stage == "mesh" && s.stage == "pixel");
             if p.base.is_none()
                 && matches!(p.made.get(), Some(Some(_)))
-                && p.graphics.as_deref().is_some_and(|g| adaptive::record_depth_stall(g, depth))
+                && p.graphics.as_deref().is_some_and(|g| {
+                    adaptive::record_depth_stall(g, depth)
+                        || adaptive::exact_material_stall(g, depth, mesh_pixel, long_wait)
+                })
             {
-                if waited >= adaptive::hitch_threshold(depth) {
+                if long_wait {
                     super::created::note_hitch(p.key());
                 }
                 // Several sub-250 ms waits can delay one frame. Only the

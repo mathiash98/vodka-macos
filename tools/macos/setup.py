@@ -446,9 +446,9 @@ def main():
     parser.add_argument("--if-needed", action="store_true", help=argparse.SUPPRESS)
     native = parser.add_mutually_exclusive_group()
     native.add_argument("--arm64ec", action="store_true", default=None,
-                        help="build the native DLL (default for --setup-crossarch)")
+                        help="build the ARM64EC release host and DLL (default for --setup-crossarch)")
     native.add_argument("--no-arm64ec", dest="arm64ec", action="store_false",
-                        help="skip the native DLL and LLVM-MinGW for this setup")
+                        help="build the x64 host without the ARM64EC SDK or DLL")
     mode.add_argument("--setup-crossarch", action="store_true",
                       help="save the game and build using ARM64 MetalSharp Wine and its bundled GPTK")
     mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
@@ -536,13 +536,18 @@ def main():
     os.chdir(ROOT)
     if args.setup_crossarch:
         import packages
-        if not ready:
-            print("Building VODKA. The first build can take several minutes.", flush=True)
+        if args.arm64ec:
+            if not ready:
+                print("Building the ARM64EC release host. For the x64 host, use "
+                      "./start-macos.sh --play --no-arm64ec.", flush=True)
+                packages.build_arm64ec_host()
+            if not ready or not translator.KERNELS.is_file() or not translator.KERNELS.stat().st_size:
+                packages.build_arm64ec()
+        elif not ready:
+            print("Building the x64 VODKA host.", flush=True)
             subprocess.run(["sh", "tools/macos/build.sh"], check=True)
-        if args.arm64ec and (not ready or not translator.KERNELS.is_file() or not translator.KERNELS.stat().st_size):
-            print("ARM64EC runs selected CPU tasks natively. To skip this step, use "
-                  "./start-macos.sh --play --no-arm64ec.", flush=True)
-            packages.build_arm64ec()
+        import audio_follow
+        audio_follow.setup_default(wine, lib)
         if not args.if_needed:
             flag = "" if args.arm64ec else " --no-arm64ec"
             print(f"Setup complete. Play with ./start-macos.sh --play{flag}", flush=True)

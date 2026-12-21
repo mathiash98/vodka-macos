@@ -30,9 +30,16 @@ use std::time::SystemTime;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
+#[path = "build_support/guest_x64.rs"]
+mod guest_x64;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
+    println!("cargo:rerun-if-changed=build_support/guest_x64.rs");
+    if std::env::var("TARGET").as_deref() == Ok("arm64ec-pc-windows-msvc") {
+        guest_x64::link();
+    }
     // The native prewarm scanner never loads Agility or shader replacements.
     // A Windows cross-build on the same Mac still needs both.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
