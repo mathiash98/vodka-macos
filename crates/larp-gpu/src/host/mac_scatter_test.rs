@@ -34,18 +34,20 @@ fn mac_scatter_round_trip() {
     // otherwise aligned spans, and the final large write spans three chunks.
     let number = FINISHED.load(Ordering::Acquire) + 1;
     host.copy_send(number, &[upload(0, 0, 0, SIZE)]);
-    for deferred in [false, true] {
+    // The copy-only pass does not initialize HEAP_SCATTER. Follow it with
+    // two real graphics preludes so both scatter batches are exercised.
+    for pass in 0..3 {
         let mut batch = PreludeSends::default();
         let mut copies = Vec::new();
         for i in 0..128 {
-            let at = i * 1024 + usize::from(deferred) * 256;
+            let at = i * 1024 + pass * 256;
             copies.push(upload(i % 2, i * 512 + 32, at, 512));
             if i % 3 == 0 {
                 copies.push(upload(1 - i % 2, i * 512 + 4, at + 12, 20));
             }
         }
-        copies.push(upload(usize::from(deferred), 16, SIZE / 2, 32784));
-        if deferred {
+        copies.push(upload(pass % 2, 16, SIZE / 2, 32784));
+        if pass != 0 {
             let mut submitted = host.submitted.lock().unwrap();
             assert!(host.heap_scatter_send(number, &copies, Some(&mut batch)));
             host.flush_prelude_sends(&mut submitted, &mut batch);
@@ -55,9 +57,11 @@ fn mac_scatter_round_trip() {
             host.copy_send(number, &copies);
         }
         // A subsequent small copy must wait for all preceding scatter writes.
-        let tail = [upload(0, 16, 272, 4)];
+        let tail = [upload(0, 16, 16 + pass * 256, 4)];
         assert!(!host.heap_scatter_send(number, &tail, None));
-        HEAP_SCATTER.get().unwrap().as_ref().unwrap().before_heap_copy(host);
+        if pass != 0 {
+            HEAP_SCATTER.get().unwrap().as_ref().unwrap().before_heap_copy(host);
+        }
         host.copy_send(number, &tail);
     }
     host.behind_copies(crate::queues::GRAPHICS);

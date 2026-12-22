@@ -14,6 +14,24 @@ mod pairs;
 mod link;
 pub(crate) use link::Kept;
 
+fn metal_reciprocals() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_metal()
+        && *REQUESTED.get_or_init(|| std::env::var("LARP_MACOS_FAST_RCP").as_deref() == Ok("1"))
+}
+
+fn metal_prefix_masks() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_metal()
+        && *REQUESTED.get_or_init(|| std::env::var("LARP_MACOS_MASK32").as_deref() == Ok("1"))
+}
+
+fn metal_saturated_products() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_metal()
+        && *REQUESTED.get_or_init(|| std::env::var("LARP_MACOS_SAT_MUL").as_deref() == Ok("1"))
+}
+
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
 #[derive(Default)]
@@ -95,6 +113,7 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -190,6 +209,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -331,6 +352,9 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// A packed half in this module may be the result of native RNE
+    /// overflow. Keep consumers of unpacked halves conservative in that case.
+    native_narrowing: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -412,6 +436,9 @@ impl Module {
             return t;
         }
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -985,6 +1012,51 @@ impl Module {
         }
     }
 
+    // Do not infer narrowing safety from rounded arithmetic intervals.
+    // A fused multiply-add can keep a large residual after cancellation
+    // even if the separately rounded product would give exactly zero.
+    fn fits_half(&self, v: V, depth: u32) -> bool {
+        if let Some(x) = self.f32_value(v) {
+            return x.abs() <= 65504.0;
+        }
+        let (V::Inst(i), Some(next)) = (v, depth.checked_sub(1)) else { return false };
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32" => {
+                args.first().and_then(|&op| self.int_value(op)) == Some(7) // saturate
+            }
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => self.float_bounds(v, 1)
+                .is_some_and(|(lo, hi)| lo >= -65504.0 && hi <= 65504.0),
+            Op::Select(_, a, b) => self.fits_half(*a, next) && self.fits_half(*b, next),
+            _ => false,
+        }
+    }
+
+    // Widening preserves half infinities and NaNs but cannot create new
+    // ones. Follow a low-half VGPR round trip without trusting arbitrary
+    // packed data. A finite f32 can still overflow when narrowed.
+    fn finite_half(&self, v: V, depth: u32) -> bool {
+        let Some(next) = depth.checked_sub(1) else { return false };
+        if let Some(bits) = self.int_value(v) {
+            return bits & 0x7c00 != 0x7c00;
+        }
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Cast(Cast::FpTrunc, x) => self.fits_half(*x, next),
+            Op::Cast(Cast::Bitcast | Cast::ZExt | Cast::Trunc, x) => {
+                self.finite_half(*x, next)
+            }
+            Op::Select(_, a, b) => self.finite_half(*a, next) && self.finite_half(*b, next),
+            Op::Bin(Bin::And, a, b) => [*a, *b].into_iter().any(|operand| {
+                self.int_value(operand).is_some_and(|bits| bits & 0x7c00 != 0x7c00)
+            }),
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f16" => {
+                args.first().and_then(|&op| self.int_value(op)) == Some(7) // saturate
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
@@ -996,6 +1068,10 @@ impl Module {
                 let inst = &self.insts[idx as usize];
                 match &inst.op {
                     Op::Bin(Bin::SDiv, a, b) => {
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Half) {
+                            // A nonzero denominator alone cannot rule out half overflow.
+                            return true;
+                        }
                         if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
                             return false;
                         }
@@ -1008,6 +1084,15 @@ impl Module {
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
+                        if self.native_narrowing && name == "dx.op.legacyF16ToF32" {
+                            // VGPR packing can hide the producing FpTrunc.
+                            return true;
+                        }
+                        if name == "dx.op.unary.f16" {
+                            // The f32 exponent bounds below do not apply to half.
+                            return matches!(args.first().and_then(|&op| self.int_value(op)),
+                                Some(21 | 23 | 24 | 25));
+                        }
                         if name == "dx.op.unary.f32" {
                             match args.first().and_then(|&op| self.int_value(op)) {
                                 // 21 = Exp: exp2(<= 120.0) is always finite (even for -Inf).
@@ -1060,6 +1145,10 @@ impl Module {
                     Op::Phi(arms) if depth > 0 => {
                         arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
                     }
+                    // A raw half lane may contain Inf even without an
+                    // FpTrunc in this shader. Only relax a proven conversion.
+                    Op::Cast(Cast::FpExt, x) => depth == 0 || !self.finite_half(*x, 8),
+                    Op::Cast(Cast::FpTrunc, _) => depth == 0 || !self.finite_half(v, 4),
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
                         self.may_be_non_finite(*x, depth - 1)
                     }
@@ -1073,6 +1162,11 @@ impl Module {
     /// Protect both the strict dataflow cone and local operations that can
     /// produce or consume non-finite values from `fast` and `FMad` contraction.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // Optimisation passes must still treat all divisions as strict.
+        self.fp_guards(false)
+    }
+
+    fn fp_guards(&self, allow_reciprocal: bool) -> Vec<bool> {
         // Cone split adapted from Arkenoz's vodka PR #1141 (1dad346e).
         // The walk uses the strict bit as its visited marker. Setting it for
         // local guards first would stop the walk before their operands.
@@ -1082,12 +1176,15 @@ impl Module {
         for blk in &self.blocks {
             for &i in &blk.body {
                 let inst = &self.insts[i as usize];
-                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)
                 {
                     continue;
                 }
                 strict[i as usize] = match &inst.op {
-                    Op::Bin(Bin::SDiv, _, _) => true,
+                    // The console reciprocal lowers to 1.0 / x. Relax only that
+                    // form at final emission, never an arbitrary quotient (the
+                    // intermediate reciprocal could overflow) or a cone member.
+                    Op::Bin(Bin::SDiv, a, _) => !allow_reciprocal || !self.reciprocal_one(*a),
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
                         self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
                     }
@@ -1096,6 +1193,15 @@ impl Module {
             }
         }
         strict
+    }
+
+    fn reciprocal_one(&self, v: V) -> bool {
+        if let V::Inst(i) = v {
+            let inst = &self.insts[i as usize];
+            return matches!(self.types[inst.ty.0 as usize], TypeDef::Half)
+                && matches!(inst.op, Op::Cast(Cast::Bitcast, bits) if self.int_value(bits) == Some(0x3c00));
+        }
+        self.f32_value(v) == Some(1.0)
     }
 
     /// Instructions contributing to outputs and checks that require strict math:
@@ -1317,6 +1423,7 @@ impl Module {
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
+        self.native_narrowing |= op == Cast::FpTrunc;
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
@@ -1977,7 +2084,12 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_native16(self.usage().native16)
+    }
+
+    pub fn write_with_native16(&self, native16: bool) -> Vec<u8> {
         let est_words = self
             .insts
             .len()
@@ -2021,6 +2133,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -2048,11 +2161,13 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // DXC's -enable-16bit-types changes the ABI for i8 as well as i16 and half.
+        let layout: &[u8] = if native16 {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -2265,7 +2380,7 @@ impl Module {
         w.exit();
 
         let strict_fp = if self.fast_fp {
-            self.strict_fp_insts()
+            self.fp_guards(metal_reciprocals())
         } else {
             Vec::new()
         };
@@ -2283,20 +2398,23 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => {
-                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
-                        // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
-                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
-                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
-                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
-                        // sign-bit negations strictly IEEE-exact.
+                        // Keep position, depth, classification and sign-bit negation strict.
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         if self.fast_fp
                             && !strict_fp[i as usize]
                             && !is_fneg
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            // Half can overflow even on finite title inputs.
+                            // Allow arcp only. Blanket 'fast' would lose signed
+                            // zero, NaN/Inf and intermediate half rounding.
+                            && (matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                                || (*op == Bin::SDiv && matches!(self.types[inst.ty.0 as usize], TypeDef::Half)))
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                            // PengVIn found strict fdiv in hot Metal shaders. LLVM
+                            // 3.7 AllowReciprocal alone lets Metal select rcp
+                            // without assuming finite operands or ignoring signed zero.
+                            let flags = if *op == Bin::SDiv { 0x10 } else { 0x1f };
+                            w.record(2, &[rel(*a), rel(*b), op.code(), flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), op.code()]);
                         }
@@ -2565,6 +2683,128 @@ mod tests {
     }
 
     #[test]
+    fn strict_fp_metal_reciprocals_only_relax_unprotected_one_over_x() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let x = m.load(b, ptr);
+        let y = m.load(b, ptr);
+        let one = m.f32(1.0f32.to_bits());
+        let reciprocal = m.bin(b, Bin::SDiv, one, x);
+        let division = m.bin(b, Bin::SDiv, x, y);
+        let protected = m.bin(b, Bin::SDiv, one, y);
+        m.cmp(b, pred::ORD, protected, one);
+
+        let ordinary = m.strict_fp_insts();
+        let metal = m.fp_guards(true);
+        assert!(is_strict(&ordinary, reciprocal));
+        assert!(!is_strict(&metal, reciprocal));
+        assert!(is_strict(&metal, division));
+        assert!(is_strict(&metal, protected));
+    }
+
+    #[test]
+    fn strict_fp_metal_half_reciprocals_respect_classification() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let half = m.half();
+        let word = m.int(16);
+        let ptr = m.global("in", half, 3);
+        let x = m.load(b, ptr);
+        let bits = m.int_const(word, 0x3c00);
+        let one = m.cast(b, Cast::Bitcast, bits, half);
+        let reciprocal = m.bin(b, Bin::SDiv, one, x);
+        let division = m.bin(b, Bin::SDiv, x, x);
+        let protected = m.bin(b, Bin::SDiv, one, x);
+        m.cmp(b, pred::ORD, protected, one);
+        let metal = m.fp_guards(true);
+        assert!(is_strict(&m.strict_fp_insts(), reciprocal));
+        assert!(!is_strict(&metal, reciprocal));
+        assert!(is_strict(&metal, division));
+        assert!(is_strict(&metal, protected));
+        assert!(m.may_be_non_finite(reciprocal, 2));
+    }
+
+    #[test]
+    fn strict_fp_narrowing_guards_against_fused_cancellation() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let half = m.half();
+        let i32t = m.int(32);
+        let x = f32::from_bits(0x4f80_0001);
+        let c = f32::from_bits(0xdf80_0002);
+        assert_eq!(x * x + c, 0.0);
+        assert_eq!(x.mul_add(x, c), 262144.0);
+        let sig = m.func_ty(float, vec![i32t, float, float, float]);
+        let mad = m.function("dx.op.tertiary.f32", sig, Some(Attr::ReadNone), false);
+        let op = m.i32(46);
+        let x = m.f32(x.to_bits());
+        let c = m.f32(c.to_bits());
+        let fused = m.call(b, mad, vec![op, x, x, c]);
+        let product = m.bin(b, Bin::Mul, x, x);
+        let separate = m.bin(b, Bin::Add, product, c);
+        for value in [fused, separate] {
+            let narrowed = m.cast(b, Cast::FpTrunc, value, half);
+            let widened = m.cast(b, Cast::FpExt, narrowed, float);
+            assert!(m.may_be_non_finite(narrowed, 2));
+            assert!(m.may_be_non_finite(widened, 2));
+        }
+    }
+
+    #[test]
+    fn strict_fp_widen_only_relaxes_known_finite_half_lanes() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let half = m.half();
+        let word = m.int(16);
+        let i32t = m.int(32);
+        for x in [0.0f32, 1.0, -65504.0, 65504.0, 65536.0, -65536.0, f32::INFINITY, f32::NAN] {
+            let source = m.f32(x.to_bits());
+            let narrowed = m.cast(b, Cast::FpTrunc, source, half);
+            let bits = m.cast(b, Cast::Bitcast, narrowed, word);
+            let packed = m.cast(b, Cast::ZExt, bits, i32t);
+            let low = m.cast(b, Cast::Trunc, packed, word);
+            let value = m.cast(b, Cast::Bitcast, low, half);
+            let wide = m.cast(b, Cast::FpExt, value, float);
+            let unsafe_input = !(x.abs() <= 65504.0);
+            assert_eq!(m.may_be_non_finite(narrowed, 2), unsafe_input);
+            assert_eq!(m.may_be_non_finite(wide, 2), unsafe_input);
+            assert!(m.may_be_non_finite(wide, 0));
+        }
+        let ptr = m.global("unknown_half", word, 3);
+        let raw = m.load(b, ptr);
+        let unknown = m.cast(b, Cast::Bitcast, raw, half);
+        let widened = m.cast(b, Cast::FpExt, unknown, float);
+        assert!(m.may_be_non_finite(widened, 2));
+    }
+
+    #[test]
+    fn strict_fp_preserves_half_overflow_after_widening() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let half = m.half();
+        let word = m.int(16);
+        let i32t = m.int(32);
+        let large = m.f32(65536.0f32.to_bits());
+        let narrowed = m.cast(b, Cast::FpTrunc, large, half);
+        let bits = m.cast(b, Cast::Bitcast, narrowed, word);
+        let packed = m.cast(b, Cast::ZExt, bits, i32t);
+        let signature = m.func_ty(float, vec![i32t, i32t]);
+        let widen = m.function("dx.op.legacyF16ToF32", signature, Some(Attr::ReadNone), false);
+        let op = m.i32(131);
+        let widened = m.call(b, widen, vec![op, packed]);
+        let zero = m.f32(0);
+        let product = m.bin(b, Bin::Mul, widened, zero);
+        assert!(m.may_be_non_finite(narrowed, 0));
+        assert!(m.may_be_non_finite(widened, 2));
+        assert!(is_strict(&m.fp_guards(true), product));
+    }
+
+    #[test]
     fn strict_fp_traces_denominator_through_division() {
         let mut m = Module::default();
         let b = m.new_block();
@@ -2611,6 +2851,7 @@ mod tests {
             assert!(is_strict(&strict, output));
             assert!(is_strict(&strict, denominator));
             assert!(is_strict(&strict, scale));
+            assert!(is_strict(&s.m.fp_guards(true), reciprocal));
 
             // Ordinary shading keeps the local guards without making their inputs strict.
             s.m.set_strict_outputs(vec![]);

@@ -901,6 +901,19 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
+        compare_gpu_detile(true);
+    }
+
+    // CrossArch has no Windows SDK debug layer. Exercise the same device,
+    // shader, copies, fence and full row-by-row readback through D3DMetal.
+    #[cfg(target_arch = "arm64ec")]
+    #[test]
+    #[ignore = "requires CrossArch with D3DMetal and native FXC"]
+    fn crossarch_gpu_matches_cpu_detile() {
+        compare_gpu_detile(false);
+    }
+
+    fn compare_gpu_detile(debug_layer: bool) {
         use windows::core::Interface;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -912,15 +925,20 @@ mod tests {
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
-            let mut debug = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
-            debug.EnableDebugLayer();
+            let _debug = debug_layer.then(|| {
+                let mut debug = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+                let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+                debug.EnableDebugLayer();
+                debug
+            });
             let mut device = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
             let device: ID3D12Device = device.expect("D3D12 device");
-            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
-            messages.ClearStoredMessages();
+            let messages: Option<ID3D12InfoQueue> = debug_layer.then(|| device.cast().expect("debug messages"));
+            if let Some(messages) = &messages {
+                messages.ClearStoredMessages();
+            }
             let pass = make_pass_for(&device).expect("detile shader");
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1175,6 +1193,8 @@ mod tests {
                     );
                 }
                 readback.Unmap(0, None);
+                device.GetDeviceRemovedReason().expect("detile device still healthy");
+                let Some(messages) = &messages else { continue };
                 let mut errors = Vec::new();
                 for i in 0..messages.GetNumStoredMessages() {
                     let mut size = 0;

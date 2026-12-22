@@ -454,6 +454,12 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
     last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
 }
 
+// A fresh unlocked camera, even when the spawn wasn't ready on the first tick.
+pub(crate) fn benchmark_camera_ready() -> bool {
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && !LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) && now_us().saturating_sub(last) < 100_000
+}
+
 fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     *latch = (0, 0, 0, 0, 0);
@@ -808,6 +814,11 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
 }
 
 fn raw_input(lparam: isize) {
+    // Raw mouse deltas bypass GameInput and would move the camera without
+    // appearing in the recorded pad stream. Benchmarks use the right stick.
+    if crate::modules::gameinput::benchmark::active() {
+        return;
+    }
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };

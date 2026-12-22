@@ -158,6 +158,10 @@ fn outputs(c: &Container<'_>, tag: FourCC) -> Result<Vec<SigElement>, ShaderErro
 
 /// Nonzero only if at least one complete generic mesh output can be removed.
 pub fn mesh_declared_savings(mesh: &[u8], pixel: &[u8]) -> Result<u64, ShaderError> {
+    savings_for_inputs(mesh, &declared_inputs(pixel)?)
+}
+
+fn savings_for_inputs(mesh: &[u8], inputs: &[SigElement]) -> Result<u64, ShaderError> {
     if mesh_requires_link(mesh)? {
         return Ok(0);
     }
@@ -165,7 +169,6 @@ pub fn mesh_declared_savings(mesh: &[u8], pixel: &[u8]) -> Result<u64, ShaderErr
     if !outputs(&c, FourCC::ISG1)?.is_empty() {
         return Ok(0);
     }
-    let inputs = declared_inputs(pixel)?;
     let p = c
         .part(FourCC::PSV0)
         .ok_or(ShaderError::Malformed("missing mesh PSV"))?
@@ -176,7 +179,7 @@ pub fn mesh_declared_savings(mesh: &[u8], pixel: &[u8]) -> Result<u64, ShaderErr
     let bytes = |els: &[SigElement], limit: u32| -> u64 {
         4 * els
             .iter()
-            .filter(|e| !keep_declared(e, &inputs))
+            .filter(|e| !keep_declared(e, inputs))
             .map(|e| u64::from(e.cols))
             .sum::<u64>()
             * u64::from(limit).next_multiple_of(32)
@@ -202,13 +205,30 @@ pub fn mesh_declared_contract(
     linked: &[u8],
     pixel: &[u8],
 ) -> Result<bool, ShaderError> {
+    contract_for_inputs(base, linked, &declared_inputs(pixel)?)
+}
+
+/// Only for a pipeline with no pixel stage. An unreadable or missing
+/// translation of a present pixel shader must never select this path.
+pub fn link_mesh_depth(source: &[u8], base: &[u8]) -> Option<(HostShader, u64)> {
+    let savings = savings_for_inputs(base, &[]).ok()?;
+    if savings == 0 {
+        return None;
+    }
+    let linked = scoped_translate(source, Vec::new()).ok()?;
+    if mesh_requires_link(&linked.dxil).ok()? || !contract_for_inputs(base, &linked.dxil, &[]).ok()? {
+        return None;
+    }
+    Some((linked, savings))
+}
+
+fn contract_for_inputs(base: &[u8], linked: &[u8], inputs: &[SigElement]) -> Result<bool, ShaderError> {
     let a = Container::parse(base)?;
     let b = Container::parse(linked)?;
-    let inputs = declared_inputs(pixel)?;
     for tag in [FourCC::OSG1, FourCC::PSG1] {
         let expected: Vec<_> = outputs(&a, tag)?
             .into_iter()
-            .filter(|o| keep_declared(o, &inputs))
+            .filter(|o| keep_declared(o, inputs))
             .collect();
         if outputs(&b, tag)? != expected {
             return Ok(false);
@@ -238,7 +258,7 @@ thread_local! {
     static INPUTS: std::cell::RefCell<Option<Vec<SigElement>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
+fn with_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Vec<SigElement>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -246,7 +266,17 @@ fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader
         }
     }
     let _restore = Restore(INPUTS.replace(Some(inputs)));
-    super::translate(source)
+    f()
+}
+
+fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
+    with_inputs(inputs, || super::translate(source))
+}
+
+// This translation owns the complete mesh/pixel link. In particular, an
+// empty set of reads from a real depth pass differs from an unlinked mesh.
+pub(super) fn linking_metal_outputs(metal: bool) -> bool {
+    metal && INPUTS.with_borrow(Option::is_some)
 }
 
 pub(super) fn apply(shader: &mut Shader) -> Result<(), &'static str> {
@@ -426,6 +456,16 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'stat
             moved(&mut vertex, &was_vertex, &shader.outputs)?;
             moved(&mut primitive, &was_primitive, &shader.prims)?;
         }
+    }
+    // When this linker owns the output IDs, the initial, unpruned
+    // declaration can exceed the DXIL budget. Check the final declaration
+    // before serialization. The Metal layout check at PSO creation still
+    // accounts for alignment and padding separately.
+    if super::host_metal() && let Some(mesh) = shader.mesh
+        && container::mesh_output_bytes(&shader.outputs, &shader.prims, mesh.max_vertices, mesh.max_primitives)
+            > container::MESH_OUTPUT_LIMIT
+    {
+        return Err("linked mesh outputs exceed the host's 32 KiB limit");
     }
     shader.m.link_signature_ops(&vertex, &primitive)
 }
@@ -735,6 +775,35 @@ mod tests {
         shader
     }
 
+    #[test]
+    fn oversized_mesh_keeps_color_until_the_paired_link() {
+        // At 128 vertices each float4 costs 2 KiB. Keep exactly 16 outputs,
+        // including a high-numbered color that an early depth map would lose.
+        let mut outputs = vec![sig("SV_Position", 0, 3), sig("SV_ClipDistance", 0, CLIP_DISTANCE)];
+        for i in 0..14 {
+            outputs.push(sig("TEXCOORD", i, 0));
+        }
+        outputs.push(sig("COLOR", 0, 0));
+        for (row, o) in outputs.iter_mut().enumerate() {
+            o.row = Some(row as u32);
+            o.usage = 15;
+        }
+        let mut inputs = outputs.clone();
+        inputs.remove(2);
+        let mut shader = mesh_storing(&outputs, [None; 4]);
+        assert!(container::mesh_output_bytes(&outputs, &[], 128, 128) > container::MESH_OUTPUT_LIMIT);
+        assert!(!linking_metal_outputs(true));
+        with_inputs(inputs, || {
+            assert!(linking_metal_outputs(true));
+            assert!(!linking_metal_outputs(false));
+            apply(&mut shader).unwrap();
+        });
+        assert!(!linking_metal_outputs(true));
+        assert_eq!(container::mesh_output_bytes(&shader.outputs, &[], 128, 128), container::MESH_OUTPUT_LIMIT);
+        assert!(shader.outputs.iter().any(|o| o.name == "COLOR" && o.row == Some(16)));
+        assert!(!shader.outputs.iter().any(|o| o.name == "TEXCOORD" && o.index == 0));
+    }
+
     /// A pixel program's inputs as [`read_inputs`] gives them for a mesh program's `outputs`:
     /// every arbitrary one read whole, the clip distances declared and `clip_read` of them read.
     fn reading(outputs: &[SigElement], clip_read: u8) -> Vec<SigElement> {
@@ -878,6 +947,12 @@ mod tests {
         };
         let base = mesh(&[position.clone(), uv.clone(), unused], 128);
         let good = mesh(&[position.clone(), uv.clone()], 128);
+        let depth = mesh(std::slice::from_ref(&position), 128);
+        assert!(mesh_declared_savings(&base, &[]).is_err());
+        assert_eq!(savings_for_inputs(&base, &[]).unwrap(), 4096);
+        assert!(contract_for_inputs(&base, &depth, &[]).unwrap());
+        assert!(!contract_for_inputs(&base, &mesh(&[], 128), &[]).unwrap());
+        assert!(!contract_for_inputs(&base, &good, &[]).unwrap());
         assert_eq!(mesh_declared_savings(&base, &pixel).unwrap(), 2048);
         assert!(mesh_declared_contract(&base, &good, &pixel).unwrap());
         assert!(!mesh_declared_contract(&base, &mesh(&[position.clone(), uv.clone()], 64), &pixel).unwrap());

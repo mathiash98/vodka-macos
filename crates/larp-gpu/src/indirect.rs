@@ -902,6 +902,8 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // The clamp reads GPU-written arguments and counts before note_gpu_work below.
+    list.flush_pending_barriers();
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         list.note_gpu_work();

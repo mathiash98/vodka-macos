@@ -428,6 +428,8 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 }
 
 mod copy_stream;
+#[cfg(any(target_arch = "arm64ec", all(target_arch = "x86_64", target_env = "gnu")))]
+mod native_upload;
 
 #[cfg(test)]
 mod mac_scatter_test;
@@ -491,6 +493,13 @@ impl<L> CopyBatch<L> {
 impl CopyBatch {
     fn record<R: std::borrow::Borrow<ID3D12Resource>>(&mut self, host: &Host, copies: &[CopyUp<R>], behind_tiles: bool) {
         let _zone = larp_tracy::zone!("copy_send");
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if copies.len() >= 16
+            && let Some(record) = larp_arm64ec::kernels().and_then(|k| k.record_uploads)
+            && self.record_native(host, copies, behind_tiles, record)
+        {
+            return;
+        }
         self.record_with(
             copies.len(),
             |i| copies[i].upload(),
@@ -721,6 +730,15 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    // Count actual submitted copies on timed drives without enabling GPU
+    // timestamp queries or sorting every upload for the detailed gap profile.
+    if larp_core::host::on_macos() && std::env::var("LARP_MACOS_BENCHMARK").as_deref() == Ok("1") {
+        tracing::info!("benchmark heap uploads per frame: {:.1} copies, {:.2} MB", h.0, h.1);
+        if mac_barrier_lookahead() {
+            let bridges = n(BRIDGED_BARRIERS.swap(0, Ordering::Relaxed));
+            tracing::info!("benchmark barrier groups joined across idle lists per frame: {bridges:.2}");
+        }
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -1897,19 +1915,25 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The process's private memory that is in the PC's physical memory (the
-/// performance panel's RAM row). The private bytes are not that on
-/// Windows: they count every page committed, touched or not, and whatever
-/// else the system charges to the process's commit. Windows reports the
-/// private working set in the longer form of the counters
-/// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
-/// fills only the short form leaves the field 0, or refuses the longer
-/// one, and the private bytes stand in: an older Windows, and Wine, whose
-/// private bytes are the anonymous memory resident or swapped out, so the
-/// same thing already.
+/// Private working set where available, with a commit fallback on older
+/// Windows. Wine on Darwin provides the resident set in the short form.
 pub(crate) fn private_resident() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if larp_core::host::on_macos() {
+        // Darwin Wine maps PagefileUsage to virtual_size. Counting reserved
+        // address space here made F9 report hundreds of GiB on a 48 GiB Mac.
+        let mut rss = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        return if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut rss, rss.cb) } != 0 {
+            rss.WorkingSetSize as u64
+        } else {
+            0
+        };
+    }
     /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
     /// (the working set's and the quotas'), `PagefileUsage`, its peak and
     /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
@@ -2745,6 +2769,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
+        if larp_core::host::on_macos() {
+            let mut rates = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            let tier = device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut rates).cast(), size_of_val(&rates) as u32,
+            ).ok().map(|_| rates.VariableShadingRateTier.0);
+            tracing::info!(?tier, "macOS variable shading rate support");
+        }
         // With a 32-lane maximum, wave64 compute programs whose cross-lane
         // operations stay inside 32-lane halves can use waves of 32.
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -6318,6 +6349,21 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+impl Deferred {
+    fn untouched(&self) -> bool {
+        self.copies.is_empty() && self.uploads.is_empty() && self.kept.is_empty()
+            && self.copies_held.is_empty() && self.held.is_empty() && self.textures.is_empty()
+            && self.writes.is_empty() && self.backs.is_empty() && self.at_close.is_empty()
+    }
+
+    fn idle_for_folding(&self) -> bool {
+        !self.ends_at_write && self.untouched() && self.gpu_writes.is_empty() && self.open_uses.is_empty()
+            && self.wrote.is_empty() && self.texture_backs.is_empty() && self.readbacks.is_empty()
+            && self.readback_backs.is_empty() && !self.budget_zeroed && self.indirect_used == 0
+            && self.refreshed.is_empty() && self.kept_ids.is_empty() && self.upload_bytes == 0
+    }
+}
+
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
@@ -9384,6 +9430,16 @@ fn coalesce_sends() -> bool {
 /// newest textures first and bound the scan even for a large drain.
 const MIP_SCAN: usize = 4;
 
+// An exchange can reuse an already resident mip chain without a single
+// copy. Check the original operations, including failed resolutions. A
+// first Shows can itself require a COPY_DEST -> shader-read transition.
+fn resident_mip_shows(ops: &[crate::mips::Op]) -> bool {
+    !ops.is_empty() && ops.iter().all(|op| matches!(op,
+        crate::mips::Op::Shows { hosted, .. }
+            if hosted.ready() && !hosted.unmade() && !hosted.unlanded() && hosted.settled()
+    ))
+}
+
 /// Keep the first resolved slot for each texture. Build the index only
 /// after the first successful insertion beyond the scan limit.
 fn mip_texture_slot<T>(
@@ -10497,8 +10553,8 @@ impl Host {
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
-        // Only creation can run ahead. Heap views can name these textures
-        // without a per-flight record, so retain the full graphics_send wait.
+        // Creation can run ahead. A texture made by a worker may also
+        // have been handed to a view, even before its first upload.
         crate::mips::prepare_upload_burst(&drained.uploads, &mut seen);
         let textures: Vec<_> = drained.uploads.iter()
             .map(|u| &*u.hosted)
@@ -10506,9 +10562,9 @@ impl Host {
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
         if !textures.is_empty() {
-            // These textures may be named by views in heaps, which are
-            // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            self.order_texture_upload(crate::queues::SEND_EVENT_TEXTURES, || {
+                textures.iter().all(|(h, _)| h.private_first_upload())
+            });
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -10609,6 +10665,25 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        let streaming = crate::perf_flags::macos_streaming();
+        if larp_core::host::on_macos() && resident_mip_shows(&ops) {
+            // No GPU reads, writes or transitions. Avoid putting an empty
+            // list and a wait for unrelated compute work on the highway
+            // streaming path. Keep the outgoing fence and descriptor holds.
+            self.sends_made.store(true, Ordering::Relaxed);
+            let shows: Vec<_> = ops.into_iter().map(|op| {
+                let Op::Shows { handle, hosted } = op else { unreachable!() };
+                (handle, hosted)
+            }).collect();
+            crate::texevents::handles_sent(&shows);
+            let handles: Vec<_> = shows.iter().map(|(handle, _)| *handle).collect();
+            // These copies were submitted and settled in earlier drains.
+            // No new prelude list exists to publish their readback from.
+            crate::mips::sent(&handles);
+            drop(shows);
+            Self::remake_mip_slots(&handles);
+            return;
+        }
         crate::mips::prepare_burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -10648,7 +10723,7 @@ impl Host {
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        self.order_texture_upload(crate::queues::SEND_MIP_HANDLES, || crate::mips::private_upload_batch(&ops));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -10704,17 +10779,27 @@ impl Host {
                 let mut barriers = Vec::new();
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
                 let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                // Every wave is a contiguous range of the resolved stream.
+                // Borrow it directly instead of allocating and copying each op.
+                let mut wave_start = 0;
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
                     }
                     for idx in wave_touched.drain(..) {
                         if let Some(want) = wave_state[idx].take() {
+                            // Loaded textures already combine shader read and
+                            // copy source. Retain the read state instead of
+                            // emitting two redundant transitions per chain.
+                            if streaming && want == D3D12_RESOURCE_STATE_COPY_SOURCE
+                                && seen[idx].state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0
+                            {
+                                continue;
+                            }
                             move_to(seen, idx, want, barriers);
                         }
                     }
@@ -10778,26 +10863,26 @@ impl Host {
                             }
                         }
                     });
-                    wave_ops.clear();
                 };
-                for rop in resolved {
+                for (pos, &rop) in resolved.iter().enumerate() {
                     match rop {
                         ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..pos], &mut barriers);
+                                wave_start = pos;
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(rop);
                         }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { from, into, .. } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..pos], &mut barriers);
+                                wave_start = pos;
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -10809,11 +10894,10 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[wave_start..], &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -10876,7 +10960,11 @@ impl Host {
         drop(seen);
         drop(ops);
         drop(shows);
-        let slots = crate::texevents::slots_showing_batch(&handles);
+        Self::remake_mip_slots(&handles);
+    }
+
+    fn remake_mip_slots(handles: &[u64]) {
+        let slots = crate::texevents::slots_showing_batch(handles);
         crate::mips::remade(slots.len() as u64);
         crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain, true);
     }
@@ -12494,6 +12582,29 @@ impl Host {
         Some(f(&flights, waited))
     }
 
+    /// A fresh upload on Metal can overlap unrelated compute. Previously
+    /// even the first upload stopped graphics behind every compute flight
+    /// while driving into a streaming area. The upload still goes before
+    /// later compute lists via sends_signal. Descriptor holds and the
+    /// retirement of staging buffers are unchanged.
+    fn order_texture_upload(&self, kind: usize, private: impl FnOnce() -> bool) {
+        if larp_core::host::on_macos() && private() {
+            self.sends_made.store(true, Ordering::Relaxed);
+            if crate::cardzones::times()
+                && self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+                    flights.iter().any(|(fence, _)| *fence > waited)
+                }) == Some(true)
+            {
+                crate::cardzones::upload_overlap();
+            }
+        } else {
+            // Even one earlier view, transition or retained-level copy
+            // needs the original whole-flight fence. A heap lookup can
+            // read a texture without a per-flight Touch entry.
+            self.graphics_send(kind, |_| false);
+        }
+    }
+
     /// Before a potentially aliasing send to the graphics queue (readbacks,
     /// textures, tile unmaps, copies on the card): behind every compute
     /// flight in the air, as what the title's shaders read through views
@@ -13267,11 +13378,13 @@ impl Host {
             let write_mark = late && list.ends_at_write();
             let folded = list.fold_barriers(fold_barriers && !released, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
-                    let next = runs.get(i + 1)?;
-                    if next.released() {
-                        return None;
-                    }
-                    Some((next.gpu_work.load(Ordering::Relaxed), next.repeat(), next.has_dirty(DIRTY_CARD_FILLS)))
+                    let bridge = late && unique && queue == crate::queues::GRAPHICS && mac_barrier_lookahead();
+                    fold_partner(&runs[i + 1..], bridge, |next| {
+                        if next.released() {
+                            return None;
+                        }
+                        Some((next.gpu_work.load(Ordering::Relaxed), next.repeat(), next.has_dirty(DIRTY_CARD_FILLS)))
+                    }, |next| next.idle_for_folding())
                 })
             });
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
@@ -15111,6 +15224,14 @@ impl HostList {
         Repeat { syncs: bits & 1 != 0, again: bits & 2 != 0, worked: bits & 4 != 0 }
     }
 
+    /// Empty GPU slots can still end a fence group or run deferred CPU work.
+    fn idle_for_folding(&self) -> bool {
+        if self.dirty.load(Ordering::Relaxed) != 0 || self.has_gpu_work() {
+            return false;
+        }
+        self.deferred().idle_for_folding()
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
@@ -15119,20 +15240,8 @@ impl HostList {
         if self.has_gpu_work() {
             return false;
         }
-        {
-            let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
-                && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
-                && deferred.held.is_empty()
-                && deferred.textures.is_empty()
-                && deferred.writes.is_empty()
-                && deferred.backs.is_empty()
-                && deferred.at_close.is_empty())
-            {
-                return false;
-            }
+        if !self.deferred().untouched() {
+            return false;
         }
         !self.has_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -17408,6 +17517,20 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+// Use the same successful presents as the macOS rate log. A missed
+// generated frame must not make the caption claim a fixed 2x output rate.
+fn macos_caption(fps: f64, ms: f64, draws: f64, presents: Option<f64>) -> String {
+    let output = presents.map_or_else(String::new, |rate| format!(" ({rate:.0})"));
+    format!("Vodka MacOS {fps:.0} fps{output} {ms:.1} ms/frame {draws:.0} draws/frame")
+}
+
+#[test]
+fn macos_caption_distinguishes_native_and_generated_rates() {
+    assert_eq!(macos_caption(30.0, 33.4, 20.0, Some(59.9)), "Vodka MacOS 30 fps (60) 33.4 ms/frame 20 draws/frame");
+    assert_eq!(macos_caption(27.8, 36.0, 5.0, Some(52.1)), "Vodka MacOS 28 fps (52) 36.0 ms/frame 5 draws/frame");
+    assert_eq!(macos_caption(30.0, 33.4, 20.0, None), "Vodka MacOS 30 fps 33.4 ms/frame 20 draws/frame");
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -17569,7 +17692,9 @@ impl Meter {
         // Read the fence counters once for both F9 and the Mac log. They
         // describe submitted work, not GPU execution or display timings.
         let clock_ms = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-        if larp_core::host::on_macos() {
+        let macos = larp_core::host::on_macos();
+        let mut generated_output = None;
+        if macos {
             if HEAP_SCATTER.get().is_some_and(Option::is_some) {
                 let [ranges, dispatches, bytes] = MAC_SCATTER.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 tracing::info!(ranges, dispatches, bytes, frames = self.frames, "macOS heap scatter");
@@ -17577,6 +17702,8 @@ impl Meter {
             let real = MAC_REAL.swap(0, Ordering::Relaxed);
             let generated = MAC_GENERATED.swap(0, Ordering::Relaxed);
             let seconds = elapsed.as_secs_f64();
+            let present_fps = (real + generated) as f64 / seconds;
+            generated_output = (generated > 0).then_some(present_fps);
             let phases = std::mem::take(&mut self.phase_us);
             let avg_ms = |slot: usize| phases[slot] as f64 / 1e3 / frames;
             // The rolling interval report spans several rate samples. Count
@@ -17585,7 +17712,7 @@ impl Meter {
             let hitches = |limit| recent.iter().filter(|&&us| us > limit).count() as u64;
             tracing::info!(
                 render_fps = format_args!("{fps:.2}"),
-                present_fps = format_args!("{:.2}", (real + generated) as f64 / seconds),
+                present_fps = format_args!("{present_fps:.2}"),
                 generated_fps = format_args!("{:.2}", generated as f64 / seconds),
                 real, generated, frames = self.frames, seconds,
                 dxr_builds_recorded = MAC_DXR_BUILDS.swap(0, Ordering::Relaxed),
@@ -17593,6 +17720,7 @@ impl Meter {
                 cast_views = crate::formatviews::total(crate::formatviews::N::Views),
                 castable_made = crate::formatviews::total(crate::formatviews::N::Made),
                 binds_queued = MAC_BIND_AHEAD.swap(0, Ordering::Relaxed),
+                shading_rates = ?crate::list::shading_rate_counts(),
                 compute_lists = MAC_COMPUTE_LISTS.swap(0, Ordering::Relaxed),
                 queues_empty_avg_ms = format_args!("{:.2}", clock_ms[0]),
                 // The first interval overlaps empty queues. The second is
@@ -17945,17 +18073,20 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = if macos {
+            macos_caption(fps, ms, draws, generated_output).encode_utf16().collect()
+        } else {
+            let caption = self.caption.get_or_insert_with(|| {
+                // The window's own text, read without a message.
+                let mut buffer = vec![0u16; 512];
+                // SAFETY: a window handle and a buffer of that length.
+                let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+                buffer.truncate(n.max(0) as usize);
+                buffer
+            });
+            let stats = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+            caption.iter().copied().chain(stats.encode_utf16()).collect()
+        };
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -20424,6 +20555,44 @@ enum PreludeWork<T> {
     TitleBarriers(Vec<crate::barriers::Batch>),
 }
 
+static BRIDGED_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mac_barrier_lookahead() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::host::on_macos()
+        && std::env::var("LARP_MACOS_BENCHMARK").as_deref() == Ok("1")
+        && std::env::var("LARP_MACOS_BARRIER_LOOKAHEAD").as_deref() == Ok("1"))
+}
+
+/// Find the next prelude partner after detach, when this queue owns the
+/// recordings. Never splice thin streams: another queue may submit either
+/// recording independently, and resetting draw state recycles live slots.
+/// The normal loop still processes every intervening list in order.
+fn fold_partner<T>(
+    following: &[T],
+    bridge: bool,
+    describe: impl Fn(&T) -> Option<(u8, Repeat, bool)>,
+    idle: impl Fn(&T) -> bool,
+) -> Option<(u8, Repeat, bool)> {
+    for (i, list) in following.iter().enumerate() {
+        let candidate @ (work, repeat, fills) = describe(list)?;
+        let ordinary = !repeat.again && !repeat.syncs && !repeat.worked && !fills;
+        if bridge && ordinary && work == GPU_EMPTY && i + 1 < following.len() && idle(list) {
+            continue;
+        }
+        // Preserve all existing adjacent folds. Across a gap only group
+        // another barrier, never a repeat sync or a card fill.
+        if i != 0 {
+            if !ordinary || work != GPU_BARRIERS {
+                return None;
+            }
+            BRIDGED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(candidate);
+    }
+    None
+}
+
 /// Keep a lone barrier recording intact. Only look ahead for a merge if
 /// there is no open tail or pending work and this fence group continues.
 fn can_fold_here(
@@ -20773,6 +20942,44 @@ fn mac_shared_upload_round_trip() {
 #[cfg(test)]
 mod group_plan_tests {
     use super::*;
+
+    #[test]
+    fn barrier_lookahead_stops_at_cpu_work_and_fence_marks() {
+        let mut slot = Deferred::default();
+        assert!(slot.idle_for_folding());
+        slot.ends_at_write = true;
+        assert!(!slot.idle_for_folding());
+        slot.ends_at_write = false;
+        slot.gpu_writes.push((4096, 8192));
+        assert!(!slot.idle_for_folding());
+        slot.gpu_writes.clear();
+        slot.held.push(Box::new(42));
+        assert!(!slot.idle_for_folding());
+    }
+
+    #[test]
+    fn barrier_lookahead_crosses_only_idle_slots_in_one_owned_group() {
+        let empty = (GPU_EMPTY, Repeat::default(), false, true);
+        let barrier = (GPU_BARRIERS, Repeat::default(), false, false);
+        let folds = |gap: &[(u8, Repeat, bool, bool)], bridge| {
+            can_fold_here(false, false, false, || fold_partner(gap, bridge,
+                |&(work, repeat, fills, _)| (work != u8::MAX).then_some((work, repeat, fills)),
+                |slot| slot.3))
+        };
+        assert!(folds(&[empty, empty, barrier], true));
+        assert!(!folds(&[empty, barrier], false));
+        assert!(!folds(&[empty, empty], true));
+        assert!(folds(&[barrier], false));
+        for stop in [
+            (GPU_EMPTY, Repeat::default(), false, false), // deferred, dirty or write mark
+            (GPU_COMMANDS, Repeat::default(), false, true),
+            (GPU_EMPTY, Repeat { again: true, syncs: true, worked: false }, false, true),
+            (GPU_EMPTY, Repeat::default(), true, true),
+            (u8::MAX, Repeat::default(), false, true), // released
+        ] {
+            assert!(!folds(&[empty, stop, barrier], true));
+        }
+    }
 
     #[test]
     fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
@@ -21792,6 +21999,28 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 #[cfg(test)]
 mod mip_texture_tests {
     use super::{FastMap, MIP_SCAN, mip_texture_slot};
+
+    #[test]
+    fn mip_only_settled_handle_exchanges_can_skip_the_gpu_list() {
+        use crate::{mips::Op, texevents::Hosted};
+        let a = Hosted::for_compaction_test(0);
+        let b = Hosted::for_compaction_test(0);
+        let mut ops = vec![Op::Shows { handle: 1, hosted: a.clone() }];
+        assert!(!super::resident_mip_shows(&ops));
+        a.drained();
+        assert!(!super::resident_mip_shows(&ops));
+        a.set_sent(1);
+        assert!(super::resident_mip_shows(&ops));
+        ops.push(Op::Shows { handle: 2, hosted: b.clone() });
+        assert!(!super::resident_mip_shows(&ops));
+        b.set_sent(1);
+        assert!(super::resident_mip_shows(&ops));
+        b.set_unlanded(true);
+        assert!(!super::resident_mip_shows(&ops));
+        b.set_unlanded(false);
+        ops.push(Op::Copy { from: a, into: b, subresources: vec![(0, 0)] });
+        assert!(!super::resident_mip_shows(&ops));
+    }
 
     #[test]
     fn mip_slots_survive_failed_resolutions_and_index_growth() {

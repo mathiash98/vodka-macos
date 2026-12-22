@@ -1,0 +1,449 @@
+Wine CoreAudio for MetalSharp v15, fd68ac7c0611e34f83c2ede1614b05d448afbb12
+SPDX-License-Identifier: LGPL-2.1-or-later
+Inspired by the HAL output handoff in srt54558/macbox-gdk 79e1cb7.
+Apply to the private driver copy only, see tools/macos/audio_follow.py.
+
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -49,4 +49,5 @@
+ #include <AudioUnit/AudioUnit.h>
+ #include <os/lock.h>
++#include <dispatch/dispatch.h>
+
+ #undef LoadResource
+@@ -77,6 +78,16 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+
++struct render_context
++{
++    struct coreaudio_stream *stream;
++};
++
+ struct coreaudio_stream
+ {
++    struct render_context callbacks[2], *active;
++    dispatch_source_t watcher;
++    dispatch_semaphore_t stopped;
++    AudioDeviceID rejected;
++    Float32 *gains;
+     os_unfair_lock lock;
+     AudioComponentInstance unit;
+@@ -200,4 +211,9 @@
+ }
+
++/* Wine remembers the UID reported during enumeration. It can disappear
++ * before a shared WASAPI client opens, e.g. when AirPods disconnect. */
++static os_unfair_lock endpoint_lock = OS_UNFAIR_LOCK_INIT;
++static char *listed_default;
++
+ static NTSTATUS unix_get_endpoint_ids(void *args)
+ {
+@@ -317,4 +333,12 @@
+             offset += (device_len + 1) & ~1;
+
++            if (params->flow == eRender && info[i].id == default_id)
++            {
++                char *uid = strdup((char *)params->endpoints + endpoint->device);
++                os_unfair_lock_lock(&endpoint_lock);
++                free(listed_default);
++                listed_default = uid;
++                os_unfair_lock_unlock(&endpoint_lock);
++            }
+             endpoint++;
+         }
+@@ -373,5 +397,5 @@
+     UINT32 ch;
+
+-    if(stream->mixer_unit){
++    if(stream->mixer_unit || stream->gains){
+         for(ch = 0; ch < data->mNumberBuffers; ++ch)
+             memset((float *)data->mBuffers[ch].mData + start_frame, 0, n_frames * sizeof(float));
+@@ -396,4 +420,12 @@
+         float *dst = (float *)data->mBuffers[ch].mData + dst_offset_frames;
+
++        /* The gain belongs to the WASAPI stream, not the current device.
++         * A mute must survive a route swap, including the first callback. */
++        float gain = stream->gains ? stream->gains[ch] : 1.0f;
++        if (!gain)
++        {
++            memset(dst, 0, src_frames * sizeof(*dst));
++            continue;
++        }
+         if(is_float){
+             if(bits == 32){
+@@ -435,4 +467,6 @@
+             }
+         }
++        if (gain != 1.0f)
++            for (i = 0; i < src_frames; ++i) dst[i] *= gain;
+     }
+ }
+@@ -443,8 +477,22 @@
+         AudioBufferList *data)
+ {
+-    struct coreaudio_stream *stream = user;
++    struct render_context *ctx = user;
++    struct coreaudio_stream *stream = ctx->stream;
+     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
+
+     os_unfair_lock_lock(&stream->lock);
++
++    /* Two output units can briefly be running. Only one can drain the
++     * ring. An incoming mixer may have a different buffer layout. */
++    if (stream->active != ctx)
++    {
++        UInt32 i;
++        for (i = 0; i < data->mNumberBuffers; ++i)
++            if (data->mBuffers[i].mData)
++                memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
++        *flags |= kAudioUnitRenderAction_OutputIsSilence;
++        os_unfair_lock_unlock(&stream->lock);
++        return noErr;
++    }
+
+     if(stream->playing){
+@@ -456,5 +504,5 @@
+         chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
+
+-        if(stream->mixer_unit){
++        if(stream->mixer_unit || stream->gains){
+             if(to_copy_bytes > chunk_bytes){
+                 convert_to_canonical(stream, stream->local_buffer + lcl_offs_bytes, data, chunk_frames, 0);
+@@ -689,4 +737,34 @@
+         WARN("Failed to get device ID for UID %s\n", device);
+
++    return id;
++}
++
++static AudioDeviceID default_output(void)
++{
++    const AudioObjectPropertyAddress addr = { kAudioHardwarePropertyDefaultOutputDevice,
++        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
++    AudioDeviceID id;
++    UInt32 size = sizeof(id);
++
++    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &id))
++        return kAudioObjectUnknown;
++    return id;
++}
++
++static AudioDeviceID resolve_output(const char *uid, EDataFlow flow, BOOL *follow)
++{
++    AudioDeviceID id = dev_id_from_device(uid), current;
++    BOOL listed;
++
++    if (flow != eRender) return id;
++    os_unfair_lock_lock(&endpoint_lock);
++    listed = listed_default && !strcmp(listed_default, uid);
++    os_unfair_lock_unlock(&endpoint_lock);
++    current = default_output();
++    if (listed || (current && current == id))
++    {
++        if (follow) *follow = TRUE;
++        if (current) return current;
++    }
+     return id;
+ }
+@@ -947,5 +1025,5 @@
+                                   AudioComponentInstance unit, const WAVEFORMATEX *fmt,
+                                   AudioStreamBasicDescription *dev_desc,
+-                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter)
++                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter, BOOL follow)
+ {
+     AudioStreamBasicDescription desc;
+@@ -956,4 +1034,19 @@
+     if(FAILED(hr))
+         return hr;
++
++    /* Followed streams use the same planar Float32 callback on either
++     * side of a stereo <-> surround switch, with or without a mixer.
++     * Accept exactly the formats supported by convert_to_canonical(). */
++    if (follow)
++    {
++        WORD bits = fmt->wBitsPerSample;
++        if (desc.mFormatID != kAudioFormatLinearPCM ||
++            ((desc.mFormatFlags & kAudioFormatFlagIsFloat) ? (bits != 32 && bits != 64)
++                         : (bits != 8 && bits != 16 && bits != 24 && bits != 32)))
++            return AUDCLNT_E_UNSUPPORTED_FORMAT;
++        desc.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
++        desc.mBytesPerPacket = desc.mBytesPerFrame = sizeof(float);
++        desc.mBitsPerChannel = 32;
++    }
+
+     if(dataflow == eCapture){
+@@ -1021,5 +1114,5 @@
+             UInt32 algorithm;
+
+-            memset(&desc, 0, sizeof(comp_desc));
++            memset(&comp_desc, 0, sizeof(comp_desc));
+             comp_desc.componentType = kAudioUnitType_Mixer;
+             comp_desc.componentSubType = kAudioUnitSubType_SpatialMixer;
+@@ -1240,7 +1333,105 @@
+ }
+
++/* A device quantum is in hardware frames, while WASAPI exposes a buffer
++ * in stream frames. Round up when resampling (e.g. 44.1 to 48 kHz). */
++static UINT64 stream_frames(UINT32 frames, UINT32 device_rate, UINT32 stream_rate)
++{
++    return ((UINT64)frames * stream_rate + device_rate - 1) / device_rate;
++}
++
++static BOOL route_fits(struct coreaudio_stream *stream, AudioDeviceID target, BOOL initial)
++{
++    unsigned int frames, rate;
++    UINT64 required = 0;
++    if (SUCCEEDED(get_device_period_frame_size(target, eRender, &frames)) && frames &&
++        SUCCEEDED(get_device_sample_rate(target, eRender, &rate)) && rate)
++        required = stream_frames(frames, rate, stream->fmt->nSamplesPerSec);
++
++    /* Only before WASAPI can query GetBufferSize may the ring grow. */
++    if (initial && stream->fmt->nBlockAlign && required <= UINT_MAX / stream->fmt->nBlockAlign &&
++        required > stream->bufsize_frames)
++        stream->bufsize_frames = required;
++    if (required && required <= stream->bufsize_frames) return TRUE;
++    if (stream->rejected != target)
++    {
++        fprintf(stderr, "vodkaaudio: refusing device %u, need %llu frames (0 = unavailable), buffer %u\n",
++                (unsigned)target, (unsigned long long)required, (unsigned)stream->bufsize_frames);
++        stream->rejected = target;
++    }
++    return FALSE;
++}
++
++/* Rebuild HALOutput on a serial queue away from the game and render
++ * threads. Reuse Wine's layout and sample conversion for HDMI <-> stereo.
++ * Keep the old unit on failure and retry once the new device settles. */
++static void refresh_route(void *arg)
++{
++    struct coreaudio_stream *stream = arg;
++    AudioDeviceID target = default_output();
++    AudioComponentInstance unit, mixer = NULL, old_unit, old_mixer;
++    AudioStreamBasicDescription desc = {0};
++    AudioConverterRef converter = NULL;
++    struct render_context *next;
++    AURenderCallbackStruct input;
++
++    if (!target || target == stream->dev_id) return;
++    if (!route_fits(stream, target, FALSE)) return;
++    if (!(unit = get_audiounit(eRender, target))) return;
++    next = &stream->callbacks[stream->active == &stream->callbacks[0]];
++    input.inputProc = ca_render_cb;
++    input.inputProcRefCon = next;
++    if (FAILED(ca_setup_audiounit(target, eRender, stream->share, unit, stream->fmt,
++                                  &desc, &mixer, &converter, TRUE)) ||
++        AudioUnitSetProperty(mixer ? mixer : unit, kAudioUnitProperty_SetRenderCallback,
++                             kAudioUnitScope_Input, 0, &input, sizeof(input)) ||
++        AudioUnitInitialize(unit) || AudioOutputUnitStart(unit) || default_output() != target ||
++        !route_fits(stream, target, FALSE))
++    {
++        AudioOutputUnitStop(unit);
++        AudioComponentInstanceDispose(unit);
++        if (mixer) AudioComponentInstanceDispose(mixer);
++        return;
++    }
++
++    os_unfair_lock_lock(&stream->lock);
++    old_unit = stream->unit;
++    old_mixer = stream->mixer_unit;
++    stream->unit = unit;
++    stream->mixer_unit = mixer;
++    stream->active = next;
++    stream->rejected = 0;
++    stream->dev_id = target;
++    stream->dev_desc = desc;
++    os_unfair_lock_unlock(&stream->lock);
++
++    AudioOutputUnitStop(old_unit);
++    AudioComponentInstanceDispose(old_unit);
++    if (old_mixer) AudioComponentInstanceDispose(old_mixer);
++    fprintf(stderr, "vodkaaudio: switched render device to %u\n", (unsigned)target);
++}
++
++static void route_stopped(void *arg)
++{
++    struct coreaudio_stream *stream = arg;
++    dispatch_semaphore_signal(stream->stopped);
++}
++
++static void watch_route(struct coreaudio_stream *stream)
++{
++    dispatch_queue_t queue = dispatch_queue_create("vodkaaudio.route", DISPATCH_QUEUE_SERIAL);
++    stream->watcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
++    dispatch_release(queue);
++    stream->stopped = dispatch_semaphore_create(0);
++    dispatch_set_context(stream->watcher, stream);
++    dispatch_source_set_event_handler_f(stream->watcher, refresh_route);
++    dispatch_source_set_cancel_handler_f(stream->watcher, route_stopped);
++    dispatch_source_set_timer(stream->watcher, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
++    dispatch_resume(stream->watcher);
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
++    BOOL follow = FALSE;
+     unsigned int min_period_frames, max_period_frames;
+     struct coreaudio_stream *stream;
+@@ -1269,5 +1460,6 @@
+     }
+
+-    stream->dev_id = dev_id_from_device(params->device);
++    stream->dev_id = params->share == AUDCLNT_SHAREMODE_SHARED ?
++        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+@@ -1281,5 +1473,5 @@
+     stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
+     stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
++    if (!follow && FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+         goto end;
+
+@@ -1295,7 +1487,18 @@
+     params->result = ca_setup_audiounit(stream->dev_id, stream->flow, stream->share, stream->unit,
+                                         stream->fmt, &stream->dev_desc, &stream->mixer_unit,
+-                                        &stream->converter);
++                                        &stream->converter, follow);
+     if(FAILED(params->result)) goto end;
+
++    if (follow)
++    {
++        UINT32 ch;
++        stream->gains = malloc(stream->fmt->nChannels * sizeof(*stream->gains));
++        if (!stream->gains)
++        {
++            params->result = E_OUTOFMEMORY;
++            goto end;
++        }
++        for (ch = 0; ch < stream->fmt->nChannels; ++ch) stream->gains[ch] = 1.0f;
++    }
+     input.inputProcRefCon = stream;
+     if(stream->flow == eCapture){
+@@ -1305,4 +1508,7 @@
+     }else{
+         AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
++        stream->callbacks[0].stream = stream->callbacks[1].stream = stream;
++        stream->active = &stream->callbacks[0];
++        input.inputProcRefCon = stream->active;
+         input.inputProc = ca_render_cb;
+         sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
+@@ -1331,4 +1537,10 @@
+     }
+
++    if (follow && !route_fits(stream, stream->dev_id, TRUE))
++    {
++        AudioOutputUnitStop(stream->unit);
++        params->result = AUDCLNT_E_BUFFER_SIZE_ERROR;
++        goto end;
++    }
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+@@ -1350,7 +1562,9 @@
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++        free(stream->gains);
+         free(stream->fmt);
+         free(stream);
+     } else {
++        if (follow) watch_route(stream);
+         *params->channel_count = params->fmt->nChannels;
+         *params->stream = (stream_handle)(UINT_PTR)stream;
+@@ -1366,4 +1580,11 @@
+     SIZE_T size;
+
++    if (stream->watcher)
++    {
++        dispatch_source_cancel(stream->watcher);
++        dispatch_semaphore_wait(stream->stopped, DISPATCH_TIME_FOREVER);
++        dispatch_release(stream->watcher);
++        dispatch_release(stream->stopped);
++    }
+     if(stream->timer_thread){
+         stream->please_quit = TRUE;
+@@ -1392,4 +1613,5 @@
+                             &size, MEM_RELEASE);
+     }
++    free(stream->gains);
+     free(stream->fmt);
+     free(stream);
+@@ -1398,8 +1620,35 @@
+ }
+
++static NTSTATUS unix_set_volumes(void *args);
++
++/* Exercise the real render and gain paths during the silent probe, with
++ * no HAL units, host setting changes or audible playback. */
++static BOOL probe_follow_output(void)
++{
++    WAVEFORMATEX fmt = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 192000, 4, 32, 0 };
++    float samples[] = { 1.0f, 1.0f }, output, gain, half = 0.5f;
++    AudioBufferList data = { 1, {{ 1, sizeof(output), &output }} };
++    AudioUnitRenderActionFlags flags = 0;
++    struct coreaudio_stream stream = { .fmt = &fmt, .playing = TRUE, .gains = &gain,
++        .local_buffer = (BYTE *)samples, .held_frames = 2, .bufsize_frames = 2 };
++    struct set_volumes_params volumes = { .stream = (stream_handle)(UINT_PTR)&stream,
++        .master_volume = half, .session_volumes = &half, .volumes = &half };
++    stream.callbacks[0].stream = stream.callbacks[1].stream = &stream;
++    stream.active = &stream.callbacks[0];
++    unix_set_volumes(&volumes);
++    ca_render_cb(stream.active, &flags, NULL, 0, 1, &data);
++    if (output != 0.125f) return FALSE;
++    volumes.master_volume = 0.0f;
++    unix_set_volumes(&volumes);
++    stream.active = &stream.callbacks[1];
++    ca_render_cb(stream.active, &flags, NULL, 0, 1, &data);
++    return !output && !stream.held_frames && stream_frames(512, 44100, 48000) == 558;
++}
++
+ static NTSTATUS unix_get_mix_format(void *args)
+ {
+     struct get_mix_format_params *params = args;
+-    const AudioDeviceID dev_id = dev_id_from_device(params->device);
++    BOOL follow = FALSE;
++    const AudioDeviceID dev_id = resolve_output(params->device, params->flow, &follow);
+
+     params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+@@ -1423,4 +1672,6 @@
+     params->fmt->Samples.wValidBitsPerSample = params->fmt->Format.wBitsPerSample;
+     params->fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
++    if (follow && getenv("VODKA_AUDIO_PROBE") && probe_follow_output())
++        fprintf(stderr, "vodkaaudio: default render endpoint ready, gain and period verified\n");
+     params->result = S_OK;
+     return STATUS_SUCCESS;
+@@ -1433,5 +1684,7 @@
+     AudioConverterRef converter;
+     AudioComponentInstance unit, mixer_unit = NULL;
+-    const AudioDeviceID dev_id = dev_id_from_device(params->device);
++    BOOL follow = FALSE;
++    const AudioDeviceID dev_id = params->share == AUDCLNT_SHAREMODE_SHARED ?
++        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
+
+     unit = get_audiounit(params->flow, dev_id);
+@@ -1439,5 +1692,5 @@
+     converter = NULL;
+     params->result = ca_setup_audiounit(dev_id, params->flow, params->share, unit, params->fmt_in,
+-                                        &dev_desc, &mixer_unit, &converter);
++                                        &dev_desc, &mixer_unit, &converter, follow);
+     AudioComponentInstanceDispose(unit);
+     if(mixer_unit) AudioComponentInstanceDispose(mixer_unit);
+@@ -1453,5 +1706,5 @@
+     AudioDeviceID dev_id;
+
+-    dev_id = dev_id_from_device(params->device);
++    dev_id = resolve_output(params->device, params->flow, NULL);
+     if (FAILED(params->result = get_device_sample_rate(dev_id, params->flow, &n_samples_per_sec)))
+         return STATUS_SUCCESS;
+@@ -2147,4 +2400,13 @@
+         kAudioObjectPropertyElementMain
+     };
++
++    if (stream->gains)
++    {
++        os_unfair_lock_lock(&stream->lock);
++        for (i = 0; i < stream->fmt->nChannels; ++i)
++            stream->gains[i] = level * params->session_volumes[i] * params->volumes[i];
++        os_unfair_lock_unlock(&stream->lock);
++        return STATUS_SUCCESS;
++    }
+
+     sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);

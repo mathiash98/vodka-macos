@@ -37,7 +37,14 @@ if [ "${1:-}" = run ]; then
         set -- run --console "$console" "$@"
     fi
 fi
+# Only this launcher may request a binary stdin stream. A normal launch
+# must not block on stdin inherited from Terminal or an unrelated pipeline.
+unset LARP_MACOS_PREWARM_STREAM
+native_game=
 if [ "${1:-}" = prewarm ]; then
+    if [ "${LARP_MACOS_NATIVE_PREWARM:-0}" = 1 ]; then
+        native_game=$2
+    fi
     # Include containers captured in previous runs. The scanner deduplicates
     # these against the unpacked game and any packed SGD5 records.
     set -- prepare-shaders --pipelines "$2" "$LARP_CACHE_DIR\pipelines\created-shaders.bin"
@@ -168,15 +175,20 @@ for arg do
     esac
     set -- "$@" "$arg"
 done
-# The shell becomes Wine, so the assertion ends with this launch. Only
-# prevent idle sleep during play. Manual lock and sleep remain available.
-if [ "${1:-}" = run ] && [ "${VODKA_KEEP_AWAKE:-1}" = 1 ] &&
-    [ "${VODKA_TEST_STAND_IN:-0}" != 1 ] && [ -x /usr/bin/caffeinate ]; then
+# Both helpers follow this PID through exec and exit with the game.
+unset VODKA_MACOS_MEMORY
+if [ "${1:-}" = run ] && [ "${VODKA_TEST_STAND_IN:-0}" != 1 ]; then
     for arg do
         case "$arg" in
             --) break ;;
             --execute)
-                /usr/bin/caffeinate -di -w "$$" &
+                if [ "${VODKA_KEEP_AWAKE:-1}" = 1 ] && [ -x /usr/bin/caffeinate ]; then
+                    /usr/bin/caffeinate -di -w "$$" &
+                fi
+                if ram_dir=$(mktemp -d "${TMPDIR:-/tmp}/vodka-ram.XXXXXXXX"); then
+                    export VODKA_MACOS_MEMORY="$(windows "$ram_dir/footprint")"
+                    /usr/bin/python3 -B "$ROOT/tools/macos/host_pressure.py" "$$" "$ram_dir" </dev/null >/dev/null 2>&1 &
+                fi
                 break ;;
         esac
     done
@@ -192,5 +204,24 @@ if [ "${1:-}" = run ] && [ -n "${VODKA_FSR4:-}" ] && [ "$VODKA_FSR4" != off ]; t
         --resolution "$LARP_RESOLUTION" --cx-root "${CX_ROOT:-}" \
         --installed-home "${VODKA_FSR4_INSTALLED_HOME:-}" \
         --source "${VODKA_FSR4_SRC:-}" -- "$WINE" "$bin/vodka.exe" "$@"
+fi
+if [ -n "$native_game" ]; then
+    cache="$LARP_MACOS_HOME/cache/d3dmetal-$metal_version"
+    scanner="$ROOT/target/aarch64-apple-darwin/macdev/examples/native-prewarm"
+    # Require the matching PE consumer, host paths and shader history. Older
+    # binaries and nonstandard Wine paths retain their original discovery.
+    if [ -d "$native_game" ] && [ "$LARP_CACHE_DIR" = "$(windows "$cache")" ] &&
+        LC_ALL=C grep -aq LARP_MACOS_PREWARM_STREAM "$bin/vodka.exe" &&
+        (cd "$ROOT" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --locked \
+            --profile macdev -p larp --target aarch64-apple-darwin --target-dir "$ROOT/target" \
+            --example native-prewarm) && [ -x "$scanner" ]; then
+        echo 'VODKA scanning shaders on native ARM64. Wine handles translation and pipelines.' >&2
+        # Wine owns the final exit status. The consumer detects a missing
+        # trailer and resumes locally, preserving worker and driver errors.
+        "$scanner" "$cache" "$native_game" |
+            LARP_MACOS_PREWARM_STREAM=1 "$WINE" "$bin/vodka.exe" "$@"
+        exit $?
+    fi
+    echo 'Native shader scanner unavailable. Using Wine for discovery.' >&2
 fi
 exec "$WINE" "$bin/vodka.exe" "$@"

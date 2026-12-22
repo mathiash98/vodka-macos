@@ -398,6 +398,12 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     (limit != base).then_some(ClwbLoop { base, limit, len })
 }
 
+/// Return the writeback instruction length and the entire loop span.
+/// The loader may skip only the first instruction, just as the VEH does.
+pub(crate) fn clwb_site(code: &[u8]) -> Option<(usize, usize)> {
+    Some((clwb_len(code)?, clwb_loop(code)?.len))
+}
+
 /// The general register numbered `n` as instructions encode it.
 fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
@@ -958,11 +964,7 @@ fn report_details(
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {
-        let array: usize;
-        // SAFETY: the thread's TLS array pointer, a plain load.
-        unsafe {
-            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-        };
+        let array = larp_core::host::thread_tls_array();
         let _watch = report_tls(array, index, &mut *line);
         // The optional watch formatter allocates. It is only used in the
         // first-chance diagnostics path, never by report_unhandled.
@@ -1266,11 +1268,7 @@ mod heap_report {
     /// changing gives no name at worst. Returns the UTF-16 units in `name`.
     fn image_name(base: usize, name: &mut [u16; 128]) -> Option<usize> {
         let word = |at: usize| diagnostic_bytes::<8>(at).map(usize::from_le_bytes);
-        let peb: usize;
-        // SAFETY: the thread's PEB pointer, a plain load.
-        unsafe {
-            std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
-        }
+        let peb = larp_core::host::process_environment_block();
         // PEB.Ldr, then PEB_LDR_DATA.InLoadOrderModuleList, whose links are
         // the first field of each LDR_DATA_TABLE_ENTRY.
         let head = word(peb.wrapping_add(0x18))?.wrapping_add(0x10);

@@ -435,6 +435,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     int    bestFallbackIdx   = -1;
     float  bestFallbackScore = 0.0f;
     int    risIdx            = -1;
+#ifdef VODKA_GI_PROBES
+    // The selected probe is already in registers during the reservoir scan.
+    // Keep the fallback only until the first successful reservoir sample.
+    uint3 chosenRaw = 0u;
+#endif
     float  risWeightSum      = 0.0f;
 
     if (maxLayers > 0)
@@ -495,6 +500,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     bestFallbackScore = fbScore;
                     bestFallbackIdx   = (int)probeIdx;
+#ifdef VODKA_GI_PROBES
+                    if (risIdx == -1) chosenRaw = pRaw;
+#endif
                 }
 
                 if (w > 0.0f)
@@ -504,6 +512,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (u < (w / risWeightSum))
                     {
                         risIdx = (int)probeIdx;
+#ifdef VODKA_GI_PROBES
+                        chosenRaw = pRaw;
+#endif
                     }
 
                     uint  minSlot = 0u;
@@ -512,8 +523,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
                     if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
 
+#ifdef VODKA_GI_PROBES
+                    // Positive 24-bit samples are at least 2^-24. At w >= 0.2
+                    // the key is at least 2^-120, normal even with FTZ. Tiny
+                    // weights can underflow to zero, so keep their exact test.
+                    bool accept = (minW == 0.0f) & (u > 0.0f) & (w >= 0.2f);
+                    [branch] if (!accept) accept = exp2(log2(u) / w) > minW;
+                    if (accept)
+#else
                     float key = exp2(log2(u) / w);
                     if (key > minW)
+#endif
                     {
                         topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
                         topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
@@ -763,7 +783,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint3 selProbeRaw = 0u;
     if (doSpec1 | doSpec2 | isEvenPix)
     {
-        selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
+#ifdef VODKA_GI_PROBES
+        // Preserve the original sentinel access when no probe was selected.
+        [branch] if (selectedProbe != -1)
+            selProbeRaw = chosenRaw;
+        else
+#endif
+            selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
     if (doSpec1 | doSpec2)

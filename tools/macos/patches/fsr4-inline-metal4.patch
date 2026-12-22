@@ -1,0 +1,32 @@
+--- a/hook/fsr4_metalfx.m
++++ b/hook/fsr4_metalfx.m
+@@ -47,2 +47,3 @@
+     BOOL fallback;
++    int vodkaRoute;
+     uint64_t dimensions;
+@@ -588,3 +589,17 @@
+     }
+-    if (mode >= 0 && g_replace_enabled && fsr4_replace_encode(self,commandBuffer,lifetime,reset)) {
++    // A classic command buffer or an external fence needs MetalFX's own
++    // ordering. Never open a second queue or wait for completion here.
++    BOOL requested = mode >= 0 && g_replace_enabled;
++    BOOL inline4 = requested && !timed &&
++        [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)] &&
++        [commandBuffer respondsToSelector:@selector(useResidencySet:)] &&
++        [commandBuffer respondsToSelector:@selector(computeCommandEncoder)] &&
++        [commandBuffer respondsToSelector:@selector(device)] &&
++        [(id<MTL4CommandBuffer>)commandBuffer device] == lifetime.device &&
++        (!lifetime->hasFence || ![(id<MTLFXTemporalScaler>)self fence]);
++    if (inline4 && fsr4_replace_encode(self, commandBuffer, lifetime, reset || !lifetime->replaced)) {
++        if (lifetime->vodkaRoute != 1) {
++            hook_log("VODKA: FSR4 encoded inline on caller's Metal 4 command buffer");
++            lifetime->vodkaRoute = 1;
++        }
+         lifetime->fallback = NO;
+@@ -596,2 +611,6 @@
+     }
++    int route = !requested ? 0 : (inline4 ? 2 : 3);
++    if (route && route != lifetime->vodkaRoute)
++        hook_log("VODKA: MetalFX fallback (%s)", inline4 ? "FSR4 declined" : "incompatible Metal 4 buffer or fence");
++    lifetime->vodkaRoute = route;
+     if (lifetime->replaced) {

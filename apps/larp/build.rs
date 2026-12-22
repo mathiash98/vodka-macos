@@ -30,9 +30,21 @@ use std::time::SystemTime;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
+#[path = "build_support/guest_x64.rs"]
+mod guest_x64;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
+    println!("cargo:rerun-if-changed=build_support/guest_x64.rs");
+    if std::env::var("TARGET").as_deref() == Ok("arm64ec-pc-windows-msvc") {
+        guest_x64::link();
+    }
+    // The native prewarm scanner never loads Agility or shader replacements.
+    // A Windows cross-build on the same Mac still needs both.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -110,7 +122,9 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"])
+        .args(opt.split_ascii_whitespace())
+        .arg("-Qstrip_reflect")
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -302,8 +316,18 @@ fn replacements(wide: bool) {
         };
         let from = modified(path);
         let extension = if kind == "hlsl" { "dxil" } else { kind };
-        let to = out.join(format!("{name}.{extension}"));
-        built.push(to.clone());
+        // Older binaries also read this shared directory. Keep the experimental
+        // foliage shader out of their scan and out of the bundled replacements.
+        let to = if name == "e30970f1727063fd.compute" {
+            if !cfg!(target_os = "macos") { continue; }
+            let dir = out.join("experimental");
+            std::fs::create_dir_all(&dir).expect("create experimental shader directory");
+            dir.join(format!("{name}.{extension}"))
+        } else {
+            let to = out.join(format!("{name}.{extension}"));
+            built.push(to.clone());
+            to
+        };
         if kind != "hlsl" {
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -322,6 +346,26 @@ fn replacements(wide: bool) {
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
+        }
+        if name == "e30970f1727063fd.compute" {
+            // The benchmark can compare either variant without replacing the
+            // control on disk. Both use the heap layout of this build pass.
+            let dir = out.join("experimental/foliage-v2");
+            std::fs::create_dir_all(&dir).expect("create foliage v2 shader directory");
+            let variant = dir.join(format!("{name}.dxil"));
+            if !fresh(&variant) {
+                jobs.push((path.as_path(), variant, profile, "-O3 -D VODKA_FOLIAGE_V2=1"));
+            }
+        }
+        if cfg!(target_os = "macos")
+            && matches!(name, "2dc364df5d3278b8.compute" | "940c2635dc1312f4.compute")
+        {
+            let dir = out.join("experimental/gi-probes");
+            std::fs::create_dir_all(&dir).expect("create GI probe shader directory");
+            let variant = dir.join(format!("{name}.dxil"));
+            if !fresh(&variant) {
+                jobs.push((path.as_path(), variant, profile, "-O3 -D VODKA_GI_PROBES=1"));
+            }
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");

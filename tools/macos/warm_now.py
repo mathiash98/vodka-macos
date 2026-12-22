@@ -1,11 +1,13 @@
 """Request a bounded batch from a running --play process without starting Wine."""
+import os
 from pathlib import Path
 import sys
 import time
 
 
-def request(home, now):
-    log = max(home.glob("play-*.log"), default=None)
+def request(home, now, *other_profiles):
+    logs = (log for folder in (home, *other_profiles) for log in folder.glob("play-*.log"))
+    log = max(logs, key=lambda path: (path.stat().st_mtime_ns, path.name), default=None)
     if log is None or now - log.stat().st_mtime > 10:
         raise ValueError("No recent play log. Start VODKA first.")
     with log.open("rb") as stream:
@@ -18,8 +20,9 @@ def request(home, now):
 
 if __name__ == "__main__":
     try:
-        folder = Path.home()/".cache/vodka-macos/translator-comparison/.play/crossarch"
-        marker = request(folder, time.time())
+        home = Path(os.environ.get("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser()
+        folder = home/"translator-comparison/.play"
+        marker = request(folder/"crossarch-ec", time.time(), folder/"crossarch")
         for _ in range(30):
             time.sleep(0.1)
             if not marker.exists():

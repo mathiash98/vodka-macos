@@ -15,11 +15,12 @@ struct Picker {
     until: Instant,
     ready: u64,
     release: Option<Instant>,
+    benchmark: bool,
 }
 
 impl Picker {
     fn new(now: Instant) -> Self {
-        Self { matched: 0, until: now + Duration::from_secs(90), ready: 0, release: None }
+        Self { matched: 0, until: now + Duration::from_secs(90), ready: 0, release: None, benchmark: false }
     }
 
     fn icon(&mut self, id: u32, now: Instant, frame: u64) -> bool {
@@ -30,8 +31,10 @@ impl Picker {
         if self.matched == 1 {
             self.until = now + Duration::from_secs(2);
         } else if self.matched == PICKER.len() {
-            self.ready = frame.saturating_add(8);
-            self.until = now + Duration::from_secs(2);
+            self.benchmark = super::benchmark::picker();
+            // Let the dedicated route launch show its preset before confirming.
+            self.ready = frame.saturating_add(if self.benchmark { 45 } else { 8 });
+            self.until = now + Duration::from_secs(if self.benchmark { 5 } else { 2 });
         }
         true
     }
@@ -71,6 +74,9 @@ fn update(f: impl FnOnce(&mut Picker) -> Option<bool>) -> bool {
     let mut state = super::lock(&STATE);
     if let Some(press) = state.as_mut().and_then(f) {
         return press;
+    }
+    if state.as_ref().is_some_and(|p| p.benchmark) && !super::f10_open() {
+        larp_gpu::overlay::hide();
     }
     *state = None;
     ACTIVE.store(false, Ordering::Release);

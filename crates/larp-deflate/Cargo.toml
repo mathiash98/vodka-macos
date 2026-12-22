@@ -9,6 +9,9 @@ publish.workspace = true
 build = "build.rs"
 links = "deflate"
 
+[dependencies]
+larp-arm64ec.workspace = true
+
 [build-dependencies]
 cc = "1"
 

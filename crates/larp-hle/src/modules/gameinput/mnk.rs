@@ -2159,7 +2159,7 @@ struct GameplayControls {
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
-fn route_bits(layout: PadLayout, pressed: u32) -> u32 {
+pub(super) fn route_bits(layout: PadLayout, pressed: u32) -> u32 {
     if pressed == 0 || layout == PadLayout::default() {
         return pressed;
     }

@@ -323,6 +323,7 @@ pub(crate) enum Site {
     Store(Store),
     /// The zeroing loop: its limit register's number and its length.
     ZeroLoop { limit: u8, len: usize },
+    Insertq { len: usize, dst: u8, src: u8, width: u8, index: u8 },
 }
 
 impl Site {
@@ -330,7 +331,7 @@ impl Site {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Store(store) => store.len,
-            Self::ZeroLoop { len, .. } => *len,
+            Self::ZeroLoop { len, .. } | Self::Insertq { len, .. } => *len,
         }
     }
 
@@ -339,6 +340,9 @@ impl Site {
         match self {
             Self::Store(store) => trampoline(store, site, at),
             Self::ZeroLoop { limit, len } => zero_loop(*limit, site, *len, at),
+            Self::Insertq { len, dst, src, width, index } => {
+                insertq_code(*dst, *src, *width, *index, site, *len, at)
+            }
         }
     }
 }
@@ -348,6 +352,8 @@ impl Site {
 pub(crate) struct Found {
     /// What to replace, by RVA.
     pub(crate) sites: Vec<(u32, Site)>,
+    /// In-place writeback hints need no trampoline.
+    clwb: Vec<(u32, usize)>,
     /// The RVAs of stores' bytes the decoder did not confirm.
     pub(crate) unconfirmed: Vec<u32>,
 }
@@ -359,11 +365,15 @@ pub struct Wanted {
     pub stores: bool,
     /// The zeroing loops (`LARP_PATCH_ZERO_LOOPS`).
     pub zero_loops: bool,
+    /// Avoid repeated SSE4a exceptions on CrossArch.
+    pub insertq: bool,
+    /// Skip cache writeback hints in verified loops on ARM64EC CrossArch.
+    pub clwb: bool,
 }
 
 impl Wanted {
     pub fn any(self) -> bool {
-        self.stores || self.zero_loops
+        self.stores || self.zero_loops || self.insertq || self.clwb
     }
 }
 
@@ -381,6 +391,31 @@ pub(crate) fn find_in(code: &[u8], rva: u32, functions: &[(u32, u32)], wanted: W
                 found.sites.push((site, Site::Store(store)));
             } else {
                 found.unconfirmed.push(site);
+            }
+        } else if wanted.clwb && code[at] == 0x66 {
+            // CrossArch can repeatedly trap at the descriptor writeback
+            // loop before the first frame, until the title watchdog fires.
+            // Match the VEH's complete loop, including its backward branch.
+            if let Some((len, span)) = crate::crash::clwb_site(&code[at..])
+                && let Some(site) = site(at)
+                && let Some(end) = site.checked_add(span as u32)
+                && in_one_function(functions, site, end)
+                && begins_instruction(code, rva, functions, at)
+            {
+                found.clwb.push((site, len));
+            }
+        } else if wanted.insertq && code[at] == 0xf2 {
+            // Check the prefix cheaply before using the VEH decoder. Walk
+            // from a confirmed instruction boundary, including leaf gaps.
+            let opcode = at + 1 + usize::from((0x40..=0x4f).contains(&code[at + 1]));
+            if code[opcode..].starts_with(&[0x0f, 0x78])
+                && let Some((len, dst, src, width, index)) = crate::console_insn::immediate_insertq(&code[at..])
+                && let Some(site) = site(at)
+                && let Some(end) = site.checked_add(len as u32)
+                && in_one_function(functions, site, end)
+                && begins_instruction(code, rva, functions, at)
+            {
+                found.sites.push((site, Site::Insertq { len, dst, src, width, index }));
             }
         } else if wanted.zero_loops && code[at..].starts_with(&CLZERO) {
             // A loop the decoder does not confirm stays with the exception,
@@ -469,7 +504,42 @@ pub(crate) fn trampoline(s: &Store, site: u64, at: u64) -> Option<Vec<u8>> {
     tail(c, site, s.len, at)
 }
 
-/// Restores flags, rcx and rax, and jumps back past the store.
+// Padding can resemble an instruction that extends into the next function.
+// A leaf is allowed to occupy an entire gap, never to cross its end.
+fn in_one_function(functions: &[(u32, u32)], site: u32, end: u32) -> bool {
+    let i = functions.partition_point(|&(start, _)| start <= site);
+    (i == 0 || functions[i - 1].1 <= site || end <= functions[i - 1].1)
+        && functions.get(i).is_none_or(|&(start, _)| end <= start)
+}
+
+/// PengVIn's load-time INSERTQ idea, using VODKA's existing trampoline pool.
+/// On CrossArch this avoids thousands of Wine exceptions per second while
+/// driving. Read both inputs before writing the destination (src may equal
+/// dst). Legacy MOVQ zeros the high XMM half just like the VEH fallback and
+/// leaves the upper 128 bits of YMM intact.
+fn insertq_code(dst: u8, src: u8, width: u8, index: u8, site: u64, len: usize, at: u64) -> Option<Vec<u8>> {
+    let rex = |x: u8| 0x48 | ((x & 8) >> 1);
+    let reg = |x: u8| 0xc0 | ((x & 7) << 3);
+    let keep = crate::console_insn::insertq(u64::MAX, 0, width, index);
+    let mut c = vec![0x50, 0x51, 0x9c]; // push rax; push rcx; pushfq
+    c.extend([0x66, rex(dst), 0x0f, 0x7e, reg(dst)]); // movq rax, xmm_dst
+    c.extend([0x48, 0xb9]); // movabs rcx, keep
+    c.extend(keep.to_le_bytes());
+    c.extend([0x48, 0x21, 0xc8]); // and rax, rcx
+    c.extend([0x66, rex(src), 0x0f, 0x7e, reg(src) | 1]); // movq rcx, xmm_src
+    if width & 63 != 0 {
+        let unused = 64 - (width & 63);
+        c.extend([0x48, 0xc1, 0xe1, unused, 0x48, 0xc1, 0xe9, unused]); // zero-extend the low field
+    }
+    if index & 63 != 0 {
+        c.extend([0x48, 0xc1, 0xe1, index & 63]); // shl rcx, index
+    }
+    c.extend([0x48, 0x09, 0xc8]); // or rax, rcx
+    c.extend([0x66, rex(dst), 0x0f, 0x6e, reg(dst)]); // movq xmm_dst, rax
+    tail(c, site, len, at)
+}
+
+/// Restores flags, rcx and rax, and jumps past the replaced instruction.
 fn tail(mut c: Vec<u8>, site: u64, len: usize, at: u64) -> Option<Vec<u8>> {
     c.extend_from_slice(&[0x9d, 0x59, 0x58]); // popfq; pop rcx; pop rax
     let back = (site as i64) + len as i64;
@@ -542,7 +612,14 @@ pub fn wanted() -> Wanted {
     *WANTED.get_or_init(|| {
         let translated = apple_translation();
         let asked = |name: &str| choice(std::env::var(name).ok().as_deref(), translated);
-        Wanted { stores: asked("LARP_PATCH_MASKED"), zero_loops: asked("LARP_PATCH_ZERO_LOOPS") && asked("LARP_PATCH_CLZERO") }
+        Wanted {
+            stores: asked("LARP_PATCH_MASKED"),
+            zero_loops: asked("LARP_PATCH_ZERO_LOOPS") && asked("LARP_PATCH_CLZERO"),
+            // CrossArch traps on each immediate INSERTQ, thousands per second
+            // during driving. Patch only decoded, in-bounds sites at load.
+            insertq: translated && larp_core::host::on_crossarch(),
+            clwb: cfg!(target_arch = "arm64ec") && translated && larp_core::host::on_crossarch(),
+        }
     })
 }
 
@@ -574,6 +651,8 @@ pub struct Patched {
     pub kinds: [usize; 5],
     /// Zeroing loops replaced by plain loops.
     pub zero_loops: usize,
+    pub insertq: usize,
+    pub clwb: usize,
 }
 
 impl std::fmt::Display for Patched {
@@ -585,6 +664,12 @@ impl std::fmt::Display for Patched {
              vcvtps2ph {ph}), {} zeroing loops made plain loops",
             self.replaced, self.zero_loops
         )?;
+        if self.insertq != 0 {
+            write!(f, ", {} immediate insertq sites", self.insertq)?;
+        }
+        if self.clwb != 0 {
+            write!(f, ", {} clwb loop hints", self.clwb)?;
+        }
         if self.out_of_reach != 0 {
             write!(f, ", {} left out of a jump's reach", self.out_of_reach)?;
         }
@@ -607,11 +692,14 @@ pub use imp::{patch, patch_image};
 
 #[cfg(windows)]
 mod imp {
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
+    use std::io;
 
     use larp_pe::{ImageInfo, layout};
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     use super::{Found, Kind, Patched, SCN_MEM_EXECUTE, Site, TRAMPOLINE, Wanted, find_in, jump};
@@ -653,7 +741,7 @@ mod imp {
     /// # Safety
     /// The image is mapped at `base` as `info` says, and none of its code runs
     /// or is read by another thread.
-    pub unsafe fn patch_image(base: usize, info: &ImageInfo, wanted: Wanted) -> Patched {
+    pub unsafe fn patch_image(base: usize, info: &ImageInfo, wanted: Wanted) -> io::Result<Patched> {
         let size = info.size_of_image as usize;
         let sections: Vec<(u32, usize)> = info
             .sections
@@ -678,7 +766,7 @@ mod imp {
         sections: &[(u32, usize)],
         functions: &[(u32, u32)],
         wanted: Wanted,
-    ) -> Patched {
+    ) -> io::Result<Patched> {
         let mut found = Found::default();
         for &(rva, len) in sections {
             // SAFETY: the caller's.
@@ -686,30 +774,60 @@ mod imp {
             find_in(code, rva, functions, wanted, &mut found);
         }
         let mut patched = Patched { unconfirmed: found.unconfirmed, ..Patched::default() };
-        if found.sites.is_empty() {
-            return patched;
-        }
         let room = found.sites.len() * TRAMPOLINE;
-        let Ok(pool) = crate::tls::near_block(base, size, room) else {
-            patched.out_of_reach = found.sites.len();
-            return patched;
+        let pool = if room == 0 {
+            None
+        } else {
+            crate::tls::near_block(base, size, room).ok().map(|p| p as usize)
         };
-        let pool = pool as usize;
-        // The code writable for the writes below, each range once.
-        let mut were = Vec::new();
-        for &(rva, len) in sections {
-            let mut old = 0;
-            // SAFETY: the range is the image's code; made as it was below.
-            if unsafe { VirtualProtect((base + rva as usize) as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
-                were.push((rva, len, old));
+        if pool.is_none() {
+            patched.out_of_reach = found.sites.len();
+            if found.clwb.is_empty() {
+                return Ok(patched);
             }
         }
-        let writable = |site: u32| were.iter().any(|&(rva, len, _)| site >= rva && ((site - rva) as usize) < len);
+        // VirtualProtect reports only the *first* page's old protection.
+        // Sections can share a page and a single section can span pages
+        // with different permissions. Save each touched page exactly once.
+        // SAFETY: a zeroed SYSTEM_INFO is a valid output buffer.
+        let mut system = unsafe { std::mem::zeroed() };
+        // SAFETY: GetSystemInfo initializes the whole output on Windows.
+        unsafe { GetSystemInfo(&mut system) };
+        let page_size = system.dwPageSize as usize;
+        let mut saved = BTreeMap::new();
+        let mut failure = None;
+        let mut writable = |rva: u32, len: usize| {
+            let first = base + rva as usize;
+            let last = first + len - 1;
+            for page in first / page_size..=last / page_size {
+                let at = page * page_size;
+                if let std::collections::btree_map::Entry::Vacant(entry) = saved.entry(at) {
+                    let mut old = 0;
+                    // SAFETY: this page intersects a verified instruction of
+                    // the caller's exclusively mapped image.
+                    if unsafe { VirtualProtect(at as *const c_void, page_size, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+                        failure.get_or_insert_with(io::Error::last_os_error);
+                        return false;
+                    }
+                    entry.insert(old);
+                }
+            }
+            true
+        };
+        for (rva, len) in found.clwb {
+            if writable(rva, len) {
+                // SAFETY: the caller guarantees exclusive access. Touch only
+                // the verified CLWB, preserving the increment, flags and branch.
+                unsafe { std::ptr::write_bytes((base + rva as usize) as *mut u8, 0x90, len) };
+                patched.clwb += 1;
+            }
+        }
         for (i, (rva, what)) in found.sites.iter().enumerate() {
+            let Some(pool) = pool else { break };
             let site = base + *rva as usize;
             let at = pool + i * TRAMPOLINE;
             let made = what.trampoline(site as u64, at as u64).zip(jump(site as u64, what.len(), at as u64));
-            let Some((code, jump)) = made.filter(|_| writable(*rva)) else {
+            let Some((code, jump)) = made.filter(|(_, jump)| writable(*rva, jump.len())) else {
                 patched.out_of_reach += 1;
                 continue;
             };
@@ -722,6 +840,7 @@ mod imp {
             }
             match what {
                 Site::ZeroLoop { .. } => patched.zero_loops += 1,
+                Site::Insertq { .. } => patched.insertq += 1,
                 Site::Store(store) => {
                     patched.replaced += 1;
                     patched.kinds[match store.kind {
@@ -735,15 +854,25 @@ mod imp {
             }
         }
         let mut old = 0;
-        // SAFETY: our pool and the ranges made writable above.
+        // Attempt every restore even after an earlier failure. Never enter
+        // the title with a failed restore or an unflushed instruction cache.
+        // SAFETY: the pool and each page recorded above are still mapped.
         unsafe {
-            VirtualProtect(pool as *const c_void, room, PAGE_EXECUTE_READ, &mut old);
-            for (rva, len, was) in were {
-                VirtualProtect((base + rva as usize) as *const c_void, len, was, &mut old);
+            if let Some(pool) = pool
+                && VirtualProtect(pool as *const c_void, room, PAGE_EXECUTE_READ, &mut old) == 0
+            {
+                failure.get_or_insert_with(io::Error::last_os_error);
             }
-            FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
+            for (at, was) in saved {
+                if VirtualProtect(at as *const c_void, page_size, was, &mut old) == 0 {
+                    failure.get_or_insert_with(io::Error::last_os_error);
+                }
+            }
+            if FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) == 0 {
+                failure.get_or_insert_with(io::Error::last_os_error);
+            }
         }
-        patched
+        failure.map_or(Ok(patched), Err)
     }
 }
 
@@ -751,7 +880,90 @@ mod imp {
 mod tests {
     use super::*;
 
-    pub(super) const BOTH: Wanted = Wanted { stores: true, zero_loops: true };
+    pub(super) const BOTH: Wanted = Wanted { stores: true, zero_loops: true, insertq: false, clwb: false };
+
+    #[cfg(windows)]
+    #[test]
+    fn clwb_only_restores_shared_and_mixed_protection_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
+        let code = [0x66u8, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc1, 0x76, 0xf2];
+        // SAFETY: two private pages, initialized before changing permissions.
+        // No thread executes or reads this test image concurrently.
+        unsafe {
+            let mut system = std::mem::zeroed();
+            GetSystemInfo(&mut system);
+            let page = system.dwPageSize as usize;
+            let ptr = VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!ptr.is_null());
+            let mut old = 0;
+            let sections = [((page - 3) as u32, code.len()), ((page + 32) as u32, code.len())];
+            for (at, len) in sections {
+                ptr.add(at as usize).copy_from_nonoverlapping(code.as_ptr(), len);
+            }
+            assert_ne!(VirtualProtect(ptr.cast(), page, PAGE_EXECUTE_READ, &mut old), 0);
+            assert_ne!(VirtualProtect(ptr.add(page).cast(), page, PAGE_READONLY, &mut old), 0);
+            let result = patch(ptr as usize, 2 * page, &sections, &[], Wanted { clwb: true, ..BOTH }).unwrap();
+            assert_eq!(result.clwb, 2);
+            for (at, len) in sections {
+                let got = std::slice::from_raw_parts(ptr.add(at as usize), len);
+                assert_eq!(&got[..5], &[0x90; 5]);
+                assert_eq!(&got[5..], &code[5..]);
+            }
+            for (at, expected) in [(0, PAGE_EXECUTE_READ), (page, PAGE_READONLY)] {
+                let mut info = std::mem::zeroed();
+                assert_ne!(VirtualQuery(ptr.add(at).cast(), &mut info, std::mem::size_of_val(&info)), 0);
+                assert_eq!(info.Protect, expected);
+            }
+            assert_ne!(VirtualFree(ptr.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn clwb_scan_requires_a_complete_loop_and_instruction_boundary() {
+        let code = [0x66, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc1, 0x76, 0xf2];
+        let scan = |bytes: &[u8], functions: &[(u32, u32)], clwb| {
+            let mut found = Found::default();
+            find_in(bytes, 0, functions, Wanted { clwb, ..BOTH }, &mut found);
+            found.clwb
+        };
+        assert_eq!(scan(&code, &[(0, 14)], true), [(0, 5)]);
+        assert_eq!(scan(&code, &[], true), [(0, 5)]);
+        assert!(scan(&code, &[], false).is_empty());
+        assert!(scan(&code[..13], &[], true).is_empty());
+        assert!(scan(&code, &[(0, 6), (6, 14)], true).is_empty());
+        let embedded = [&[0x48, 0xb8][..], &code].concat();
+        assert!(scan(&embedded, &[(0, 16)], true).is_empty());
+        let mut changed = code;
+        changed[13] = 0xf3;
+        assert!(scan(&changed, &[], true).is_empty());
+    }
+
+    #[test]
+    fn insertq_scan_checks_boundaries_in_functions_and_leaf_gaps() {
+        let code = [
+            0x48, 0xb8, 0xf2, 0x0f, 0x78, 0xc1, 8, 16, 0, 0, // movabs, immediate bytes are data
+            0xf2, 0x0f, 0x78, 0xc1, 8, 16, 0xc3, // function
+            0xf2, 0x45, 0x0f, 0x78, 0xc1, 9, 4, // leaf
+            0xf2, 0x0f, 0x79, 0xc1, // register form
+            0xf2, 0x0f, 0x78, 0xc1, 8, // truncated
+        ];
+        let mut found = Found::default();
+        find_in(&code, 0, &[(0, 17)], BOTH, &mut found);
+        assert!(found.sites.is_empty());
+        for functions in [[(3, 7)], [(0, 4)]] {
+            find_in(&code[10..17], 0, &functions, Wanted { insertq: true, ..BOTH }, &mut found);
+            assert!(found.sites.is_empty());
+        }
+        find_in(&code, 0, &[(0, 17)], Wanted { insertq: true, ..BOTH }, &mut found);
+        assert_eq!(found.sites, [
+            (10, Site::Insertq { len: 6, dst: 0, src: 1, width: 8, index: 16 }),
+            (17, Site::Insertq { len: 7, dst: 8, src: 9, width: 9, index: 4 }),
+        ]);
+    }
 
     /// A memory operand of a test store.
     #[derive(Debug, Clone, Copy)]
@@ -960,7 +1172,7 @@ mod tests {
         assert_eq!(stores, real, "the stores found with no function table");
         // Asked for nothing, nothing is found.
         let mut found = Found::default();
-        find_in(&code, 0x1000, &functions, Wanted { stores: false, zero_loops: false }, &mut found);
+        find_in(&code, 0x1000, &functions, Wanted { stores: false, zero_loops: false, insertq: false, clwb: false }, &mut found);
         assert_eq!(found, Found::default());
     }
 
@@ -1009,7 +1221,7 @@ mod tests {
         assert_eq!(found.sites, sites);
         assert!(found.unconfirmed.is_empty(), "a loop not taken is nothing to report");
         let mut found = Found::default();
-        find_in(&code, 0x1000, &functions, Wanted { stores: true, zero_loops: false }, &mut found);
+        find_in(&code, 0x1000, &functions, Wanted { stores: true, zero_loops: false, insertq: false, clwb: false }, &mut found);
         assert!(found.sites.is_empty(), "loops are left when only stores are asked for");
     }
 
@@ -1507,7 +1719,7 @@ mod run_tests {
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stand.code.add(SITE), code.len()) };
         let functions = [(SITE as u32, (SITE + code.len()) as u32)];
         // SAFETY: the code just written, which nothing runs yet.
-        let patched = unsafe { patch(stand.code as usize, 0x3000, &[(SITE as u32, code.len())], &functions, BOTH) };
+        let patched = unsafe { patch(stand.code as usize, 0x3000, &[(SITE as u32, code.len())], &functions, BOTH) }.unwrap();
         assert_eq!((patched.replaced, patched.zero_loops, patched.out_of_reach), (1, 0, 0), "{patched}");
         assert_eq!(patched.kinds, [1, 0, 0, 0, 0]);
         assert_eq!(patched.unconfirmed, [SITE as u32 + 2]);
@@ -1536,6 +1748,46 @@ mod run_tests {
     /// start, it zeroes the lines the title's loop zeroes and no other, and
     /// leaves RAX and the flags as `console_insn` says the loop leaves them;
     /// every other register is as it was.
+    #[test]
+    fn insertq_runs_like_the_exception_path_without_clobbering_registers() {
+        if !std::is_x86_feature_detected!("avx") {
+            eprintln!("skipped: AVX required for register harness");
+            return;
+        }
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let stand = Stand::new();
+        let mut rng = Rng(0x8259_bfed_8841_9103);
+        for (dst, src, width, index) in [
+            (0, 1, 8, 16), (15, 8, 0, 0), (9, 9, 24, 52), (2, 15, 63, 1), (10, 0, 0x88, 0x84),
+        ] {
+            let site = stand.entry();
+            let at = stand.code as usize + TRAMPOLINE_AT;
+            let made = insertq_code(dst, src, width, index, site as u64, 7, at as u64).unwrap();
+            let mut code = jump(site as u64, 7, at as u64).unwrap();
+            code.push(0xc3);
+            // SAFETY: the test owns both disjoint spans of executable memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(made.as_ptr(), at as *mut u8, made.len());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), site as *mut u8, code.len());
+            }
+            for _ in 0..16 {
+                let regs = Regs {
+                    gpr: std::array::from_fn(|_| rng.next()),
+                    ymm: std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8)),
+                    flags: rng.next() & FLAGS,
+                };
+                let mut expected = regs.clone();
+                let low = |r: u8| u64::from_le_bytes(regs.ymm[r as usize][..8].try_into().unwrap());
+                let bits = crate::console_insn::insertq(low(dst), low(src), width, index);
+                expected.ymm[dst as usize][..8].copy_from_slice(&bits.to_le_bytes());
+                expected.ymm[dst as usize][8..16].fill(0);
+                // SAFETY: the jump calls our trampoline and returns with a balanced stack.
+                let actual = unsafe { call(site, &regs) };
+                assert_eq!(actual, expected, "dst={dst} src={src} width={width} index={index}");
+            }
+        }
+    }
+
     #[test]
     fn a_replaced_zeroing_loop_zeroes_what_the_loop_zeroed() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1610,7 +1862,7 @@ mod run_tests {
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stand.code.add(SITE), code.len()) };
         let functions = [(SITE as u32, (SITE + code.len()) as u32)];
         // SAFETY: the code just written, which nothing runs yet.
-        let patched = unsafe { patch(stand.code as usize, 0x3000, &[(SITE as u32, code.len())], &functions, BOTH) };
+        let patched = unsafe { patch(stand.code as usize, 0x3000, &[(SITE as u32, code.len())], &functions, BOTH) }.unwrap();
         assert_eq!((patched.replaced, patched.zero_loops, patched.out_of_reach), (0, 1, 0), "{patched}");
         let mut regs = Regs { gpr: [0; 13], ymm: [[0; 32]; 16], flags: 0 };
         let area = stand.data as u64 + 0x2000;

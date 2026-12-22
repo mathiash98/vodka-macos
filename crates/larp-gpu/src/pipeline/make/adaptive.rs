@@ -87,6 +87,7 @@ struct Predictor {
     drawn_passes: HashMap<(u64, DepthPass), u32>,
     drawn_pairs: HashSet<Stages>,
     slow_pairs: HashSet<Stages>,
+    first_use_scores: HashMap<Stages, u32>,
     drawn_tags: HashSet<(u64, u32)>,
     drawn_operations: HashSet<(u64, u32)>,
     exact: History,
@@ -248,13 +249,33 @@ impl Predictor {
         Some((pass_hits, family_hits))
     }
 
+    // A new mesh/pixel permutation can use a costly family we have
+    // already seen. Both entry points include the graphics state. Never
+    // promote stripped stages, or extrapolate across a different pass.
+    fn remember_cost(&mut self, f: Features, priority: u32) {
+        if f.depth_geometry && f.variants.geometry.is_some() && f.variants.pixel.is_some() && priority > 0 {
+            let entry = self.first_use_scores.entry(f.variants).or_default();
+            *entry = (*entry).max(priority);
+        }
+    }
+
+    fn weighted(&self, f: Features, score: u32) -> u32 {
+        if !f.depth_geometry || self.first_use_scores.is_empty() {
+            return score;
+        }
+        let priority = self.first_use_scores.get(&f.variants).copied().unwrap_or(0);
+        // At most double the existing score. A hint cannot admit an
+        // unrelated or zero-score pipeline or increase the job budget.
+        score + (u64::from(score) * u64::from(priority.min(1500)) / 1500) as u32
+    }
+
     fn score(&self, f: Features) -> u32 {
         // Favor the same render pass. Keep the existing bytecode-only
         // ranking as the fallback for stripped containers and new states.
         let score = 2 * self.related.score(f.related) + self.exact.score(f.exact) + self.variants.score(f.variants);
         // First-use geometry dominated long waits on Mac. Give it a modest
         // preference within the same budget, never invent a history match.
-        if f.depth_geometry { score + score / 2 } else { score }
+        if f.depth_geometry { self.weighted(f, score + score / 2) } else { score }
     }
 
     // A familiar pair of entry points can return with different bytecode.
@@ -289,9 +310,10 @@ struct Plan {
     ranked: VecDeque<Arc<Pending>>,
     // Exact prior draws missing from the title's initial creation batch.
     recovered: VecDeque<Arc<Pending>>,
-    cached: Option<std::sync::mpsc::Receiver<Vec<Pending>>>,
+    cached: Option<cached_draws::Reader>,
     replayed: usize,
     trace_replay: bool,
+    traced: Vec<Arc<Pending>>,
     // Only after the normal list, while the world is still loading.
     streaming: VecDeque<Arc<Pending>>,
     // Only the extended streaming window may spend these slots.
@@ -300,9 +322,19 @@ struct Plan {
 }
 
 impl Plan {
+    // None means that only the disk reader is still working. Ordinary
+    // ranked jobs can continue without spending the shared recovery budget.
+    fn poll_history(&mut self, elapsed: Duration) -> Option<cached_draws::Recovered> {
+        let Some(reader) = &self.cached else { return Some(Default::default()) };
+        let recovered = reader.poll(elapsed)?;
+        self.cached = None;
+        Some(recovered)
+    }
+
     // A cold driver may exhaust the streaming window before even the
     // ordinary ranked list drains. Spend the reserve on known draws first.
     fn next_loading(&mut self, extended: bool, spare: bool) -> Option<(Arc<Pending>, LoadingSource)> {
+        let spare = spare && self.cached.is_none();
         if spare && let Some(p) = self.recovered.pop_front() {
             return Some((p, LoadingSource::Recovered));
         }
@@ -417,6 +449,17 @@ pub(super) fn eligible(p: &Pending) -> bool {
         && super::super::skipped_shader(&p.shaders).is_none()
 }
 
+pub(super) fn depth_replay(mode: Option<&str>) -> bool {
+    matches!(mode, Some("depth" | "history"))
+}
+
+// Series X has its own prediction policy. It used to drop even exact
+// recorded stalls before handing them to the opt-in disk reader. In Rush
+// Hour this made the same depth draw block for 600–730 ms on every drive.
+fn read_hitch_history(extended: bool, series_x: bool, replay: Option<&str>) -> bool {
+    extended && (!series_x || replay == Some("1") || depth_replay(replay))
+}
+
 // Run once while the game is already waiting on the loading barrier.
 // Never scan the shared map on a draw thread or during play.
 pub(super) fn prepare() -> usize {
@@ -439,7 +482,8 @@ pub(super) fn prepare() -> usize {
     };
     let extended = extended_loading();
     let cross = extended && crate::console::current() == crate::console::Console::SeriesX;
-    let hitches = if extended && !cross {
+    let replay = std::env::var("LARP_MACOS_HITCH_REPLAY").ok();
+    let hitches = if read_hitch_history(extended, cross, replay.as_deref()) {
         super::super::created::hitches()
     } else {
         HashSet::new()
@@ -453,7 +497,12 @@ pub(super) fn prepare() -> usize {
             p.graphics.as_deref(),
             drawn,
         );
-        if drawn && hitches.contains(p.key()) && p.graphics.as_deref().is_some_and(single_target) {
+        if drawn && first_use::has_history() {
+            history.remember_cost(stages, first_use::priority(p.key()));
+        }
+        // The disk reader verifies the full key on both consoles. Learning
+        // speculative siblings remains exclusive to Series S.
+        if !cross && drawn && hitches.contains(p.key()) && p.graphics.as_deref().is_some_and(single_target) {
             history.learn_hitch(stages);
         }
         if !drawn && p.preload_tier() != TIER_DRAWN && eligible(&p) {
@@ -477,7 +526,7 @@ pub(super) fn prepare() -> usize {
                 history.familiar_pixel(stages),
                 overlap && history.unseen_pair(stages),
                 extended && history.mixed_variant(stages),
-                !hitches.is_empty() && history.hitch_variant(stages) && p.graphics.as_deref().is_some_and(single_target),
+                !history.slow_pairs.is_empty() && history.hitch_variant(stages) && p.graphics.as_deref().is_some_and(single_target),
             );
             ranked.push((score, hints, p));
         } else if cross && let Some(hits) = history.cross_profile(stages) {
@@ -520,7 +569,7 @@ pub(super) fn prepare() -> usize {
         plan.streaming = streaming_candidates(hints, slots, reserve, extended);
     }
     if count > 0 && extended && room_for_predictions(true, avail_memory_headroom()) {
-        plan.cached = cached_draws::start(slots);
+        plan.cached = cached_draws::start(slots, hitches);
     }
     let _ = PLAN.set(Mutex::new(plan));
     count
@@ -591,6 +640,26 @@ pub(super) fn single_target(g: &GraphicsState) -> bool {
     g.targets.NumRenderTargets == 1 && g.is_depth_tested_geometry()
 }
 
+// A successful three-target draw can stall for 340 ms alongside a second
+// compile in the same frame. Only the opt-in depth reader
+// can reuse this exact state. Do not widen single_target() for predictions.
+pub(super) fn hitch_threshold(depth: bool) -> Duration {
+    Duration::from_millis(if depth { 250 } else { 500 })
+}
+
+pub(super) fn record_depth_stall(g: &GraphicsState, depth: bool) -> bool {
+    single_target(g) || (depth && g.targets.NumRenderTargets == 3 && g.is_depth_tested_geometry())
+}
+
+// A six-target material blocked two recording workers for up to 347 ms.
+// These states must never feed single-target predictions. Admit only a
+// successful mesh/pixel draw with a long wait, or its exact saved hitch key.
+pub(super) fn exact_material_stall(
+    g: &GraphicsState, depth: bool, mesh_pixel: bool, long_wait: bool,
+) -> bool {
+    depth && mesh_pixel && long_wait && g.targets.NumRenderTargets == 6 && g.is_depth_tested_geometry()
+}
+
 // Snapshot references under the lock and build the index after releasing it.
 fn recovery_inputs<'a>(
     map: &HashMap<String, Arc<Pending>>,
@@ -624,8 +693,8 @@ fn recovery_pairs(live: Vec<Arc<Pending>>, drawn: &HashSet<String>) -> HashMap<S
 
 // Lazy startup sees only the states already created by the title. It can
 // draw the same mesh and pixel shaders with different targets much later.
-// Recover those exact draws from the local list, using only live shaders.
-fn recover_draws(start: Instant, workers: usize) {
+// Prefer completed single-target disk results, then recover with live pairs.
+fn recover_draws(start: Instant, workers: usize, cached: cached_draws::Recovered) {
     if workers == 0 || start.elapsed() >= Duration::from_secs(2)
         || crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed)
         || !room_for_predictions(true, avail_memory_headroom())
@@ -642,46 +711,53 @@ fn recover_draws(start: Instant, workers: usize) {
         let Some(map) = shared.as_ref() else { return };
         recovery_inputs(map, drawn)
     };
-    if live.is_empty() {
+    let Some(plan) = PLAN.get() else { return };
+    let reserve = {
+        let plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+        (workers.min(24) * 128).saturating_sub(plan.early_reserve.len())
+    };
+    if reserve == 0 {
         return;
     }
     let pairs = recovery_pairs(live, drawn);
-    if pairs.is_empty() {
+    if crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed) {
         return;
     }
     let mut states = super::super::created::ReplayStates::default();
     let mut recovered = VecDeque::new();
     let mut records = 0usize;
-    let limit = workers.min(24) * 8;
-    super::super::created::visit(|record| {
-        records += 1;
-        if records % 256 == 0
-            && (began.elapsed() >= Duration::from_millis(250) || crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed))
-        {
-            return false;
+    let limit = (workers.min(24) * 8).min(reserve);
+    for p in cached.priority.into_iter().take(limit) {
+        if missing.remove(p.key()) {
+            recovered.push_back(shared(p));
         }
-        if let [("mesh", mesh), ("pixel", pixel)] = record.shaders.as_slice() {
-            let stages = Stages::from([("mesh", mesh.as_str()), ("pixel", pixel.as_str())].into_iter());
-            if let Some(live) = pairs.get(&stages)
-                && missing.contains(states.key(&record).as_str())
-                && let Some(g) = record.graphics()
-                && (single_target(&g) || drawn.contains(live.key()))
-                && let Some(p) = take_draw(live, g, &mut missing)
+    }
+    let priority = recovered.len();
+    if priority < limit && !pairs.is_empty() && !missing.is_empty() {
+        super::super::created::visit(|record| {
+            records += 1;
+            if records % 256 == 0
+                && (began.elapsed() >= Duration::from_millis(250) || crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed))
             {
-                recovered.push_back(shared(p));
+                return false;
             }
-        }
-        recovered.len() < limit && !missing.is_empty()
-    });
-    let Some(plan) = PLAN.get() else { return };
-    let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
-    // Live pairs keep first claim on the recovery budget. Never wait on I/O.
-    let live_count = recovered.len();
-    if let Some(reader) = plan.cached.take()
-        && let Ok(cached) = reader.try_recv()
-        && !crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed)
-    {
-        for p in cached {
+            if let [("mesh", mesh), ("pixel", pixel)] = record.shaders.as_slice() {
+                let stages = Stages::from([("mesh", mesh.as_str()), ("pixel", pixel.as_str())].into_iter());
+                if let Some(live) = pairs.get(&stages)
+                    && missing.contains(states.key(&record).as_str())
+                    && let Some(g) = record.graphics()
+                    && (single_target(&g) || drawn.contains(live.key()))
+                    && let Some(p) = take_draw(live, g, &mut missing)
+                {
+                    recovered.push_back(shared(p));
+                }
+            }
+            recovered.len() < limit && !missing.is_empty()
+        });
+    }
+    let live_count = recovered.len() - priority;
+    if !crate::rt::MAC_DXR_STARTED.load(Ordering::Relaxed) {
+        for p in cached.spare {
             if recovered.len() >= limit {
                 break;
             }
@@ -690,14 +766,13 @@ fn recover_draws(start: Instant, workers: usize) {
             }
         }
     }
+    let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
     // Keep the same overall streaming limit, including early predictions.
-    let reserve = (workers.min(24) * 128).saturating_sub(plan.early_reserve.len());
-    recovered.truncate(reserve);
     let count = recovered.len();
     plan.trace_replay = std::env::var("LARP_MACOS_TRACE_REPLAY").as_deref() == Ok("1");
     plan.streaming.truncate(reserve - count);
     plan.recovered = recovered;
-    tracing::info!(count, records, from_disk = count.saturating_sub(live_count), ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
+    tracing::info!(count, records, priority, from_disk = count - live_count, ms = began.elapsed().as_millis() as u64, "pipelines: recovered late draws");
 }
 
 impl LoadingTail {
@@ -712,8 +787,15 @@ impl LoadingTail {
         let tick = Instant::now();
         let extended = extended_loading();
         if !self.checked_history {
-            self.checked_history = true;
-            recover_draws(*start, WORKERS.load(Ordering::Relaxed) as usize);
+            // Probe once per progress tick. Release the plan lock before
+            // inspecting the shared pipeline map or resolving live pairs.
+            let cached = PLAN.get().and_then(|plan| {
+                plan.lock().unwrap_or_else(|e| e.into_inner()).poll_history(start.elapsed())
+            });
+            if let Some(cached) = cached {
+                self.checked_history = true;
+                recover_draws(*start, WORKERS.load(Ordering::Relaxed) as usize, cached);
+            }
         }
         let cap = in_world_worker_cap().min(WORKERS.load(Ordering::Relaxed) as usize);
         while tick.elapsed() < interval {
@@ -733,7 +815,14 @@ impl LoadingTail {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.done {
-            let replayed = PLAN.get().map_or(0, |p| p.lock().unwrap_or_else(|e| e.into_inner()).replayed);
+            let (replayed, traced) = PLAN.get().map(|p| {
+                let mut plan = p.lock().unwrap_or_else(|e| e.into_inner());
+                (plan.replayed, std::mem::take(&mut plan.traced))
+            }).unwrap_or_default();
+            for p in traced {
+                let ready = matches!(p.made.get(), Some(Some(_)));
+                tracing::info!(key = %p.key(), ready, "pipelines: recovered draw at end of streaming");
+            }
             tracing::info!(admitted = self.admitted, replayed, ms = start.elapsed().as_millis() as u64, extended,
                 "pipelines: quick start predictions queued during streaming");
         }
@@ -755,7 +844,9 @@ fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
     let mut count = 0;
     let spare = room_for_predictions(true, memory);
     while count < slots {
-        let Some((p, source)) = plan.next_loading(extended, spare) else { return (count, true) };
+        let Some((p, source)) = plan.next_loading(extended, spare) else {
+            return (count, plan.cached.is_none());
+        };
         if eligible(&p) {
             if plan.trace_replay && source == LoadingSource::Recovered {
                 tracing::info!(key = %p.key(), shaders = ?p.shaders, "pipelines: recovered draw candidate");
@@ -764,7 +855,12 @@ fn fill_ranked(slots: usize, extended: bool) -> (usize, bool) {
             if enqueue(&p, QUEUED) {
                 match source {
                     LoadingSource::Ranked => plan.remaining = plan.remaining.saturating_sub(1),
-                    LoadingSource::Recovered => plan.replayed += 1,
+                    LoadingSource::Recovered => {
+                        plan.replayed += 1;
+                        if plan.trace_replay {
+                            plan.traced.push(p.clone());
+                        }
+                    }
                     LoadingSource::Reserve => {}
                 }
                 tracing::debug!(key = %p.key(), ?source, "pipelines: queued during loading");
@@ -867,6 +963,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_use_promotes_only_matching_depth_families_without_inventing_evidence() {
+        let mut predictor = Predictor::default();
+        let f = Features {
+            variants: Stages { geometry: Some(1), pixel: Some(2) },
+            related: Stages::default(), exact: Stages::default(), state: Some(0), depth_geometry: true,
+        };
+        assert_eq!(predictor.weighted(f, 25), 25);
+        predictor.remember_cost(f, 3000);
+        predictor.remember_cost(f, 1);
+        assert_eq!(predictor.weighted(f, 25), 50);
+        assert_eq!(predictor.weighted(f, 0), 0);
+        assert_eq!(predictor.weighted(Features { depth_geometry: false, ..f }, 25), 25);
+        let other = Features { variants: Stages { pixel: Some(3), ..f.variants }, ..f };
+        assert_eq!(predictor.weighted(other, 25), 25);
+        let stripped = Features { variants: Stages { pixel: None, ..f.variants }, ..f };
+        predictor.remember_cost(stripped, 1000);
+        assert_eq!(predictor.weighted(stripped, 25), 25);
+    }
+
+    #[test]
     fn state_hints_match_direct_hashing_before_and_after_the_cache_fills() {
         let mut predictor = Predictor::default();
         let first = "opaque 0";
@@ -881,6 +997,40 @@ mod tests {
         }
         assert_eq!(predictor.states.len(), MAX_CACHED_STATES);
         assert_eq!(predictor.state_hint(first), expected);
+    }
+
+    #[test]
+    fn late_reader_leaves_both_reserves_intact_while_ranked_jobs_run() {
+        let (tx, reader) = cached_draws::Reader::channel(Duration::from_secs(1));
+        let job = || Pending::new(vec![crate::pipeline::shader("pixel", b"job")], None);
+        let mut plan = Plan { cached: Some(reader), ..Default::default() };
+        plan.ranked.push_back(Arc::new(job()));
+        plan.early_reserve.push_back(Arc::new(job()));
+        plan.streaming.push_back(Arc::new(job()));
+        assert!(plan.poll_history(Duration::ZERO).is_none());
+        assert_eq!(plan.next_loading(true, true).unwrap().1, LoadingSource::Ranked);
+        assert!(plan.next_loading(true, true).is_none());
+        assert_eq!((plan.early_reserve.len(), plan.streaming.len()), (1, 1));
+        tx.try_send(cached_draws::Recovered { priority: vec![job()], spare: vec![] }).unwrap();
+        let result = plan.poll_history(Duration::from_millis(250)).unwrap();
+        assert_eq!(result.priority.len(), 1);
+        assert!(plan.poll_history(Duration::from_millis(500)).unwrap().priority.is_empty());
+        assert_eq!(plan.next_loading(true, true).unwrap().1, LoadingSource::Reserve);
+        assert_eq!(plan.next_loading(true, true).unwrap().1, LoadingSource::Reserve);
+    }
+
+    #[test]
+    fn late_reader_never_blocks_fallback_on_timeout_or_disconnect() {
+        for timeout in [Duration::ZERO, Duration::from_secs(1)] {
+            let (tx, reader) = cached_draws::Reader::channel(timeout);
+            let mut plan = Plan { cached: Some(reader), ..Default::default() };
+            assert!(plan.poll_history(timeout).unwrap().priority.is_empty());
+            assert!(plan.cached.is_none());
+            assert!(tx.try_send(Default::default()).is_err());
+        }
+        let (tx, reader) = cached_draws::Reader::channel(Duration::from_secs(1));
+        drop(tx);
+        assert!(reader.poll(Duration::ZERO).is_some());
     }
 
     #[test]
@@ -917,6 +1067,22 @@ mod tests {
     }
 
     #[test]
+    fn series_x_hitch_replay_requires_explicit_opt_in_and_loading_overlap() {
+        for mode in [None, Some("0"), Some("unknown")] {
+            assert!(!read_hitch_history(true, true, mode));
+            assert!(read_hitch_history(true, false, mode));
+        }
+        for mode in [Some("1"), Some("depth"), Some("history")] {
+            assert!(read_hitch_history(true, true, mode));
+            assert!(!read_hitch_history(false, true, mode));
+            assert!(!read_hitch_history(false, false, mode));
+        }
+        assert!(Duration::from_millis(341) >= hitch_threshold(true));
+        assert!(Duration::from_millis(249) < hitch_threshold(true));
+        assert_eq!(hitch_threshold(false), Duration::from_millis(500));
+    }
+
+    #[test]
     fn late_draw_requires_the_exact_prior_state_and_is_recovered_once() {
         let state = |targets| {
             let mut g = GraphicsState::default();
@@ -930,6 +1096,20 @@ mod tests {
             crate::pipeline::shader("mesh", b"test replay mesh"),
             crate::pipeline::shader("pixel", b"test replay pixel"),
         ];
+        assert!(record_depth_stall(&state(1), false));
+        assert!(!record_depth_stall(&state(3), false));
+        assert!(record_depth_stall(&state(3), true));
+        assert!(!single_target(&state(3)));
+        assert!(!record_depth_stall(&state(6), true));
+        assert!(!record_depth_stall(&state(0), true));
+        assert!(exact_material_stall(&state(6), true, true, true));
+        assert!(!exact_material_stall(&state(6), false, true, true));
+        assert!(!exact_material_stall(&state(6), true, false, true));
+        assert!(!exact_material_stall(&state(6), true, true, false));
+        assert!(!exact_material_stall(&state(4), true, true, true));
+        let mut no_depth = GraphicsState::default();
+        no_depth.targets.NumRenderTargets = 6;
+        assert!(!exact_material_stall(&no_depth, true, true, true));
         let live = Arc::new(Pending::new(shaders.clone(), Some(state(6))));
         let late = Pending::new(shaders.clone(), Some(state(1)));
         let shadow = Pending::new(shaders, Some(state(0)));

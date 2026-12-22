@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -622,6 +622,19 @@ fn shadow_misses(setting: &str, hash: &str) -> bool {
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
+    // Load only the requested variant, before computing the replacement identity.
+    // A missing or invalid shader must not turn a benchmark into a silent control.
+    if larp_core::host::on_macos() && std::env::var("LARP_MACOS_FOLIAGE").as_deref() == Ok("1") {
+        let variant = if std::env::var("LARP_MACOS_FOLIAGE_V2").as_deref() == Ok("1") {
+            "experimental/foliage-v2"
+        } else {
+            "experimental"
+        };
+        let path = dir.join(variant).join("e30970f1727063fd.compute.dxil");
+        let (key, file) = load_file(&path, bundled).map_err(|e| format!("{}: {e}", path.display()))?;
+        tracing::info!(file = %path.display(), "loaded macOS foliage experiment");
+        files.insert(key, file);
+    }
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -649,6 +662,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for path in paths {
         match load_file(&path, bundled) {
             Ok((key, file)) => {
+                if files.contains_key(&key) {
+                    return Err(format!("duplicate replacement for {}.{}", key.0, key.1));
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -831,6 +847,23 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    // Keep the validated declarations from the control shaders. Require the
+    // same resource layout and hash the chosen code into the pipeline identity.
+    if larp_core::host::on_macos() && std::env::var("LARP_MACOS_GI_PROBES").as_deref() == Ok("1") {
+        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+            let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+            let original = files.get_mut(&key).ok_or_else(|| format!("missing GI control {hash}"))?;
+            let path = dir.join("experimental/gi-probes").join(format!("{hash}.compute.dxil"));
+            let (loaded, variant) = load_file(&path, bundled).map_err(|e| format!("{}: {e}", path.display()))?;
+            if loaded != key || variant.bindings != original.bindings || variant.bytes == original.bytes {
+                return Err(format!("GI probe variant {hash} unchanged or incompatible"));
+            }
+            original.path = variant.path;
+            original.bytes = variant.bytes;
+            original.digest_set = variant.digest_set;
+            tracing::info!(hash, "loaded macOS GI probe experiment");
+        }
+    }
     // Replace after the normal declarations have been checked. The miss
     // shader needs no acceleration structure, so omit its .views bindings.
     // identity() hashes the selected code for the warm pipeline manifest.

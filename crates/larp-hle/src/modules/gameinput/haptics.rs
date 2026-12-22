@@ -193,11 +193,12 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
 /// `channels` channels, on channels 3 and 4; every other channel is zero.
+#[cfg(test)]
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     interleave_boosted(frames, gain, channels, out, 1.0, 0.0, 0.0);
 }
 
-/// Like [`interleave`], with an optional boost for quiet blocks (`boost` > 1,
+/// Like `interleave`, with an optional boost for quiet blocks (`boost` > 1,
 /// ramp from `boost` at silence down to 1 at `thresh` raw peak) - used for the
 /// on-foot subtle-effects boost (`LARP_DS_FOOTSTEP_BOOST`) - and an optional
 /// in-vehicle soft floor (`floor` > 0, raw peak): blocks quieter than the

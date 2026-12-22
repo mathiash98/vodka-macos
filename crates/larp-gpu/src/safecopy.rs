@@ -1,5 +1,5 @@
 //! Reads of title memory in place, without a call into the system (x86_64
-//! builds), where we know the pages are readable before touching them.
+//! and ARM64EC builds), where we know the pages are readable before touching them.
 //!
 //! A refresh reads title memory through the kernel
 //! (`crate::host::copy_mapped`, `ReadProcessMemory` of our own process) so
@@ -221,8 +221,94 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn install() {
+// The native host used to fall through to ReadProcessMemory for every
+// refresh. Each call serializes on Wine's memory map. Keep the same view
+// lifetime checks and fault fallback as x64, using a leaf on the native
+// side of the ABI so no call into translated code is needed per span.
+#[cfg(target_arch = "arm64ec")]
+core::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    // No stack or nonvolatile registers. Redirecting a fault to the failure
+    // return is valid from every load and store. Never overread either end.
+    ".globl larp_read_in_place_at",
+    "larp_read_in_place_at:",
+    "cmp x2, #64",
+    "b.lo 3f",
+    "2:",
+    "ldp q0, q1, [x1]",
+    "ldp q2, q3, [x1, #32]",
+    "add x1, x1, #64",
+    "stp q0, q1, [x0]",
+    "stp q2, q3, [x0, #32]",
+    "add x0, x0, #64",
+    "sub x2, x2, #64",
+    "cmp x2, #64",
+    "b.hs 2b",
+    "3:",
+    "tbz x2, #5, 4f",
+    "ldp q0, q1, [x1], #32",
+    "stp q0, q1, [x0], #32",
+    "4:",
+    "tbz x2, #4, 5f",
+    "ldr q0, [x1], #16",
+    "str q0, [x0], #16",
+    "5:",
+    "tbz x2, #3, 6f",
+    "ldr x3, [x1], #8",
+    "str x3, [x0], #8",
+    "6:",
+    "tbz x2, #2, 7f",
+    "ldr w3, [x1], #4",
+    "str w3, [x0], #4",
+    "7:",
+    "tbz x2, #1, 8f",
+    "ldrh w3, [x1], #2",
+    "strh w3, [x0], #2",
+    "8:",
+    "tbz x2, #0, 9f",
+    "ldrb w3, [x1]",
+    "strb w3, [x0]",
+    "9:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
+    "mov w0, #0",
+    "ret",
+    ".globl larp_read_in_place_fault",
+    "larp_read_in_place_fault:",
+    "mov w0, #1",
+    "ret",
+);
+
+#[cfg(target_arch = "arm64ec")]
+unsafe extern "C" {
+    static larp_read_in_place_at: u8;
+    static larp_read_in_place_end: u8;
+    static larp_read_in_place_fault: u8;
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    let status: usize;
+    // SAFETY: branch straight to the private native label. Declaring it as
+    // an extern function would require EC entry/exit thunks. The leaf above
+    // touches only the listed registers and NZCV, returning via LR.
+    unsafe {
+        core::arch::asm!(
+            "bl larp_read_in_place_at",
+            inout("x0") dst => status,
+            inout("x1") src => _,
+            inout("x2") len => _,
+            out("x3") _, out("x30") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        );
+    }
+    status as u32
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -240,25 +326,28 @@ fn install() {
             let rip = context.Rip as usize;
             let at = std::ptr::addr_of!(larp_read_in_place_at) as usize;
             let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
-            let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
-            let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
             if rip >= at && rip < end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            if rip >= avx2_at && rip < avx2_end {
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
-                return EXCEPTION_CONTINUE_EXECUTION;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
+                let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+                if rip >= avx2_at && rip < avx2_end {
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
             }
             EXCEPTION_CONTINUE_SEARCH
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
     // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    *ONCE.get_or_init(|| unsafe {
+        !AddVectoredExceptionHandler(1, Some(on_fault)).is_null()
+    })
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -428,14 +517,14 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
     {
-        install();
+        if !install() { return false; }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { read_in_place(dst, src, len) == 0 }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
     {
         let _ = (src, dst, len);
         false
@@ -467,9 +556,9 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
     {
-        install();
+        if !install() { return false; }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -518,7 +607,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         step_read(if done { taken } else { how::FAULTED });
         done
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
     {
         let _ = (src, dst, len);
         false
@@ -529,7 +618,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
     #[test]
     fn overlapping_tail_exact_0_to_260_and_page_boundaries() {
         use windows_sys::Win32::System::Memory::{
@@ -539,7 +628,7 @@ mod tests {
         let src: Vec<u8> = (0..2 * PAGE).map(|i| (i ^ (i >> 8)) as u8).collect();
         let mut dst = [0xcc; PAGE + 66];
         let mut expected = dst;
-        install();
+        assert!(install());
         for len in (0..=260).chain([PAGE - 1, PAGE, PAGE + 1]) {
             for from in 0..32 {
                 for to in 1..=32 {
@@ -549,6 +638,7 @@ mod tests {
                     dst[..span].fill(0xcc);
                     assert!(copy_known(src[from..].as_ptr(), dst[to..].as_mut_ptr(), len));
                     assert_eq!(&dst[..span], &expected[..span], "{len} {from} {to}");
+                    #[cfg(target_arch = "x86_64")]
                     if len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
                         // Cover the long SSE2 fallback even on AVX2 hosts.
                         dst[..span].fill(0xcc);
@@ -581,7 +671,7 @@ mod tests {
         assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
     #[test]
     fn mapped_read_respects_remapping_and_retirement() {
         // Use an aligned block of real memory so registration follows the
@@ -609,7 +699,7 @@ mod tests {
         assert_eq!(dst, [0; 128]);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
     #[test]
     fn faulting_sources_return_failure_and_the_next_copy_succeeds() {
         let mut dst = [0xcc; 128];

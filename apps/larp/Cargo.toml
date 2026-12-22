@@ -12,20 +12,27 @@ name = "vodka"
 path = "src/main.rs"
 
 [dependencies]
+larp-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+walkdir.workspace = true
+
+# The native scanner needs the portable parser without a D3D12 host.
+[target.'cfg(target_os = "macos")'.dependencies]
+larp-shader.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+larp-arm64ec.workspace = true
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
-larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
 mimalloc.workspace = true
-anyhow.workspace = true
-blake3.workspace = true
-memchr.workspace = true
 clap.workspace = true
-walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true

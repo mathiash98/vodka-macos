@@ -294,6 +294,29 @@ unsafe fn endpoint_id(_device: *mut c_void) -> Option<String> {
     None
 }
 
+/// Keep probes and endpoint comparisons on the real device. Only the title's
+/// initializer sees the optional stream proxy, including its stereo retries.
+///
+/// # Safety
+/// The arguments must be valid for the duration of the original initializer.
+unsafe fn initialize(
+    orig: SpatialInitFn,
+    this: *mut c_void,
+    device: *mut c_void,
+    headphones: u32,
+    device_changed: u32,
+    config: *const c_void,
+) -> u32 {
+    #[cfg(windows)]
+    // SAFETY: the caller supplies a live IMMDevice or null.
+    let proxy = unsafe { crate::modules::audio::steady::device(device) };
+    #[cfg(windows)]
+    let device = proxy.as_ref().map_or(device, windows::core::Interface::as_raw);
+    // SAFETY: the proxy owns its endpoint until the synchronous call returns.
+    // As for a fallback device, retaining it requires the title to AddRef.
+    unsafe { orig(this, device, headphones, device_changed, config) }
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -327,7 +350,7 @@ unsafe extern "system" fn hook_spatial_init(
         let flag = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         // SAFETY: same image and initializer arguments as the existing stereo retry.
         let stereo = unsafe {
-            retry_with_force_stereo(flag, || orig(this, device, headphones, device_changed, config))
+            retry_with_force_stereo(flag, || initialize(orig, this, device, headphones, device_changed, config))
         };
         if stereo & 0xff != 0 {
             BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
@@ -335,8 +358,8 @@ unsafe extern "system" fn hook_spatial_init(
             return stereo;
         }
     }
-    // SAFETY: forwarding the title's exact arguments to the original function.
-    let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    // SAFETY: the title's endpoint and initializer arguments remain live for this call.
+    let ret = unsafe { initialize(orig, this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
         // Said each time (the start, and each change of playback device): a
@@ -431,7 +454,7 @@ mod win_probe {
 
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, may_reenter, rank_fallback_candidates,
+        headphones_flag_for_form_factor, initialize, may_reenter, rank_fallback_candidates,
         retry_with_force_stereo,
     };
 
@@ -590,7 +613,7 @@ mod win_probe {
                 }
                 let ret = unsafe {
                     retry_with_force_stereo(force_stereo_ptr, || {
-                        orig(this, device, headphones, device_changed, config)
+                        initialize(orig, this, device, headphones, device_changed, config)
                     })
                 };
                 if ret & 0xFF != 0 {
@@ -661,7 +684,7 @@ mod win_probe {
             }
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
-            let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
+            let ret = unsafe { initialize(orig, this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
                 tracing::info!(
                     endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
@@ -679,7 +702,7 @@ mod win_probe {
             }
             let stereo_ret = unsafe {
                 retry_with_force_stereo(force_stereo_ptr, || {
-                    orig(this, raw, fallback_headphones, device_changed, config)
+                    initialize(orig, this, raw, fallback_headphones, device_changed, config)
                 })
             };
             if stereo_ret & 0xFF != 0 {

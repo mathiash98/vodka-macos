@@ -229,6 +229,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        // Zero is the title's uncapped mode. Only the isolated Rush Hour
+        // benchmark may opt out of the normal positive frame-rate range.
+        Target::Field { .. }
+            if var == "LARP_FRAME_RATE"
+                && text.trim() == "0"
+                && larp_core::host::on_macos()
+                && std::env::var("LARP_MACOS_BENCHMARK").as_deref() == Ok("1")
+                && std::env::var("LARP_MACOS_ROUTE").as_deref() == Ok("rush-hour") =>
+        {
+            Some(0.0)
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1733,6 +1744,8 @@ mod tests {
         let rate = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
         rate.env = None;
         assert_eq!(rate.written(), Some(40.0));
+        rate.env = Some(("0".to_owned(), 0.0));
+        assert_eq!(rate.written(), Some(0.0));
         rate.env = Some(("60".to_owned(), 60.0));
         assert_eq!(rate.written(), Some(60.0));
         rate.env = Some(("40".to_owned(), 40.0));

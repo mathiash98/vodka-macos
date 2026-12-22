@@ -49,6 +49,17 @@ fn composite_only_with_one_sdr_or_hdr10_pair_and_hud() {
 #[test]
 #[ignore = "requires a D3D12 device and native FXC"]
 fn compose_midpoint_and_real_with_hud() {
+    check_composite(false);
+}
+
+#[test]
+#[ignore = "requires a D3D12 device and native FXC"]
+fn guarded_midpoint_rejects_ghosts_preserves_highlights_and_real_hud() {
+    check_composite(true);
+}
+
+fn check_composite(guard: bool) {
+    crate::host::invalidate_target_views();
     let host = crate::host::host().expect("D3D12");
     let device = &host.device;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -68,6 +79,7 @@ fn compose_midpoint_and_real_with_hud() {
     let hud_desc = D3D12_RESOURCE_DESC { Width: 128, Height: 64, ..desc };
     let mut pictures = Pictures {
         composite: None,
+        guard_requested: guard,
         sampled_hud: None,
         kept: texture(&desc, rt).unwrap(),
         alternate: Some(texture(&desc, rt).unwrap()),
@@ -91,16 +103,30 @@ fn compose_midpoint_and_real_with_hud() {
         list.ResourceBarrier(&[transition(hud, rt, OVER_REST)]);
         let mut samples = Vec::new();
         let sources = [&pictures.generated[0], &pictures.kept, pictures.alternate.as_ref().unwrap()];
-        let colors = [[1., 0., 0., 1.], [0., 0., 1., 1.], [1., 0., 1., 1.]];
+        // An implausible red midpoint between two similar blue scenes,
+        // with a white highlight that must survive the color guard.
+        let other = if guard { [0., 0., 239. / 255., 1.] } else { [1., 0., 1., 1.] };
+        let colors = [[1., 0., 0., 1.], [0., 0., 1., 1.], other];
         for (source, color) in sources.into_iter().zip(colors) {
-            list.ClearRenderTargetView(host.rtv(2, Some(source), None), &color, None);
+            let target = host.rtv(2, Some(source), None);
+            list.ClearRenderTargetView(target, &color, None);
+            if guard && source == &pictures.generated[0] {
+                let highlight = RECT { left: 48, top: 0, right: 64, bottom: 32 };
+                list.ClearRenderTargetView(target, &[1.; 4], Some(&[highlight]));
+            } else if guard && source == &pictures.kept {
+                // Moving scene detail: the real colors disagree, so the
+                // interpolator's red must survive even without a highlight.
+                let moving = RECT { left: 38, top: 0, right: 46, bottom: 32 };
+                list.ClearRenderTargetView(target, &[0., 1., 0., 1.], Some(&[moving]));
+            }
             list.ResourceBarrier(&[transition(source, rt, PICTURE_REST)]);
         }
         for combined in [false, true] {
             if combined {
                 pictures.composite = Some(crate::planes::Composite::new(
-                    device, format, &pictures.kept, pictures.alternate.as_ref(), &pictures.generated[0], &pictures.over[0],
+                    device, format, &pictures.kept, pictures.alternate.as_ref(), &pictures.generated[0], &pictures.over[0], guard,
                 ).unwrap());
+                assert_eq!(pictures.composite.as_ref().unwrap().guards_midpoint(), guard);
                 assert!(pictures.composite.as_ref().unwrap().table(&back).is_none());
             }
             for source in sources {
@@ -122,7 +148,11 @@ fn compose_midpoint_and_real_with_hud() {
         assert_eq!(fence.GetCompletedValue(), 1);
         let mut reference = Vec::new();
         for (i, (buffer, layout)) in samples.iter().enumerate() {
-            let expected = [[255u8, 0, 0], [0, 0, 255], [255, 0, 255]][i % 3];
+            let expected = match (guard, i) {
+                (true, 3) => [0, 0, 247],
+                (true, 2 | 5) => [0, 0, 239],
+                _ => [[255u8, 0, 0], [0, 0, 255], [255, 0, 255]][i % 3],
+            };
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).unwrap();
             let offset = layout.Offset as usize + 16 * layout.Footprint.RowPitch as usize;
@@ -135,9 +165,13 @@ fn compose_midpoint_and_real_with_hud() {
             for channel in [0, 2] {
                 assert!(row[64 + channel].abs_diff(expected[channel] / 2) <= 1);
             }
+            if guard && i % 3 == 0 {
+                assert_eq!(row[168..171], [255, 0, 0]);
+                assert_eq!(row[208..211], [255, 255, 255]);
+            }
             if i < 3 {
                 reference.push(row);
-            } else {
+            } else if !guard || i != 3 {
                 assert!(row.iter().zip(&reference[i - 3]).all(|(a, b)| a.abs_diff(*b) <= 1));
             }
         }
@@ -184,6 +218,7 @@ fn compare_pair([width, height]: [u32; 2], compact: bool, full_pattern: bool) {
     let targets = [0, 1].map(|_| texture(&back, D3D12_RESOURCE_STATE_PRESENT).unwrap());
     let mut pictures = Pictures {
         composite: None,
+        guard_requested: false,
         sampled_hud: None,
         kept: texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap(),
         alternate: None,
@@ -198,11 +233,11 @@ fn compare_pair([width, height]: [u32; 2], compact: bool, full_pattern: bool) {
     let mut sample = compact.then(|| crate::planes::HudSample::new(device, format, output).unwrap());
     if compact {
         pictures.composite = Some(crate::planes::Composite::new(
-            device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0],
+            device, format, &pictures.kept, None, &pictures.generated[0], &pictures.over[0], false,
         ).unwrap());
     }
     let mut combined = Some(crate::planes::Composite::new(
-        device, format, &pictures.kept, None, &pictures.generated[0], scaled.as_ref().unwrap_or(&pictures.over[0]),
+        device, format, &pictures.kept, None, &pictures.generated[0], scaled.as_ref().unwrap_or(&pictures.over[0]), false,
     ).unwrap());
     // SAFETY: all uploads, descriptors, targets and command allocators stay
     // live through their submission's fence. Only one batch is in flight.

@@ -899,6 +899,18 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
+        let native_band = larp_arm64ec::kernels().and_then(|native| {
+            if self.thick || !(m.width as usize).is_multiple_of(bw) || bw * n * bh != block_bytes {
+                return None;
+            }
+            let rows = match table.strip {
+                StripKind::Rows4x16 => 4,
+                StripKind::Rows2x16 | StripKind::Rows2x32 => 2,
+                StripKind::SingleRow => return None,
+            };
+            Some((native, rows))
+        });
+
         // One row of macro-tiles (`by`) of slice `z`, into or out of `dst`,
         // whose first byte is linear offset `dst_at` (0: all of it).
         let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
@@ -909,6 +921,19 @@ impl Layout {
             let y0 = by * bh;
             let tile_h = (m.height as usize - y0).min(bh);
             let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            // CrossArch: send one whole band through the native bridge,
+            // preserving the same worker partition and side padding. Thick
+            // layouts, tail mips and partial tiles keep the original walker.
+            if tile_h == bh && let Some((native, rows)) = native_band {
+                let linear = linear_z + y0 * row_pitch - dst_at;
+                let (from, to) = if DETILE { (tile_row_base, linear) } else { (linear, tile_row_base) };
+                if native.band(
+                    DETILE, &src[from..], &mut dst[to..], row_pitch, tile_cols,
+                    bw * n, bh, rows, table.run_bytes, &table.col_strips, &table.axes[1],
+                ) {
+                    return;
+                }
+            }
             for bx in 0..tile_cols {
                 let x0 = bx * bw;
                 let tile_w = (m.width as usize - x0).min(bw);

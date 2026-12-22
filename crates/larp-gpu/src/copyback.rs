@@ -242,7 +242,7 @@ pub(crate) fn behind<'a>(
     };
     let frame = crate::frame::current();
     // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+    let mut sources = smallvec::SmallVec::<[&Arc<HostTexture>; 8]>::new();
     for (_, copy) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
@@ -253,27 +253,43 @@ pub(crate) fn behind<'a>(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+    for copy in sources {
+        let before = to.len();
+        crate::barriers::append_bracket(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from);
+        if to.len() != before {
             moved.push(Arc::as_ptr(copy) as usize);
         }
-        to.extend(there);
-        from.extend(back);
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
+    // Keep blits contiguous when both source groups have scoped barriers.
+    // The texture and buffer copies only read GPU sources and have distinct
+    // readback allocations. Never carry either past its submission fence:
+    // host reads do not wait and a later submission can overwrite the source.
+    let together = !kept.is_empty() && !buffer_copies.is_empty()
+        && batch_readbacks() && readbacks::prepare_scoped(list, &buffer_copies);
     buffers::record(list, &kept);
+    if together {
+        readbacks::copy_ranges(list, &buffer_copies);
+    }
     crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
+    if !together {
+        readbacks::record(list, &buffer_copies);
+    }
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
+}
+
+fn batch_readbacks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::host::on_macos()
+        && std::env::var("VODKA_BATCH_READBACKS").as_deref() == Ok("1"))
 }
 
 /// The copies into textures' readback buffers of a submission that has

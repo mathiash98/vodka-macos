@@ -96,20 +96,22 @@ def has_lite_weights(src: Path) -> bool:
     return (src / "build/fsr412_model/initializers-lite.bin").is_file()
 
 
-def source_fingerprint(src: Path) -> str:
+def source_fingerprint(src: Path, *, inline_build: bool = False) -> str:
     # Include uncommitted input bytes and locally imported model weights.
     # A Git revision or a list of dirty filenames alone can reuse stale code.
     h = hashlib.sha256()
-    for subdir in ("tools", "src", "hook", "third_party/fsr411", "build/fsr412_model", "build/fsr412_lossy", "build/fsr411_lossy2"):
+    folders = ("tools", "src", "hook", "third_party") if inline_build else (
+        "tools", "src", "hook", "third_party/fsr411", "build/fsr412_model", "build/fsr412_lossy", "build/fsr411_lossy2")
+    for subdir in folders:
         for path in sorted((src / subdir).rglob("*")):
             if "__pycache__" in path.parts or not path.is_file():
                 continue
             h.update(os.fsencode(path.relative_to(src)) + b"\0")
             h.update(bytes.fromhex(sha256_file(path)))
-    return h.hexdigest()[:16]
+    return h.hexdigest() if inline_build else h.hexdigest()[:16]
 
 
-def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str) -> Path:
+def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str, *, inline: bool = False) -> Path:
     spec = MODES[mode]
     lite_ready = has_lite_weights(src)
     if spec["needs_lite"] and not lite_ready:
@@ -134,6 +136,9 @@ def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str) -> 
     key = hashlib.sha256(key_data.encode()).hexdigest()[:16]
     runtime_dir = home / f"fsr4-runtime-{key}"
     if (runtime_dir / "libfsr4hook.dylib").is_file() and (runtime_dir / "build/runtime-msl-v1").is_file():
+        # Never re-pin an altered hook simply because its cache key exists.
+        if inline and installed_runtime(home, inline=True) != runtime_dir:
+            raise ValueError(f"Unverified inline hook. Move {runtime_dir} aside and reinstall from trusted source.")
         return runtime_dir
 
     home.mkdir(parents=True, exist_ok=True)
@@ -160,20 +165,43 @@ def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str) -> 
     return runtime_dir
 
 
-def install(home: Path, src: Path) -> None:
+def inline_runtime(home: Path, src: Path) -> Path:
+    # Version 2f65640 already passes D3DMetal's buffer through to FSR. Keep
+    # strict Metal 4 admission and diagnostics isolated from normal installs.
+    home.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        private = Path(tmp)
+        for folder in ("tools", "src", "hook", "third_party"):
+            shutil.copytree(src / folder, private / folder, ignore=shutil.ignore_patterns("__pycache__"))
+        if source_fingerprint(private, inline_build=True) != "378b6ae0a55d965eb952f6729e259271fe425c3b7a0e033d31036d18ac46f120":
+            raise ValueError("Inline Metal 4 requires a trusted clean fsr4-native-macos checkout at 2f65640")
+        patch = Path(__file__).resolve().parent / "patches/fsr4-inline-metal4.patch"
+        subprocess.run(["/usr/bin/patch", "-s", "-f", "-F", "0", "-p1", "-i", str(patch)],
+                       cwd=private, check=True)
+        return ensure_runtime(private, home, (1080, 2160), "full-rg", inline=True)
+
+
+def receipt_name(inline: bool) -> str:
+    return "fsr4-installed-inline" if inline else "fsr4-installed"
+
+
+def install(home: Path, src: Path, inline: bool = False) -> None:
     """Pin a prebuilt hook. The in-game preference must never authorize a build."""
-    runtime = ensure_runtime(src, home, (1080, 2160), "full-rg")
+    runtime = inline_runtime(home, src) if inline else ensure_runtime(src, home, (1080, 2160), "full-rg")
     digest = sha256_file(runtime / "libfsr4hook.dylib")
     with tempfile.TemporaryDirectory(dir=home) as tmp:
-        receipt = Path(tmp) / "fsr4-installed"
+        receipt = Path(tmp) / receipt_name(inline)
         receipt.write_text(f"{runtime.name} {digest}\n", encoding="ascii")
         receipt.replace(home / receipt.name)
-    print("FSR 4 installed. Choose Upscaler in F10 > Picture and restart VODKA.")
+    if inline:
+        print("Inline Metal 4 hook installed. Launch with LARP_MACOS_FSR4_INLINE=1 and --fsr4 full-rg.")
+    else:
+        print("FSR 4 installed. Choose Upscaler in F10 > Picture and restart VODKA.")
 
 
-def installed_runtime(home: Path) -> Path | None:
+def installed_runtime(home: Path, inline: bool = False) -> Path | None:
     try:
-        name, digest = (home / "fsr4-installed").read_text(encoding="ascii").split()
+        name, digest = (home / receipt_name(inline)).read_text(encoding="ascii").split()
         if not re.fullmatch(r"fsr4-runtime-[0-9a-f]{16}", name):
             return None
         runtime = home / name
@@ -200,7 +228,7 @@ def menu_settings(home: Path) -> dict[str, str]:
         value = re.split("[;#]", value, 1)[0].strip().lower()
         if key.strip() == "macos_upscaler" and value in ("default", "fsr4"):
             choice = value
-    if installed_runtime(home) is None:
+    if installed_runtime(home, os.getenv("LARP_MACOS_FSR4_INLINE") == "1") is None:
         if choice == "fsr4":
             print("FSR 4 installation missing or changed. Using MetalFX.", file=sys.stderr)
         return {}
@@ -468,7 +496,9 @@ def main() -> None:
         parser.add_argument("--install", action="store_true")
         parser.add_argument("--source", required=True, help="trusted checkout whose build code will run")
         home = Path(os.getenv("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser().resolve()
-        install(home, find_source_dir(parser.parse_args().source))
+        parser.add_argument("--inline-metal4", action="store_true", help="require direct Metal 4 encoding (2f65640)")
+        args = parser.parse_args()
+        install(home, find_source_dir(args.source), args.inline_metal4)
         return
     parser.add_argument("--installed-home", default="")
     parser.add_argument("--mode", required=True, choices=tuple(MODES))
@@ -485,8 +515,11 @@ def main() -> None:
     home = args.home.expanduser().resolve()
     gptk = args.gptk.expanduser().resolve()
     tiers = parse_resolution_tiers(args.resolution)
+    inline = os.getenv("LARP_MACOS_FSR4_INLINE") == "1"
+    if inline and (not args.installed_home or os.getenv("D3DM_MTL4") != "1"):
+        raise ValueError("Inline FSR 4 needs Metal 4 and a preinstalled --inline-metal4 runtime")
     if args.installed_home:
-        runtime_dir = installed_runtime(Path(args.installed_home))
+        runtime_dir = installed_runtime(Path(args.installed_home), inline)
         if runtime_dir is None or args.mode != "full-rg":
             raise ValueError("FSR 4 installation is invalid or changed since launch")
     else:

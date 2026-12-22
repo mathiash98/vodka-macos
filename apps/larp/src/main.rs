@@ -285,6 +285,8 @@ fn main() -> Result<()> {
     let _log_flush = LogFlushGuard;
     if larp_core::host::on_macos() {
         tracing::info!("host: {}", larp_core::host::describe());
+        #[cfg(target_arch = "arm64ec")]
+        tracing::info!("ARM64EC host executable, x64 guest hooks");
     }
     if let Ok(expected) = std::env::var("VODKA_COMPARE_TRANSLATOR") {
         let observed = if larp_core::host::on_crossarch() {
@@ -298,6 +300,17 @@ fn main() -> Result<()> {
             larp_core::host::on_macos() && observed != "unknown" && expected == observed,
             "requested {expected} but observed {observed} in the game process"
         );
+    }
+    if std::env::var_os("VODKA_ARM64EC").is_some_and(|v| v == "1") {
+        anyhow::ensure!(larp_core::host::on_crossarch(), "ARM64EC kernels require CrossArch");
+        larp_arm64ec::enable().map_err(|e| anyhow::anyhow!("loading vodka_arm64ec.dll: {e}"))?;
+        if larp_arm64ec::kernels().is_some_and(|k| k.record_uploads.is_some()) {
+            tracing::info!("ARM64EC renderer enabled for copy planning and command recording");
+        }
+        if larp_arm64ec::kernels().is_some_and(|k| k.descriptors.is_some()) {
+            tracing::info!("ARM64EC live descriptor snapshots and transient hashes enabled");
+        }
+        tracing::info!("ARM64EC enabled for texture bands, zlib and descriptor batches");
     }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.

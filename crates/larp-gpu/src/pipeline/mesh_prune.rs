@@ -40,13 +40,24 @@ pub(crate) fn pruned_mesh(
     ps_bytes: &[u8],
     shaders: &dyn std::fmt::Debug,
 ) -> Option<Pruned> {
-    if ms_bytes.is_empty() || ps_bytes.is_empty() {
+    if ms_bytes.is_empty() {
         return None;
+    }
+    // An empty translation is insufficient evidence for a depth-only pass.
+    // Preserve every system semantic, including clip/cull and array indices.
+    let depth = ps_bytes.is_empty();
+    if depth {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if ps.is_some() || !emit::host_metal()
+            || !*ON.get_or_init(|| std::env::var("LARP_MACOS_MESH_DEPTH").as_deref() == Ok("1"))
+        {
+            return None;
+        }
     }
     // (a host that is Metal and counts this program over its limit: pruned whatever the
     // switch says, or its pipeline cannot be made at all)
     let over = emit::mesh_over_metal_limit(ms_bytes);
-    if !emit::mesh_declared_prune_enabled() && !over {
+    if !depth && !emit::mesh_declared_prune_enabled() && !over {
         return None;
     }
     let pair = (*blake3::hash(ms_bytes).as_bytes(), *blake3::hash(ps_bytes).as_bytes());
@@ -209,6 +220,10 @@ fn note_link_cache_lookup(hit: bool) {
 /// the output bytes it saves.
 fn link_pruned(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
     let base = ms.translated().filter(|t| !t.replaced)?;
+    if ps_bytes.is_empty() {
+        let (linked, savings) = emit::link_mesh_depth(&ms.container, ms_bytes)?;
+        return same_bindings(&linked, &base.host).then_some((linked.dxil, savings));
+    }
     let savings = emit::mesh_declared_savings(ms_bytes, ps_bytes).unwrap_or(0);
     if savings == 0 {
         return None;

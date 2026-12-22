@@ -77,6 +77,8 @@ mod metalfx;
 mod pacing;
 mod progress;
 #[cfg(test)]
+mod metalfx_test;
+#[cfg(test)]
 mod present_test;
 use larp_core::host::on_macos;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -1206,6 +1208,8 @@ struct OwnList {
 struct Pictures {
     // Own the descriptor tables for precisely as long as these textures.
     composite: Option<crate::planes::Composite>,
+    /// Cache the request even if allocation or pipeline creation failed.
+    guard_requested: bool,
     /// Store the sampled HUD once for both pictures of a 2x pair.
     sampled_hud: Option<crate::planes::HudSample>,
     kept: ID3D12Resource,
@@ -1248,7 +1252,7 @@ impl Pictures {
     }
 
     fn color(&self, alternate: bool) -> &ID3D12Resource {
-        if alternate { self.alternate.as_ref().expect("MVFG second color") } else { &self.kept }
+        if alternate { self.alternate.as_ref().expect("frame generation second color") } else { &self.kept }
     }
 
     /// Composite a ready picture onto the current back buffer. This can
@@ -1497,6 +1501,9 @@ struct Presenting {
     failures: u32,
     motion_fallback: bool,
     motion_history: Option<MotionHistory>,
+    /// Which real color the MetalFX guard most recently wrote. A new
+    /// pair of textures needs one real frame to seed its history.
+    guard_alternate: Option<bool>,
     kept_failures: u32,
 }
 
@@ -1541,6 +1548,7 @@ impl Presenting {
             failures: 0,
             motion_fallback: false,
             motion_history: None,
+            guard_alternate: None,
             kept_failures: 0,
         })
     }
@@ -1568,6 +1576,7 @@ impl Presenting {
     fn release_images(&mut self) {
         self.pictures = None;
         self.motion_history = None;
+        self.guard_alternate = None;
         self.warp_field = None;
         self.stretched = None;
     }
@@ -1675,7 +1684,9 @@ impl Presenting {
     fn show(&mut self, host: &Host, shown: Shown) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let source = match shown {
-            Shown::Kept => pictures.color(self.motion_history.as_ref().is_some_and(|h| h.alternate)),
+            Shown::Kept => pictures.color(self.guard_alternate.unwrap_or_else(|| {
+                self.motion_history.as_ref().is_some_and(|h| h.alternate)
+            })),
             Shown::Generated(i) => &pictures.generated[i],
         };
         let Some(back) = self.back_buffer() else { return Show::NotSubmitted };
@@ -1821,9 +1832,18 @@ impl Presenting {
             && (!hdr || (on_macos() && *HDR_COMPOSITE.get_or_init(|| {
                 std::env::var("LARP_MACOS_HDR_COMPOSITE").as_deref() == Ok("1")
             })));
+        static COLOR_GUARD: OnceLock<bool> = OnceLock::new();
+        let guard_requested = compatible && !hdr && self.owner == Generator::Dlss && !motion
+            && self.window == (size, format)
+            && *COLOR_GUARD.get_or_init(|| {
+                on_macos() && std::env::var("LARP_MACOS_FG_COLOR_GUARD").as_deref() == Ok("1")
+                    && matches!(std::env::var("LARP_MACOS_COMPOSITE").as_deref(), Ok("compact" | "1"))
+                    && !crate::fgfix::guard_on()
+            });
         let sample_format = if compatible { hud_sample_format(size, &over_descs[0], over[0].1, hdr) } else { None };
         if let Some(p) = self.pictures.as_ref().filter(|p| {
-            p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.alternate.is_some() == motion
+            p.made_for == key && p.generated.len() == count && p.over_for == over_for
+                && p.guard_requested == guard_requested && (guard_requested || p.alternate.is_some() == motion)
                 && (compatible || p.composite.is_none())
                 && if p.sampled_hud.is_some() {
                     sample_format == Some(p.over[0].1)
@@ -1845,7 +1865,7 @@ impl Presenting {
             ..Default::default()
         };
         let kept = texture(&desc, PICTURE_REST)?;
-        let alternate = if motion { Some(texture(&desc, PICTURE_REST)?) } else { None };
+        let mut alternate = if motion { Some(texture(&desc, PICTURE_REST)?) } else { None };
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         let mode = on_macos().then(|| std::env::var("LARP_MACOS_COMPOSITE").ok()).flatten();
         if compatible && sample_format.is_none() && mode.as_deref() == Some("compact") {
@@ -1876,12 +1896,24 @@ impl Presenting {
         let composite = if compatible && matches!(mode.as_deref(), Some("1" | "compact"))
         {
             let host = crate::host::host()?;
-            match crate::planes::Composite::new(&host.device, format, &kept, alternate.as_ref(), &generated[0], &over[0]) {
+            if guard_requested {
+                alternate = texture(&desc, PICTURE_REST);
+                if alternate.is_none() {
+                    tracing::warn!("macOS 2x: no second color for the midpoint guard");
+                }
+            }
+            match crate::planes::Composite::new(
+                &host.device, format, &kept, alternate.as_ref(), &generated[0], &over[0], guard_requested,
+            ) {
                 Ok(composite) => {
-                    tracing::info!(motion, sampled_hud = sampled_hud.is_some(), "macOS 2x: scene and HUD in a single draw");
+                    tracing::info!(motion, guard = composite.guards_midpoint(), sampled_hud = sampled_hud.is_some(),
+                        "macOS 2x: scene and HUD in a single draw");
                     Some(composite)
                 }
                 Err(error) => {
+                    if guard_requested {
+                        alternate = None;
+                    }
                     tracing::warn!(%error, "macOS 2x: using separate scene copy and HUD draw");
                     None
                 }
@@ -1889,10 +1921,11 @@ impl Presenting {
         } else {
             None
         };
-        let made = Arc::new(Pictures { composite, sampled_hud, kept, alternate, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { composite, guard_requested, sampled_hud, kept, alternate, generated, over, made_for: key, over_for });
         // A fresh allocation has no previous color. Any older in-flight
         // inputs already have a separate reference on the retirement list.
         self.motion_history = None;
+        self.guard_alternate = None;
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -2328,9 +2361,17 @@ pub(crate) fn present(
     // catch_up already used the previous color. Write the other one.
     // Both textures belong to pictures and are ordered on the same queue.
     let history = p.motion_history.take();
-    let alternate = motion && history.as_ref().is_some_and(|h| !h.alternate);
+    // The HUD draw can sample both real pictures directly. Always seed
+    // the first one after a resize or HUD change, even if NGX was reused.
+    let guard = pictures.composite.as_ref().is_some_and(|c| c.guards_midpoint());
+    let seed_guard = guard && p.guard_alternate.is_none();
+    let alternate = if guard {
+        p.guard_alternate == Some(false)
+    } else {
+        motion && history.as_ref().is_some_and(|h| !h.alternate)
+    };
     let current = pictures.color(alternate);
-    let reset = p.anew || inputs.reset || previous.is_none()
+    let reset = seed_guard || p.anew || inputs.reset || previous.is_none()
         || (motion && history.as_ref().is_none_or(|h| h.copies.made_for != inputs.copies.made_for))
         || p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
@@ -2430,7 +2471,7 @@ pub(crate) fn present(
                         result
                     }
                     Context::MetalFx(ngx) => metalfx::interpolate(
-                        &mut cleanup, list, ngx, &pictures, &inputs, &view, previous, reset,
+                        &mut cleanup, list, ngx, &pictures, current, &inputs, &view, previous, reset,
                     ).inspect(|()| {
                         crate::fgfix::guard(
                             &ngx.cleanup, &mut cleanup, list, &pictures.generated[0], current, size, format, reset,
@@ -2459,6 +2500,7 @@ pub(crate) fn present(
         sources.extend(over.iter().map(|plane| Arc::clone(plane.0)));
     }
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), history, sources, panel, cleanup)));
+    p.guard_alternate = (guard && ran).then_some(alternate);
     if motion {
         p.motion_history = Some(MotionHistory {
             copies: inputs.copies.clone(),

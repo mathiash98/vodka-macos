@@ -1,0 +1,29 @@
+Wine ntdll: bound active spinning on contended address queues.
+SPDX-License-Identifier: LGPL-2.1-or-later
+Based on tovkal's WinMac PR #326 (https://github.com/sahib453/WinMac/pull/326).
+For MetalSharp Wine v15.0 src/wine or CrossOver 26.3 source.
+
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -844,5 +844,20 @@
+ static void spin_lock( LONG *lock )
+ {
++    unsigned int spins = 1024, short_waits = 8;
++    LARGE_INTEGER delay;
++
++    /* A low-priority thread may be descheduled with this address queue
++     * locked. Spinning on every core can starve it and freeze streaming.
++     * After a short spin sleep 50 us eight times, then 1 ms per retry.
++     * Do not use a wait that itself needs the address queue lock. */
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+-        YieldProcessor();
++    {
++        if (spins) { --spins; YieldProcessor(); }
++        else
++        {
++            delay.QuadPart = short_waits ? -500 : -10000;
++            if (short_waits) --short_waits;
++            NtDelayExecution( FALSE, &delay );
++        }
++    }
+ }

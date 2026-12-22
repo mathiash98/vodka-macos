@@ -224,6 +224,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "larp-arm64ec",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -237,6 +238,13 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "larp-arm64ec"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
@@ -255,6 +263,7 @@ name = "larp-deflate"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "larp-arm64ec",
 ]
 
 [[package]]
@@ -262,6 +271,8 @@ name = "larp-formats"
 version = "0.1.0"
 dependencies = [
  "fast-bcpack",
+ "larp-arm64ec",
+ "larp-deflate",
 ]
 
 [[package]]
@@ -285,6 +296,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-arm64ec",
  "larp-core",
  "larp-formats",
  "larp-pipeline",
@@ -314,6 +326,7 @@ dependencies = [
  "opus-pure",
  "tracing",
  "windows",
+ "windows-core",
  "windows-sys",
  "zlib-rs",
 ]

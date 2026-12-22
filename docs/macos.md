@@ -1,9 +1,9 @@
 # VODKA on Apple silicon
 
-This fork cross-compiles the Windows x64 CLI and runs it with Wine and
-D3DMetal. On macOS 27 or later, the default launcher selects
-[CrossArch](../README.md#crossarch-on-apple-silicon) when the ARM64
-MetalSharp Wine app is installed. Other installations use Rosetta 2.
+This fork builds VODKA for Windows ARM64EC and runs the x64 game through
+Wine and D3DMetal. On macOS 27 or later, the default launcher selects
+[CrossArch](../README.md#crossarch-on-apple-silicon) with ARM64EC and offers to install ARM64
+MetalSharp Wine with bundled GPTK. Earlier macOS versions use Rosetta 2.
 See the [runtime measurements](../README.md#gameplay-results-on-one-m5-pro)
 and [port comparison](macos-comparison.md).
 
@@ -28,8 +28,10 @@ zero generated frames and zero DXR builds. Exclude it from gameplay results.
 ## Running a local title
 
 Start with [the macOS launcher](../README.md#quick-start). Use
-`./start-macos.sh --setup "/path/to/game"` to save the selection and build.
-`./start-macos.sh --check` checks paths and dependencies without a build.
+`./start-macos.sh --setup-crossarch "/path/to/game"` to select the game
+and build without playing. Append `--no-arm64ec` to build the x64 host without the DLL.
+`./start-macos.sh --play --check` checks runtime files without installing
+anything. For x64 Wine use `--setup` to build and `--check` to validate paths.
 The launcher accepts a folder or a renamed executable for the known
 1.0.2.1 build. It does not move game files. The direct wrapper below
 is intended for development with Wine and the graphics libraries already
@@ -38,7 +40,7 @@ configured. Only the launcher reads the saved paths.
 ### Play options
 
 Double-click **Start VODKA.command** or run `./start-macos.sh` for automatic
-selection. The CrossArch preset uses 720p input, 1080p output, VSync,
+selection. The CrossArch preset uses ARM64EC, 720p input, 1080p output, VSync,
 hardware DXR, MetalFX 2× and full prewarming. Check the runtime with
 `./start-macos.sh --play --probe` without opening the game. After a
 shader translator update the first prewarm can take longer while the cache
@@ -70,6 +72,24 @@ loading limits the startup list without deleting the cache or draw history.
   pages resident longer and can increase memory pressure. Omit the variable
   to return to normal page disposal.
 
+#### Reporting a freeze or crackling audio
+
+CrossArch prints the path of the current `play-*.log` at launch. For a
+freeze, the last minute of that log is useful even if no crash file exists.
+Include the first Metal error, `relay still waiting for GPU fence`, any
+`relay pending submission` and `relay pending list` entries and the final
+`card wait` message. The list names identify submitted work. The GPU
+may have stopped earlier. Please redact personal paths and identifiers
+and keep saves, game files and recordings private.
+
+If the sound is distorted on the correct output device, compare the same
+scene with `LARP_AUDIO_TIMING=1 ./start-macos.sh --play` and then add
+`LARP_AUDIO_ASYNC=0` to test synchronous decoding. On the x64 host
+(`--no-arm64ec`), try `LARP_XMA_SIMD=0 LARP_DSP_SIMD=0` separately to
+disable the x86 SIMD kernels. Those kernels are already absent on ARM64EC.
+Report whether music, dialogue and effects are all affected. Timing counters
+can identify late blocks but cannot prove that the decoded samples are correct.
+
 #### Photo Mode and graphics options
 
 Photo Mode saves PNGs in `Pictures/VODKA`. Set `LARP_PHOTO_DIR` to an
@@ -84,7 +104,7 @@ Set these options before launch. Omit them to use the usual settings.
 For example, from a configured main checkout or ZIP, run
 `LARP_ANISOTROPY=16 LARP_PHOTO_DIR="$HOME/Pictures/Game" ./start-macos.sh --play`.
 In a built development branch, use
-`./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --prewarm`
+`./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --prewarm`
 with the same environment variables.
 
 | Option | Effect |
@@ -104,6 +124,349 @@ so the cause remains unconfirmed. Both runs had stalls during travel.
 Change one performance option at a time when comparing runs. The switches
 are forwarded for explicit play and its prewarm. Isolated translator probes
 and paired comparison runs ignore them.
+
+#### Series X at native 1080p
+
+Run `./start-macos.sh --play --series-x` on main or from a ZIP. Add
+`--selective` for a shorter startup. The preset uses CrossArch with ARM64EC,
+hardware ray tracing and MetalFX as 1:1 anti-aliasing. It requests 1920×1080
+for both rendering and display, caps the game at 30 FPS and disables
+frame generation. The cap is a target. Busy areas can run more slowly.
+The preset ignores the F10 upscaler choice for this launch and uses its own
+cache. It shares your usual story saves. Omit `--series-x` to return to
+Series S.
+
+For 16:10, run `./start-macos.sh --play --series-x --1440p`. This requests
+2304×1440 for both rendering and output. Add `--framegen` to either Series X
+size to request MetalFX 2×. A generated frame does not advance the game.
+60 displayed FPS requires 30 real FPS and successful interpolation.
+
+On a development branch with the ARM64EC host and DLL already installed, use
+
+```sh
+./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --series-x --prewarm
+```
+
+For a performance check, verify `input=1920x1080 output=1920x1080`,
+`host ray tracing: on`, active DXR builds and `generated=0` in the play log.
+Compare the same route after warm-up, excluding menus and loading. Check
+frame times during movement and collect separate images to check quality.
+
+#### Experimental Mac ports
+
+These options are off by default. Add one to the environment before the
+play command and unset it to revert. They leave shader and driver cache
+keys unchanged.
+
+* `LARP_MACOS_FIRST_USE=1` records the first frame, build cost and long waits
+  for graphics pipelines. Subsequent launches prioritize recurring stalls
+  within existing worker and idle limits. The bounded local
+  `first-use-v1-x.txt` and `first-use-v1-s.txt` files sit beside the
+  pipeline history. Removing them while the game is closed resets learning.
+  Inspired by [PengVIn smart precompilation](https://seed.pipapo.org/z2K8fticzSEZb5PF9YDFk2GHY3V3b).
+* `LARP_MACOS_SHARED_PSO=1` reuses matching final graphics and mesh pipeline
+  objects on one device. Look for `shared_render_psos` in cache reports.
+  Binding plans and on-disk keys stay separate. Inspired by
+  [Samuel Santana's MacBox work](https://github.com/srt54558/macbox-gdk/commit/c74b437).
+* `LARP_MACOS_NATIVE_PREWARM=1` builds an ARM64 helper during full prewarm.
+  It finds, decompresses, validates and deduplicates shader containers.
+  Wine still translates to DXIL and builds the driver pipelines. An
+  interrupted stream falls back to local discovery. Inspired by
+  [dartersfloss's WinMac offline work](https://github.com/sahib453/WinMac/commit/d8f412c).
+
+**Direct Metal 4 FSR 4** is a separate Series S experiment. The upstream
+hook already passes through the caller's command buffer. This build requires
+a compatible Metal 4 buffer and matching device. It logs the active route
+in `fsr4-hook.log` and falls back to MetalFX on an incompatible buffer or
+external fence. It uses a separate install receipt. Only run the install
+command with a trusted clean [2f65640 checkout](https://github.com/pikandchute/fsr4-native-macos/commit/2f65640).
+It executes that checkout's build code in a private copy. Inspired by
+[sahib453's WinMac work](https://github.com/sahib453/WinMac/commit/9946df3).
+
+```sh
+python3 tools/macos/fsr4.py --install --inline-metal4 --source /path/to/fsr4-native-macos
+LARP_MACOS_FSR4_INLINE=1 ./start-macos.sh --play --fsr4 full-rg
+```
+
+#### Switch audio outputs during play
+
+Live switching is the default for CrossArch play and benchmarks with
+MetalSharp Wine v15. The first interactive setup asks
+before downloading an 84 MB [pinned Wine source archive](https://github.com/metalsharp/MetalSharp-Wine/tree/fd68ac7c0611e34f83c2ede1614b05d448afbb12).
+It checks the archive digest, generates the audio headers with Wine’s
+own IDL compiler and builds a private ARM64 CoreAudio driver. The signed
+Wine app and the original prefix stay untouched. The launcher enables
+the driver after a silent probe passes. If you decline, VODKA remembers
+that choice in this checkout. To retry, close the game and run
+`./start-macos.sh --setup-audio` in Terminal. Unattended launches reuse
+the installed driver and never prompt for a download.
+
+Start normally. Select **Control Center → Sound → AirPods** or pick the
+Mac speakers. The driver checks the default every half second and moves
+shared playback when the new device is ready. Allow a brief interruption.
+It leaves microphones, exclusive streams and other explicitly selected
+outputs alone. A failed handoff keeps the old output active and retries.
+Look for `vodkaaudio: switched render device` in the game log.
+
+If the device or driver fails the startup check, the launcher warns and
+uses standard Wine audio. Use `LARP_MACOS_AUDIO_FOLLOW_DEFAULT=0` for a
+single launch with the standard driver, or `=1` to require the private
+driver and stop on a failed check. Run `python3 tools/macos/audio_follow.py --probe`
+to check the installation without starting the game.
+
+For an offline build, supply the matching source tarball with
+`./start-macos.sh --setup-audio --archive PATH`. Developers with a matching
+Wine source and build directory can still use `tools/macos/audio_follow.py
+--build --source PATH --headers PATH` and request the driver with
+`LARP_MACOS_AUDIO_FOLLOW_DEFAULT=1`. Adapted from
+[soulsded’s MacBox work](https://github.com/srt54558/macbox-gdk/commit/79e1cb7).
+
+#### Replaying a gameplay benchmark
+
+For the scripted route, run `./start-macos.sh --benchmark --rush-hour`.
+VODKA adapts the Rush Hour controller from PengVIn revision `786830e6`
+(`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`). It checks the supported title
+build and script handlers before starting. Keep NativeAim enabled and
+use a free-roam save with control of the player. The game loads the
+starting location, sets the clock to 17:45 and requests sunny weather.
+Allow time for streaming, vehicle creation and an eight-second warmup.
+There are 150 measured seconds and a two-second cooldown.
+
+Add `--series-s` for an uncapped 1280×720 to 1920×1080 MetalFX run with
+hardware ray tracing and no generated frames. This preset requires the
+updated CrossArch executable. The report checks the console profile,
+MetalFX input and output, applied frame cap (zero), VSync, generated
+frame count and actual DXR builds. Compare runs within one preset.
+
+Rush Hour steers toward fixed waypoints, adjusts velocity and clears
+blocking ambient vehicles. It checks both vehicle entries before driving.
+If the character misses a seat, the run ends without a score. Treat the test as a
+repeatable workload and verify improvements separately in ordinary play.
+The launcher rejects interrupted runs. When a sample reports `world=false`,
+`inactive_reason` identifies the first pause, menu or player check that
+failed. The controller keeps driving after a hitch. The result records gaps
+over 150 ms between script ticks and notes impacts, route errors over 10 m,
+system pauses and a missed high-speed target under `disturbances`. The timer keeps running.
+Keep a paused or disturbed route as a standalone measurement. A gap by itself still
+counts toward frame times and freeze totals.
+
+Completed runs write `result.json`
+and `frames.csv` under `~/.cache/vodka-macos/benchmarks/.rush-hour/`.
+To reuse a frozen save, append `--name` with the name of a recorded route.
+The original recording and your regular save stay separate.
+
+To compare streaming under load, set `LARP_DSTORAGE_WORKERS` to 4, 8 or
+12 for a benchmark. Four is the default. Set `LARP_THIN_THREADS` to 4–8
+to control command list translation separately. Change one setting at a
+time. For a separate test of asset decompression, use
+`LARP_INFLATE=libdeflate ./start-macos.sh --benchmark --rush-hour`.
+This uses the ARM64EC decoder when available. The default is `zlib`
+(zlib-rs). Look for `zlib streams inflated with libdeflate` in the
+game log to confirm decoder selection. Cached assets can skip decoding.
+The benchmark records overrides in `result.json` under `experiments`.
+
+For a 16:10 comparison, run `./start-macos.sh --benchmark --rush-hour --1440p`
+twice with the same starting save. Let the first pass warm the cache.
+Add `--framegen` for a separate MetalFX 2× test. The `fps` field measures
+real frames. The `presentation` section reports successful real and generated
+presentations in whole sampling windows within the route. With frame
+generation enabled, `--no-vsync` selects refresh pacing. A wrong render size,
+GPU fault or fallback from MetalFX disqualifies the run.
+
+Use the [short benchmark](../README.md#replay-a-short-benchmark) with
+CrossArch and ARM64EC. A new route gets its own starting save and keeps
+that copy unchanged. Each launch copies the starting save again and reuses
+the Series X shader cache. The benchmark uses selective prewarm. Let one
+unscored run warm the cache after a shader change. Repeat the test with
+the same settings and comparable thermal pressure.
+
+Recording captures the final pad state, including keyboard controls mapped
+to the pad. Native mouse motion is disabled for this mode. Loading, the
+picker and the three-second settling period are outside the measurement.
+The first in-game frame must use MetalFX at 1:1. Controller events are
+timed in microseconds relative to the beginning of the route. Replay
+sends these readings inside the game. Use the window close button to stop
+a test early. An incomplete recording never replaces an existing route.
+
+All recorded controls replay, including setup buttons. The FPS window
+starts at the first pedal input for a drive or left stick movement for a run
+(25% threshold) and ends with the recording. The report in each run folder
+contains the excluded lead-in, scored duration, per-second native frame counts,
+p95, p99, longest interval, counts strictly over 250 and 1000 ms, and
+position, clock and weather samples twice a second. A missing frame log,
+an idle vehicle or an unexpected player state invalidates the score.
+`comparable` flags motion, distance, weather or clock drift against the
+recording. The launcher also samples host pressure and looks for known
+compiler, test and game processes every half second. A match during
+movement, unavailable process sampling or GPU profiling makes a run
+standalone. A match alone cannot explain a stall. A short run cannot
+establish an hourly freeze rate.
+
+Use `result.json` → `draws` → `bands` to compare similar loads. Each
+1,000-draw range includes a sample count, mean, median and p95 frame
+time. For 30 native FPS the frame budget is 33.33 ms. The **ms per
+1,000 draws** figure is 1,000 times total frame time divided by total
+draws over whole frames with positive draw counts. It has the same
+numeric value as microseconds per draw. This includes waits, compute,
+ray tracing and streaming, so even an unchanged renderer can score
+better by submitting more cheap draws. Compare frame times on a matched
+route and check freezes before judging a change.
+
+`frames.csv` lists each in-window Present, seconds since the first
+movement input, its original interval in ms and its draw count. Ratios
+are blank for intervals starting before the window and for missing or
+zero draw counts. These frames still count toward FPS and any in-window
+stalls still count toward freezes.
+
+For drives or runs longer than 10 seconds, `opening` reports the same
+timings for the first 10 seconds when that interval has enough movement
+and complete data. On replay, `opening_max_drift_m` measures the largest
+position difference from the recording at overlapping pose samples in
+that interval. The split helps identify an early change before traffic
+diverts you. The complete route still determines `comparable`.
+
+The benchmark prints the peak macOS memory footprint of the VODKA process
+during gameplay when it can identify a single running game. The value in
+`result.json` under `host.peaks.game_footprint_bytes` excludes startup and
+shutdown. The footprint can include compressed pages and graphics allocations.
+Adding the GPU memory reading to it would double count shared memory.
+Compare it with system memory pressure and swap activity around slow frames.
+
+With macmon already installed at `/opt/homebrew/bin/macmon`, use
+`VODKA_BENCHMARK_CLOCKS=1 ./start-macos.sh --benchmark` to measure GPU
+frequency and activity, CPU and GPU power and temperature once per second.
+The optional sampler needs no administrator privileges. `game.clocks.jsonl`
+holds the readings and `result.json` → `clocks` summarizes samples inside
+the movement window. Compare the same build, warm shader cache and driving
+segment. A lower clock under sustained load and higher thermal pressure
+suggest throttling. Temperature by itself cannot establish the cause.
+
+`LARP_CARD_TIMES=1 ./start-macos.sh --benchmark` collects a separate
+GPU profile for diagnosis. Leave that option off for FPS comparisons.
+
+Use `VODKA_BENCHMARK_VISUALS=1 ./start-macos.sh --benchmark` for a visual
+check. On replay it saves full-resolution PNGs under the run's private
+`visuals/` folder, including one every 150 frames in the world. These
+readbacks affect frame timing, so the report marks the run as standalone.
+Leave the switch unset for scored runs. Recording a route never enables
+screenshots through this option.
+
+For a motion check, also set `VODKA_BENCHMARK_MOTION=1` and create an
+empty file named `now` in that run's `visuals/` folder during the drive.
+The game consumes the file and saves 24 consecutive frames. The motion
+switch alone leaves captures off.
+
+To test the Metal shader experiment, build the current branch and set
+`LARP_MACOS_FAST_RCP=1` for a benchmark. It permits approximate reciprocals
+for eligible `1.0 / x` operations. Position, depth and special-value checks
+keep their strict arithmetic. Normal play ignores the benchmark override.
+Warm each shader cache separately and check water, reflections, foliage
+and fine edges before comparing frame times.
+
+#### Experiments for frame stalls and audio dropouts
+
+All options below default to off. Set one variable at a time in front of
+the play command. The CrossArch preset on main or in a ZIP uses
+`./start-macos.sh --play`. For a built development branch, use the longer
+command below. Keep the same save, route, output size, upscaler and frame
+generation settings when comparing runs.
+
+```sh
+VODKA_HOST_PRESSURE=1 ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --prewarm
+```
+
+| Option | What to check |
+| --- | --- |
+| `LARP_MACOS_NATIVE_F16=1` | Try native half-precision arithmetic for eligible scalar and packed Metal shaders. Check skin, reflections, lighting and particles. Fused operations, NaNs and small values can differ. The separate `LARP_F16_NATIVE` switch controls conversion from 32-bit results. |
+| `LARP_MACOS_NATIVE_F16=extended` | Also try native round-to-nearest conversion, saturation, min/max and selected unary operations with fast floating-point translation. Explicit round-toward-zero instructions keep the existing path. Overflow and NaN handling may differ. This mode has a separate shader cache key. Warm it before comparing. |
+| `LARP_MACOS_PAGE_READS=1` | Keep independent bounds checks for raw shader resource reads that may span a 64 KiB copy boundary. This can also split dynamic reads whose alignment cannot be proven, increasing GPU work. |
+| `LARP_MACOS_AUDIO_STEADY=1` | If Wine wakes a spatial audio writer with a full buffer, retry at 1 ms intervals for up to 40 ms. Other failures return immediately. Look for `macOS spatial audio buffer recovery` and compare recovered and expired counts. |
+| `LARP_MACOS_FG_COLOR_GUARD=1` | Reduce midpoint color trails with the two neighboring real frames before drawing the HUD. Requires MetalFX 2× frame generation, a compatible 8-bit SDR pair and a single HUD in the combined presentation pass. The older `LARP_METALFX_FG_GUARD=1` compute path takes precedence. |
+| `VODKA_HOST_PRESSURE=1` | Sample thermal pressure, memory pressure, compressed memory and swap counters once a second during explicit translator play. Does not run in probes, paired comparisons or offline prewarm. |
+
+For an experimental comparison with `extended`, set `LARP_MACOS_NATIVE_F16=widen`.
+This also widens selected half values to float using native shader instructions.
+Check fine lighting gradients and water reflections on a warm run.
+
+The shader source update changes the translation fingerprint. The half-precision
+modes select distinct cache keys. Prewarm each configuration and repeat a
+warm launch before measuring it. Keep the draw history.
+The audio and frame generation switches do not change title shader keys.
+
+These additional experiments are for `--benchmark` only. Set one variable
+at a time before the command and omit it on the control run.
+
+| Option | What to check |
+| --- | --- |
+| `LARP_MACOS_FOLIAGE=1` | Use the experimental PengVIn foliage shader. Check that the log says `shader replaced` for `e30970f1727063fd`. Compare distant trees and transitions while driving. Both descriptor heap sizes have separate compiled variants. Warm the affected pipelines first. |
+| `LARP_MACOS_FOLIAGE_V2=1` | Also set `LARP_MACOS_FOLIAGE=1` on both runs. V2 shares uniform reads across lanes and relaxes floating-point arithmetic while retaining the original tile selection and three-word tail load. Check for `experimental\foliage-v2` in the log, then inspect tree orientation, seams and distant foliage in motion. |
+| `LARP_TEXTURE_AT_CACHE=1` | Cache placed-texture lookups per thread. Check for stale textures as the city streams in. Compare memory footprint and worker waits. |
+| `LARP_PIXEL_WAVE_SKIP=1` | Try skipping eligible pixel material work behind uniform guards. Check material edges and reflections at the same camera angle. |
+| `LARP_WATER_TAPS=1` | Try the water temporal resolve optimization. Compare ripples, reflections and trails while driving past water. |
+| `LARP_SUN_TILE_PACK=1` | Try the sun tile optimization. Compare shadows and lighting transitions at the same time of day. |
+| `LARP_MACOS_VIEW_SCAN=1` | Try parallel interval searches on two Metal compute shaders. The shader queries the bound view size before any speculative reads. Check geometry, the first world frame and the entire launch log for GPU errors. |
+| `LARP_MACOS_SPLIT_UNORM=1` | Try a corrected reciprocal product for 2-, 8- and 10-bit normalized vertex attributes. Check material colors and gradients. Adapted from [WinMac c497761](https://github.com/sahib453/WinMac/commit/c497761). |
+| `LARP_SHADER_PROFILES='*=wideloads'` | Apply the wide-load profile to all translated shaders. Inline rules such as `hash=profile` can target one shader. A changed profile needs its own warm run. |
+| `LARP_MACOS_EC_RECORDS=1` | Use ARM64EC for batches of eight or more live descriptor records and for transient table hashes. Requires a matching ARM64EC DLL. Run `tools/macos/arm64ec/check.sh` first. The shader cache is unchanged. |
+| `LARP_NO_LIVE_QUADS=1` | Change how pixel shaders handle discarded lanes. Check foliage edges and fine texture detail in motion after warming the shader cache. |
+| `VODKA_BATCH_READBACKS=1` | With `LARP_BARRIER_PRUNE=1`, keep texture and buffer copies together when a submission writes both. Check exposure, trails and water while moving. Copy completion stays attached to the original submission. |
+| `LARP_MESH_DECLARED_PRUNE=1` | Relink eligible mesh outputs to match the paired pixel shader's declared inputs. Check clothing and distant objects. |
+| `LARP_MACOS_MESH_DEPTH=1` | Try removing generic mesh outputs only when there is no pixel stage. Check shadow maps, clipping and object silhouettes. |
+| `LARP_MACOS_MESH_PACK=1` | Reorder declarations to reduce Metal alignment padding even below 32 KiB. Register assignments stay fixed. This changes the shader cache key. |
+| `LARP_MACOS_SAT_MUL=1` | Try removing zero guards on products used only by saturation outside strict math. This changes the shader cache key. Check dark edges, water and highlights. |
+| `LARP_MACOS_MASK32=1` | Benchmark a 32-bit equivalent of split 64-bit prefix masks used in particle lighting. Warm the new shader cache before timing. |
+| `LARP_MACOS_WAVE_PAIR=1` | In benchmarks, assign the two halves of a 64-thread compute group with a wave vote. This changes the shader cache key. Warm the cache first and check lighting, particles and motion. |
+| `LARP_MACOS_RT_VERTEX_COPY=1` | With `LARP_MACOS_RT_SPECIALIZE=1`, copy one vertex per GPU thread for supported static ray-tracing meshes. Check for `per_vertex=true` and four ready pipelines in the benchmark log. Unsupported meshes keep the generic path. The title shader cache is unchanged. |
+| `LARP_ONE_QUEUE=1` | Send compute work to the graphics queue. Verify the log says `host queues: one`. Check frame time as well as waits, since the queues can no longer overlap. |
+| `LARP_MACOS_GI_PROBES=1` | Reuse the selected lighting probe and skip the ranking calculation for guaranteed nonzero keys in empty slots. Both lighting passes must load their matching variants. Warm the changed replacement cache and inspect reflections and indirect lighting in motion. |
+| `LARP_SUBMIT_AHEAD=1` | Submit title lists on the layer worker. Confirm the submit-ahead log and keep GPU timing off. Compare frame times and check for missing or delayed draws. |
+| `LARP_HEAP_DIRECT=1` | Request mapped heap writes. Check the in-place byte count and fallback copies. |
+| `LARP_HEAP_DIRECT=parallel` | Compare mapped writes on macOS against `=1` with the same settings. Overlapping 64 KiB regions keep announcement order. Independent regions can copy concurrently. Verify the in-place byte count, frame times, geometry and shadows. Leave off for regular play. |
+| `LARP_OBJECT_DIRECT=1` | Request mapped buffer object writes. Check the in-place byte count and look for stale geometry in motion. |
+
+The host sampler writes `play-….host.jsonl` beside the log printed by the
+launcher. Keep both files together. Run the following with the printed log
+path and a UTC time inside gameplay.
+
+```sh
+python3 tools/macos/hitch_report.py "$log" --start "$utc" --seconds 60
+```
+
+The report shows peaks in the selected window. For each of the five
+longest logged hitches, it shows the thermal and memory levels at the
+end of the enclosing sample interval and swap deltas in MiB. Intervals
+longer than two seconds are excluded from that comparison. Thermal levels
+start at 0 (nominal), with 2 indicating heavy pressure. Memory pressure
+uses 1 for normal, 2 for warning and 4 for critical. Compressed memory is
+in bytes. Missing readings stay unknown. These readings cover the entire
+Mac and cannot identify which process caused a stall.
+
+**Wine address queue backoff for runtime builders.** A low-priority Wine
+thread holding an address queue lock can be starved by higher-priority
+waiters. The optional [source patch](../tools/macos/patches/ntdll-wait-backoff.patch)
+limits active spinning, then lets waiting threads sleep. Use a separate
+[MetalSharp v15.0 source checkout](https://github.com/metalsharp/MetalSharp-Wine/blob/v15.0/docs/BUILDING.md)
+with its pinned Wine submodule. Before building and signing that runtime,
+run these commands from VODKA with `WINE_SOURCE` set to its `src/wine`.
+
+```sh
+tools/macos/prepare-wine-backoff.sh --check "$WINE_SOURCE"
+tools/macos/prepare-wine-backoff.sh --apply "$WINE_SOURCE"
+```
+
+After building, point `VODKA_ARM_WINE` at the separate app and run
+`./start-macos.sh --play --probe` on main before using it. Omit the
+override to use the original app. The helper changes only the specified
+source. It does not replace an installed DLL. A wineserver-only build
+cannot change this code in ntdll.
+
+These experiments draw on [WinMac’s shader work](https://github.com/sahib453/WinMac/commit/63ebb66),
+[Wine queue patch](https://github.com/sahib453/WinMac/pull/326),
+[thermal monitor](https://github.com/sahib453/WinMac/commit/71fd842) and
+[memory report](https://github.com/sahib453/WinMac/pull/320), the MacBox
+[page-boundary fix](https://github.com/srt54558/macbox-gdk/commit/1ccdf8a)
+and [presentation guard](https://github.com/srt54558/macbox-gdk/pull/357),
+and [Candice’s spatial audio recovery](https://codeberg.org/nnmrts/candice/commit/cb5d1b9dd9182d9ce41c8a04030526af03a0ca3e).
 
 #### Experimental FSR 4
 
@@ -252,6 +615,26 @@ picture is presented on that frame. Use
 `LARP_MVFG_FALLBACK=0` to test the MetalFX interpolator alone. A log
 saying the interpolator was created is insufficient to verify output.
 Check the generated present counter and the active generator.
+
+If the interpolator is created but evaluation repeatedly fails with
+`0xbad00000`, try `LARP_METALFX_FG_OUTPUT_REAL=1 ./start-macos.sh --play`.
+[PR #26](https://github.com/mathiash98/vodka-macos/pull/26) found that
+some Metal 3 configurations require a separate real output texture. It
+costs one additional full-resolution surface and is off by default.
+Leave it off if interpolation already works. Check the first accepted
+evaluation and the generated present count. A later GPU timeout requires
+separate investigation.
+
+To check both output maps using synthetic frames and a pixel readback, run
+
+```sh
+D3DM_MTL4=0 VODKA_TEST_NGX=1 tools/macos/test-wine.sh -p larp-gpu --lib -- dlssfg::metalfx_test --include-ignored --test-threads=1 --nocapture
+```
+
+`VODKA_TEST_NGX=1` places the NGX marker files beside the staged test
+executable. Set `WINE` to the CrossOver root that `setup.py` prepares under
+`~/.cache/vodka-macos/cx-*`. The CrossOver bundle's own root resolves its
+older D3DMetal, which has no enhanced barriers.
 
 The presenter retains the scene and HUD until the GPU finishes their copies.
 The first successful interpolation logs the backend and whether composition
@@ -936,16 +1319,42 @@ use separate pools when asynchronous compute is active. Queues now
 register their first pending fence wait, and delayed signals keep the
 fence alive until completion.
 
+With `--play`, set `LARP_MACOS_DIRECT_RECORDS=1` to test reading descriptor
+records one at a time on CrossArch. Each 32-byte record still checks for a
+concurrent writer and retries if needed. This avoids building a temporary
+list of counters. It does not change the shader cache. Leave it unset for
+the default batched reads. Compare the same warm route with tracing off.
+
 Use `LARP_THIN_TRACE_MS=3` to log submissions that take at least 3 ms.
-If a single chunk takes most of that time, add `LARP_THIN_COMMAND_MS=50`
+With `--play`, both the priority and trace settings pass through to the
+game. Probes and paired translator comparisons ignore them. In
+`hitch_report.py`, `thin_wait` covers the whole call, including translation
+the caller performs itself. When complete submission records are available,
+`logged_submissions` breaks down only calls meeting the threshold. It sums
+the caller's timers and divides by native frames in the selected window.
+`inline` covers translation on that thread and `sleep` covers time waiting
+for a worker. The last worker's timeline overlaps that wait.
+
+If a single chunk dominates the wait, add `LARP_THIN_COMMAND_MS=50`
 to identify individual commands taking at least 50 ms. This reads the
 clock for every translated command, so disable it for FPS comparisons.
+The report ranks command types by their longest individual logged call.
 The reported frame is the current frame at completion. Commands on
-separate workers can overlap each other and the caller's wait. For
-separate scheduling comparisons, `LARP_THIN_EARLY_PRIORITY=1` lets workers
+separate workers can overlap each other and the caller's wait.
+For named list workers, `slow_worker_overlap` estimates the wall time covered
+by logged commands and the portion with two or more workers active. It uses
+completion timestamps and durations for commands ending inside the window.
+It excludes inline work and cannot distinguish CPU work from a shared wait.
+
+To test the cost of changing worker priorities under Wine, set
+`LARP_THIN_PRIORITY=normal-unthrottled`. This keeps the same power request
+but skips the default per-recording priority boosts. Leave thread placement
+to macOS. Disable tracing for both timed runs.
+
+For separate scheduling comparisons, `LARP_THIN_EARLY_PRIORITY=1` lets workers
 pick up work blocking the current submission between chunks, and
 `LARP_THIN_LARGEST_FIRST=1` prioritizes recordings with more outstanding
-chunks. Both are off by default. Neither changes the GPU submission order.
+chunks. Both are on by default. Neither changes the GPU submission order.
 Wine list and pipeline workers reserve 64 MiB of stack address space per
 thread by default. `LARP_WORKER_STACK_MB=0` restores Rust's default.
 
@@ -1385,7 +1794,63 @@ up to 64 additional predictions per loading worker.
   for this scan. Live pairs take priority and disk matches use only the
   remaining recovery slots. Check `from_disk` in the recovery log and
   `replayed` in the streaming log. Neither count confirms a faster draw.
-  This experiment is off by default.
+  On Series S and Series X with extended overlap and a recorded hitch history,
+  `LARP_MACOS_HITCH_REPLAY=1` checks the same local cache for missing
+  single-target depth-tested draws. This works independently of the
+  six-target switch. Up to two of the eight recovery slots per worker
+  go to exact disk matches before live pairs. Recorded stalls go first,
+  with one slot per worker reserved for other recent draws when available.
+  Among those draws, the state created just before a recorded stall
+  takes priority. A frame can wait on both even when only one wait
+  reached the 500 ms recording threshold. Both experiments are
+  off by default and share a single bounded reader. A late reader is
+  skipped. With `LARP_MACOS_TRACE_REPLAY=1`, check the full keys and
+  `ready` at the end of queue admission. A pending pipeline can still
+  finish before first use, so compare gameplay draw waits too.
+
+  For an opt-in comparison, set `LARP_MACOS_HITCH_REPLAY=depth` in
+  place of `1`. Some shader pairs are in the creation log only with
+  a different graphics state. The same background reader tries the
+  most frequent single-target depth state from at least two distinct
+  recorded stalls against the last 16,384 mesh/pixel pairs. It accepts
+  only exact previous draw keys, rechecks each resolved pipeline and
+  spends at most one slot per worker on those reconstructed states.
+  Successful one- and three-target depth draws that wait at least
+  250 ms leave long-term hints. Six-target mesh/pixel draws qualify
+  only after a successful wait of at least 250 ms and require the full
+  original graphics state for replay. A separate local list keeps the latest
+  128 distinct depth pipelines that took at least 100 ms. Several such
+  waits can delay a single frame. The reader gives recent stalls priority
+  over the order in which materials were originally created.
+
+  On a warm launch the render phases can finish before the disk reader.
+  In depth and history modes the reader may finish during the first second of
+  streaming, still within its original three-second limit. Ordinary ranked
+  jobs continue while the progress thread checks once every 250 ms. The
+  reader never holds up the game. Check `draw reader finished` for timing,
+  then `from_disk` for the number of matches actually admitted to recovery.
+
+  Depth replay still takes at most two of eight recovery slots per worker.
+  It reserves one slot per two workers for neighbouring materials when
+  available. Exact three- and six-target records share at most two stall slots.
+  Vertex/pixel pairs require a recorded stall, an exact prior draw and
+  the original graphics state, including the input layout. They never
+  supply a state to another shader pair. Series X retains its own
+  prediction policy.
+
+  The experimental `LARP_MACOS_HITCH_REPLAY=history` keeps the depth
+  selection first and uses up to two more slots per worker for older
+  verified stalls. At least four of the eight slots remain available for
+  live pairs or optional six-target draws. Both modes use the same cache.
+  This can recover a repeat encounter. A new pipeline can still block
+  its first draw. The renderer never skips a draw to meet a deadline.
+
+  Separately, `LARP_MACOS_SHARE_STATES=1` lets pipelines on the same
+  thread share immutable graphics state when the recorded state bytes
+  match exactly. Each thread indexes up to 128 states of at most 1 KiB
+  each using weak references. Shader selection stays separate. Both
+  options are off by default and available with `--play`.
+
   Before speculative streaming work, the loader prioritizes up to eight
   recovered depth-tested pipelines per loading worker. The streaming
   log includes these jobs in `admitted` and reports their count separately

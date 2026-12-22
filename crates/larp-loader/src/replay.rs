@@ -45,7 +45,9 @@ pub const MAX_ADDED: usize = 16;
 
 /// Where the thread's TLS array holds the title's block (the index by 8),
 /// and the offsets in the block of the flag and the index bytes.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_TLS_SLOT"))]
 static TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_FLAG_AT"))]
 static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
 /// The index byte of each added slot's thread, and how many there are.
@@ -79,15 +81,14 @@ struct Entry {
 
 /// The calling thread's block of the title's static TLS.
 fn block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = larp_core::host::thread_tls_array();
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_begin"))]
 extern "C" fn begin() -> u32 {
     let depth = DEPTH.get();
     DEPTH.set(depth + 1);
@@ -99,6 +100,7 @@ extern "C" fn begin() -> u32 {
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_pass"))]
 extern "C" fn pass(left: u32) {
     let count = ADDED_COUNT.load(Ordering::Relaxed);
     let Some(slot) = count.checked_sub(left as usize) else { return };
@@ -121,6 +123,7 @@ extern "C" fn pass(left: u32) {
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_restore"))]
 extern "C" fn restore() {
     if !FAKED.replace(false) {
         return;
@@ -133,10 +136,12 @@ extern "C" fn restore() {
     }
 }
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_end"))]
 extern "C" fn end() {
     DEPTH.set(DEPTH.get() - 1);
 }
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_replay_end_dirty"))]
 extern "C" fn end_dirty(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
@@ -151,162 +156,18 @@ extern "C" fn end_dirty(entry: *const Entry) {
     }
 }
 
-/// One run of the function at [rbx] with the arguments the thunk saved.
-macro_rules! run {
-    () => {
-        "
-        lea rsi, [rbp + 0x30]
-        lea rdi, [rsp + 0x20]
-        mov ecx, 8
-        rep movsq
-        mov rcx, [rsp + 0x80]
-        mov rdx, [rsp + 0x88]
-        mov r8, [rsp + 0x90]
-        mov r9, [rsp + 0x98]
-        mov r10, [rsp + 0xA0]
-        movaps xmm0, [rsp + 0xB0]
-        movaps xmm1, [rsp + 0xC0]
-        movaps xmm2, [rsp + 0xD0]
-        movaps xmm3, [rsp + 0xE0]
-        call qword ptr [rbx]
-        "
-    };
-}
-
-// Recording threads run the original function directly in both thunks.
-macro_rules! recording_jump {
-    () => {
-        "
-        mov rax, gs:[0x58]
-        add rax, [rip + {tls_slot}]
-        mov rax, [rax]
-        add rax, [rip + {flag_at}]
-        cmp byte ptr [rax], 0
-        je 2f
-        jmp qword ptr [r11]
-    2:
-        "
-    };
-}
-
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
+#[cfg(not(target_arch = "arm64ec"))]
 std::arch::global_asm!(
-    concat!(
-        "
-        .globl larp_replay_thunk
-        .def larp_replay_thunk; .scl 2; .type 32; .endef
-        .seh_proc larp_replay_thunk
-    larp_replay_thunk:
-        ",
-        recording_jump!(),
-        "
-        push rbp
-        .seh_pushreg rbp
-        mov rbp, rsp
-        .seh_setframe rbp, 0
-        push rbx
-        .seh_pushreg rbx
-        push rsi
-        .seh_pushreg rsi
-        push rdi
-        .seh_pushreg rdi
-        push r12
-        .seh_pushreg r12
-        sub rsp, 0x100
-        .seh_stackalloc 0x100
-        .seh_endprologue
-        mov [rsp + 0x80], rcx
-        mov [rsp + 0x88], rdx
-        mov [rsp + 0x90], r8
-        mov [rsp + 0x98], r9
-        mov [rsp + 0xA0], r10
-        movaps [rsp + 0xB0], xmm0
-        movaps [rsp + 0xC0], xmm1
-        movaps [rsp + 0xD0], xmm2
-        movaps [rsp + 0xE0], xmm3
-        mov rbx, r11
-        call {begin}
-        mov r12d, eax
-    3:
-        test r12d, r12d
-        jz 4f
-        mov ecx, r12d
-        call {pass}
-        ",
-        run!(),
-        "
-        dec r12d
-        jmp 3b
-    4:
-        call {restore}
-        ",
-        run!(),
-        "
-        mov [rsp + 0xA8], rax
-        movaps [rsp + 0xF0], xmm0
-        call {end}
-        mov rax, [rsp + 0xA8]
-        movaps xmm0, [rsp + 0xF0]
-        add rsp, 0x100
-        pop r12
-        pop rdi
-        pop rsi
-        pop rbx
-        pop rbp
-        ret
-        .seh_endproc
-        "
-    ),
+    include_str!("replay_x64.s"),
     tls_slot = sym TLS_SLOT,
     flag_at = sym FLAG_AT,
     begin = sym begin,
     pass = sym pass,
     restore = sym restore,
     end = sym end,
-);
-
-// A dirty setter runs just once, without changing DEPTH or the TLS bytes.
-// Its nested setters can still replay. Keep the register arguments live and
-// forward the eight stack arguments into the new Win64 call frame using
-// volatile xmm4/5. The entry sits above those arguments, outside shadow space.
-std::arch::global_asm!(
-    concat!(
-        "
-        .globl larp_replay_dirty_thunk
-        .def larp_replay_dirty_thunk; .scl 2; .type 32; .endef
-        .seh_proc larp_replay_dirty_thunk
-    larp_replay_dirty_thunk:
-        ",
-        recording_jump!(),
-        "
-        sub rsp, 0x68
-        .seh_stackalloc 0x68
-        .seh_endprologue
-        mov [rsp + 0x60], r11
-        movaps xmm4, [rsp + 0x90]
-        movaps xmm5, [rsp + 0xA0]
-        movaps [rsp + 0x20], xmm4
-        movaps [rsp + 0x30], xmm5
-        movaps xmm4, [rsp + 0xB0]
-        movaps xmm5, [rsp + 0xC0]
-        movaps [rsp + 0x40], xmm4
-        movaps [rsp + 0x50], xmm5
-        call qword ptr [r11]
-        mov [rsp + 0x20], rax
-        movaps [rsp + 0x30], xmm0
-        mov rcx, [rsp + 0x60]
-        call {end_dirty}
-        mov rax, [rsp + 0x20]
-        movaps xmm0, [rsp + 0x30]
-        add rsp, 0x68
-        ret
-        .seh_endproc
-        "
-    ),
-    tls_slot = sym TLS_SLOT,
-    flag_at = sym FLAG_AT,
     end_dirty = sym end_dirty,
 );
 
@@ -479,6 +340,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::sync::atomic::AtomicU32;
+    use crate::guest_test::invoke;
 
     thread_local! {
         static FLAG: Cell<u8> = const { Cell::new(0) };
@@ -486,18 +348,8 @@ mod tests {
         static CALLS: RefCell<Vec<(u8, u8, u32)>> = const { RefCell::new(Vec::new()) };
     }
 
-    // Stand in for an installed stub. Let the compiler lay out a real Win64
-    // call, including a floating point argument and all eight stack words.
-    #[unsafe(naked)]
-    unsafe extern "C" fn invoke(
-        _: *const Entry, _: unsafe extern "C" fn(), _: f64, _: u64,
-        _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
-    ) -> f64 {
-        std::arch::naked_asm!("mov r11, rcx", "jmp rdx");
-    }
-
     extern "C" fn setter(
-        _: *const Entry, _: unsafe extern "C" fn(), value: f64, n: u64,
+        _: usize, _: unsafe extern "C" fn(), value: f64, n: u64,
         a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
     ) -> f64 {
         CALLS.with_borrow_mut(|calls| calls.push((FLAG.get(), INDEX.get(), DEPTH.get())));
@@ -516,7 +368,7 @@ mod tests {
             let entry = Entry { original: AtomicUsize::new(setter as *const () as usize), dirty };
             // SAFETY: invoke and setter have matching signatures, and the
             // entry, TLS and rows remain live until the thunk returns.
-            let result = unsafe { invoke(&entry, entry.thunk(), 2.5, 4, 5, 6, 7, 8, 9, 10, 11, 12) };
+            let result = unsafe { invoke(&entry as *const Entry as usize, entry.thunk(), 2.5, 4, 5, 6, 7, 8, 9, 10, 11, 12) };
             assert_eq!(result, 2.5);
             CALLS.take()
         };

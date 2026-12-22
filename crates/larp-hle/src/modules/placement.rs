@@ -620,7 +620,7 @@ pub fn title_thread() {
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
 /// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
@@ -642,6 +642,36 @@ pub(crate) fn console_float_mode() {
     if !flush_denormals() {
         return;
     }
+    #[cfg(target_arch = "arm64ec")]
+    {
+        unsafe extern "C" {
+            fn vodka_x64_flush_denormals() -> u32;
+        }
+        // Native audio work and the translated title can have separate
+        // floating-point state. Set the guest MXCSR before the native FPCR.
+        // SAFETY: both registers are thread-local. Preserve all other bits,
+        // including rounding mode, exception masks and half-precision mode.
+        let (guest, native) = unsafe {
+            // CrossArch can change other FPCR controls while processing
+            // LDMXCSR. Retain our native state from before the crossing.
+            let mut fpcr: u64;
+            std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nostack, preserves_flags));
+            let guest = vodka_x64_flush_denormals();
+            fpcr |= 1 << 24; // FZ
+            if fpcr & 2 != 0 {
+                fpcr |= 1; // Alternative handling uses FIZ for inputs.
+            }
+            std::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nostack, preserves_flags));
+            std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nostack, preserves_flags));
+            (guest, fpcr)
+        };
+        static MODE: OnceLock<()> = OnceLock::new();
+        MODE.get_or_init(|| {
+            let guest_flush = guest & FTZ_DAZ == FTZ_DAZ;
+            let native_flush = native & (1 << 24) != 0;
+            tracing::info!(guest_flush, native_flush, "ARM64EC audio floating-point mode");
+        });
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let mut csr = 0u32;
@@ -653,6 +683,37 @@ pub(crate) fn console_float_mode() {
             std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
         }
     }
+}
+
+#[cfg(all(test, target_arch = "arm64ec"))]
+#[test]
+fn guest_and_native_denormal_modes_survive_the_crossing() {
+    // Do not change floating-point state on a shared test harness thread.
+    std::thread::spawn(|| {
+        unsafe extern "C" {
+            fn vodka_x64_read_mxcsr() -> u32;
+        }
+        let fpcr = || {
+            let value: u64;
+            // SAFETY: reads only the current thread's FPCR.
+            unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) value, options(nostack, preserves_flags)) };
+            value
+        };
+        let before = fpcr();
+        console_float_mode();
+        let after = fpcr();
+        // SAFETY: this guest leaf reads MXCSR using the Win64 home space.
+        let guest = unsafe { vodka_x64_read_mxcsr() };
+        eprintln!("FPCR {before:#x} -> {after:#x} -> {:#x}, MXCSR {guest:#x}", fpcr());
+        if flush_denormals() {
+            assert_eq!(after, before | (1 << 24) | ((before >> 1) & 1));
+            assert_eq!(guest & FTZ_DAZ, FTZ_DAZ);
+        } else {
+            assert_eq!(before, after);
+        }
+    })
+    .join()
+    .unwrap();
 }
 
 /// A title thread's start routine and its parameter, for [`title_start`].

@@ -2024,9 +2024,7 @@ static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)>
 /// module's block: a write at a title offset there lands past its end, in
 /// whatever the heap put behind it.
 pub(crate) fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = larp_core::host::thread_tls_array();
     let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + index * 8) as *const usize).read() }
@@ -2039,9 +2037,7 @@ pub(crate) fn title_tls_block() -> usize {
 /// against the dispatch.
 fn camera() -> Option<larp_hle::dlssfg::Camera> {
     let (v, base, tls_index) = VIEWPORTS.get()?;
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = larp_core::host::thread_tls_array();
     if array == 0 {
         return None;
     }
@@ -2885,6 +2881,7 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`larp_game::hooks::FirstPerson`).
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_FIRST_PERSON_SELECT"))]
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -2892,6 +2889,7 @@ static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
 /// (`larp_hle::firstperson`).
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_first_person_selecting"))]
 extern "C" fn first_person_selecting() {
     // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
     // as the title calls it.
@@ -2906,44 +2904,19 @@ extern "C" fn first_person_selecting() {
 /// flags and every register a caller may pass something in are kept over
 /// [`first_person_selecting`] (called with its shadow space, the stack on
 /// 16 bytes), then the selector as it was runs with them.
+#[cfg(not(target_arch = "arm64ec"))]
 #[unsafe(naked)]
 extern "C" fn first_person_select() {
     core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
+        include_str!("camera_x64.s"),
         selecting = sym first_person_selecting,
         original = sym FIRST_PERSON_SELECT,
     )
+}
+
+#[cfg(target_arch = "arm64ec")]
+unsafe extern "C" {
+    fn first_person_select();
 }
 
 /// Detours the title's camera selector in the image at `base`, if it is a
@@ -3434,31 +3407,34 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_ORIG_PED_DESIRED_SCALE"))]
 static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_ORIG_PED_DENSITY"))]
 static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_ORIG_PED_SCENARIO_DENSITY"))]
 static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_ORIG_VEHICLE_DENSITY"))]
 static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_ORIG_VEHICLE_PARKED_DENSITY"))]
 static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_HOOK_CROWD_CAP"))]
 static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_HOOK_CROWD"))]
 static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_hooks_HOOK_TRAFFIC"))]
 static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 macro_rules! pop_density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
+        #[cfg(not(target_arch = "arm64ec"))]
         #[unsafe(naked)]
         extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "pushfq",
-                "sub rsp, 0x20",
-                "call qword ptr [rip + {orig}]",
-                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
-                "add rsp, 0x20",
-                "popfq",
-                "ret",
-                orig = sym $orig,
-                scale = sym $scale,
-            )
+            core::arch::naked_asm!(include_str!("density_x64.s"), orig = sym $orig, scale = sym $scale);
+        }
+        #[cfg(target_arch = "arm64ec")]
+        unsafe extern "C" {
+            fn $name();
         }
     };
 }

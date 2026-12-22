@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import plistlib
 import re
@@ -91,7 +92,7 @@ def terminal_pick(prompt, paths=None):
         except EOFError:
             raw = ""
         if not raw:
-            raise SystemExit("Setup stopped. Run sh ./start-macos.sh --manual to try again.")
+            raise SystemExit("Setup stopped. Reopen Start VODKA.command to try again.")
         if paths:
             if raw.isdecimal() and len(raw) <= 10 and 1 <= int(raw) <= len(paths):
                 return paths[int(raw) - 1]
@@ -148,8 +149,7 @@ def pick(prompt, paths=None, *, manual=False):
     except OSError as exc:
         print(f"Cannot open macOS picker: {exc}", file=sys.stderr)
     if not sys.stdin.isatty():
-        raise SystemExit(f"No selection for: {prompt}\nRun sh ./start-macos.sh --manual in Terminal "
-                         "or pass the game path, --wine and --gptk directly.")
+        raise SystemExit(f"No selection for: {prompt}\nReopen Start VODKA.command or run setup with --manual in Terminal.")
     print("No selection from the macOS picker. Continuing in Terminal.", file=sys.stderr)
     return terminal_pick(prompt, paths)
 
@@ -204,7 +204,7 @@ def resolve_game(value, *, interactive=True, manual=False):
 
 
 def select_game(value, *, check=False, manual=False):
-    prompt = "Select a game folder, executable, MicrosoftGame.config or .rpf archive"
+    prompt = "Select the unpacked 1.0.2.1 game folder containing MicrosoftGame.config and common.rpf"
     if check:
         if not value:
             raise ValueError("Pass the game path or run without --check for the picker.")
@@ -302,6 +302,19 @@ def runtime(wine, lib, *, home=None):
                 shutil.rmtree(stage)
     return root / "bin/wine"
 
+def load_paths():
+    if not CONFIG.exists():
+        return {}
+    try:
+        saved = json.loads(CONFIG.read_text())
+        if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
+            raise ValueError
+        return saved
+    except ValueError as exc:
+        raise ValueError(f"Invalid settings in {CONFIG}. Move just launcher.json aside and restart "
+                         "to select the game again. Keep your data folder.") from exc
+
+
 def save_paths(paths):
     HOME.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=HOME, delete=False) as f:
@@ -311,32 +324,51 @@ def save_paths(paths):
 
 
 def approve(action):
-    if not sys.stdin.isatty() or input(f"{action}? [y/N] ").strip().lower() not in ("y", "yes"):
-        raise SystemExit(f"Setup stopped. Still needed: {action}")
+    if sys.stdin.isatty():
+        try:
+            if input(f"{action}? [y/N] ").strip().lower() in ("y", "yes"):
+                return
+        except EOFError:
+            pass
+    raise SystemExit(f"Setup stopped. Still needed: {action}")
 
 
-def require_tools(check):
-    if subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], stderr=subprocess.DEVNULL).returncode:
+def require_tools(check, *, build=True):
+    if build and subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], stderr=subprocess.DEVNULL).returncode:
         if check:
             raise ValueError("Rosetta is missing. https://support.apple.com/en-us/102527")
         approve("Open Apple's Rosetta installer")
         subprocess.run(["/usr/sbin/softwareupdate", "--install-rosetta"], check=True)
-    packages = [pkg for pkg, file in (("llvm", "llvm/bin/clang++"), ("lld", "lld/bin/ld.lld"),
-                ("mingw-w64", "mingw-w64/toolchain-x86_64/bin/x86_64-w64-mingw32-gcc"))
-                if not (Path("/opt/homebrew/opt") / file).is_file()]
-    if not shutil.which("rustup"):
-        packages.append("rustup")
+    # The runtime probe compiles a small x64 test even on a warm launch.
+    packages = []
+    mingw = Path(os.environ.get("MINGW_PREFIX", "/opt/homebrew/opt/mingw-w64/toolchain-x86_64"))
+    if not shutil.which("x86_64-w64-mingw32-gcc") or (build and not (mingw/"bin/x86_64-w64-mingw32-gcc").is_file()):
+        packages.append("mingw-w64")
+    if build:
+        for pkg, file in (("llvm", "llvm/bin/clang++"), ("lld", "lld/bin/ld.lld")):
+            if not (Path("/opt/homebrew/opt") / file).is_file():
+                packages.append(pkg)
+        if not shutil.which("rustup"):
+            packages.append("rustup")
     if packages:
         if not shutil.which("brew"):
-            raise ValueError("Install Apple silicon Homebrew from https://brew.sh/ and rerun.")
+            message = "Install Apple silicon Homebrew from https://brew.sh/ and reopen Start VODKA.command."
+            if not check and sys.stdin.isatty():
+                print(message, flush=True)
+                approve("Open the official Homebrew installation page")
+                subprocess.run(["/usr/bin/open", "https://brew.sh/"], check=True)
+            raise ValueError(message)
         if check:
             raise ValueError("Missing Homebrew tools: " + ", ".join(packages))
         approve("Install with Homebrew: " + ", ".join(packages))
         subprocess.run(["brew", "install", *packages], check=True)
+    if not build:
+        return
     version = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text()).group(1)
     target = "x86_64-pc-windows-gnullvm"
     query = ["rustup", "target", "list", "--toolchain", version, "--installed"]
-    installed = subprocess.run(query, cwd=ROOT, capture_output=True, text=True)
+    installed = subprocess.run(query, cwd=ROOT, capture_output=True, text=True,
+                               env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
     if installed.returncode or target not in installed.stdout.splitlines():
         if check:
             raise ValueError(f"Missing rustup toolchain {version} or target {target}")
@@ -355,7 +387,7 @@ def compiler(check):
                 raise ValueError(f"Unrecognized SHA-256 for {candidate}. Set VODKA_FXC to a verified x64 compiler.")
             return candidate
     if check or os.environ.get("VODKA_FXC"):
-        raise ValueError("Missing Microsoft d3dcompiler_47.dll. Run --setup or set VODKA_FXC.")
+        raise ValueError("Missing Microsoft d3dcompiler_47.dll. Run --setup-crossarch or --setup, or correct VODKA_FXC.")
     approve("Download the SHA-256 pinned Microsoft x64 compiler from Mozilla's fxc2 repository")
     dest = choices[0]
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +412,10 @@ def fsr4_settings(mode, source):
         return {}
     if mode not in FSR4_MODES:
         raise ValueError("Unknown FSR 4 mode")
+    if os.getenv("LARP_MACOS_FSR4_INLINE") == "1":
+        if mode != "full-rg" or source or os.getenv("VODKA_FSR4_SRC") or not fsr4.installed_runtime(HOME, True):
+            raise ValueError("Install FSR 4 with --inline-metal4 first, then use --fsr4 full-rg without --fsr4-src")
+        return {"VODKA_FSR4": mode, "VODKA_FSR4_INSTALLED_HOME": str(HOME)}
     src = fsr4.find_source_dir(source or os.getenv("VODKA_FSR4_SRC"))
     return {"VODKA_FSR4": mode, "VODKA_FSR4_SRC": str(src)}
 
@@ -407,17 +443,36 @@ def main():
                        help="show the intro and choose the player manually")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate paths and dependencies only")
+    parser.add_argument("--if-needed", action="store_true", help=argparse.SUPPRESS)
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--arm64ec", action="store_true", default=None,
+                        help="build the ARM64EC release host and DLL (default for --setup-crossarch)")
+    native.add_argument("--no-arm64ec", dest="arm64ec", action="store_false",
+                        help="build the x64 host without the ARM64EC SDK or DLL")
+    mode.add_argument("--setup-crossarch", action="store_true",
+                      help="save the game and build using ARM64 MetalSharp Wine and its bundled GPTK")
     mode.add_argument("--setup", action="store_true", help="save paths and build without launching")
     mode.add_argument("--prewarm", action="store_true", help="compile discoverable shaders, then launch with full pipeline preloading")
     mode.add_argument("--pad-test", action="store_true", help="check Switch Pro input for 15 seconds")
     args = parser.parse_args()
     os.environ.pop("VODKA_FSR4_INSTALLED_HOME", None)
     os.environ.pop("VODKA_FSR4_MENU", None)
+    if (args.arm64ec is not None or args.if_needed) and not args.setup_crossarch:
+        parser.error("Use ARM64EC options with --play or --setup-crossarch.")
+    if args.arm64ec is None:
+        args.arm64ec = args.setup_crossarch
+    if args.setup_crossarch and int(platform.mac_ver()[0].split(".")[0] or 0) < 27:
+        parser.error("CrossArch needs macOS 27 or later. Use --setup for x64 Wine.")
+    if args.setup_crossarch and (args.console or args.output or args.render_mode or args.fps or args.fsr4
+                                  or args.fsr4_src or args.start_mode != "quick"):
+        parser.error("--setup-crossarch only prepares the installation. Use --play for launch options.")
+    if args.setup_crossarch and (args.wine or args.gptk):
+        parser.error("Use VODKA_ARM_WINE and VODKA_COMPARE_GPTK for CrossArch runtime overrides.")
     if args.fsr4 == "off":
         os.environ.pop("VODKA_FSR4", None)
     use_menu = (not os.getenv("LARP_DATA_DIR") and os.getenv("D3DM_ENABLE_METALFX", "1") == "1"
                 and os.getenv("LARP_UPSCALER", "dlss") in ("dlss", "1"))
-    if args.fsr4 or os.getenv("VODKA_FSR4") or use_menu:
+    if not args.setup_crossarch and (args.fsr4 or os.getenv("VODKA_FSR4") or use_menu):
         os.environ.update(fsr4_settings(args.fsr4, args.fsr4_src))
     if args.output == "720p":
         if args.render_mode not in (None, "native"):
@@ -426,7 +481,11 @@ def main():
     if args.pad_test:
         os.chdir(ROOT)
         os.execl("/bin/sh", "sh", "-ec", 'ROOT="$PWD"; . tools/macos/pad.sh; vodka_pad_tool; exec "$pad_tool" --test')
-    saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    saved = load_paths()
+    if args.setup_crossarch and (not args.if_needed or not saved.get("game")):
+        print("CrossArch setup • No CrossOver installation needed.\n"
+              "Setup checks your game and asks before installing missing tools or downloading Wine.",
+              flush=True)
     supplied = args.game or os.getenv("VODKA_GAME")
     if args.choose and (args.game or args.check):
         parser.error("--choose opens the picker. Omit the game path and --check.")
@@ -436,36 +495,65 @@ def main():
         choose = args.choose or (args.manual and not args.check)
         exe = select_game(None if choose else saved.get("game"), check=args.check, manual=args.manual)
     print(f"Game 1.0.2.1: {exe}", flush=True)
-    require_tools(args.check)
-    wine = args.wine or os.getenv("WINE") or saved.get("wine")
-    if not wine:
-        wine = default_wine()
-    if not args.check and not Path(wine).expanduser().exists():
-        wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download", manual=args.manual)
-    wine = wine_path(wine)
-    gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
-    if not gptk:
-        bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib/apple_gptk",
-                   wine.parent.parent / "lib",
-                   HOME/"gptk/redist/lib", ROOT/"../zzoko-larp-macos/macos/cxroot-gptk4/Contents/SharedSupport/CrossOver/lib64/apple_gptk"]
-        gptk = next((p for p in bundled if metal_version(p)), None)
-    if not args.check and (not gptk or not Path(gptk).expanduser().exists()):
-        print("Download the evaluation environment from " + GPTK_LINK, flush=True)
-        gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib", manual=args.manual)
-    if not gptk:
-        raise ValueError("Supply --gptk PATH to the GPTK 4 redist/lib folder. " + GPTK_LINK)
-    lib = gptk_path(gptk)
+    if args.setup_crossarch:
+        import translator
+        ready = args.if_needed and translator.binary_ready(args.arm64ec)
+        require_tools(False, build=not ready)
+        wine, lib, version = translator.resolve_runtime(translator.CROSS, saved, install=True)
+        # Rosetta has separate loader and GPTK choices. Keep those intact.
+        paths = dict(saved, game=exe)
+        os.environ.update(VODKA_COMPARE_TRANSLATOR=translator.CROSS, VODKA_PROFILE=translator.PROFILE)
+    else:
+        require_tools(args.check)
+        wine = args.wine or os.getenv("WINE") or saved.get("wine")
+        if not wine:
+            wine = default_wine()
+        if not args.check and not Path(wine).expanduser().exists():
+            wine = pick("Select CrossOver.app or bin/wine. Download CrossOver from codeweavers.com/crossover/download", manual=args.manual)
+        wine = wine_path(wine)
+        gptk = args.gptk or os.getenv("VODKA_GPTK_LIB") or saved.get("gptk")
+        if not gptk:
+            bundled = [wine.parent.parent / "lib64/apple_gptk", wine.parent.parent / "lib/apple_gptk",
+                       wine.parent.parent / "lib",
+                       HOME/"gptk/redist/lib", ROOT/"../zzoko-larp-macos/macos/cxroot-gptk4/Contents/SharedSupport/CrossOver/lib64/apple_gptk"]
+            gptk = next((p for p in bundled if metal_version(p)), None)
+        if not args.check and (not gptk or not Path(gptk).expanduser().exists()):
+            print("Download the evaluation environment from " + GPTK_LINK, flush=True)
+            gptk = pick("Select Apple's GPTK 4 evaluation environment folder containing redist/lib", manual=args.manual)
+        if not gptk:
+            raise ValueError("Supply --gptk PATH to the GPTK 4 redist/lib folder. " + GPTK_LINK)
+        lib = gptk_path(gptk)
+        version = metal_version(lib)
+        paths = dict(game=exe, wine=wine, gptk=lib)
     fxc = compiler(args.check)
-    paths = dict(game=exe, wine=wine, gptk=lib)
-    print(f"Wine: {wine}\nD3DMetal {metal_version(lib)}: {lib}\nFXC: {fxc}", flush=True)
+    print(f"Wine: {wine}\nD3DMetal {version}: {lib}\nFXC: {fxc}", flush=True)
     if args.check:
         return
-    save_paths(paths)
+    if {k: str(v) for k, v in paths.items()} != saved:
+        save_paths(paths)
     os.environ.update(WINE=str(runtime(wine, lib)), VODKA_GPTK_LIB=str(lib), VODKA_FXC=str(fxc))
     os.environ.setdefault("VODKA_PROFILE", "macdev")
     os.chdir(ROOT)
+    if args.setup_crossarch:
+        import packages
+        if args.arm64ec:
+            if not ready:
+                print("Building the ARM64EC release host. For the x64 host, use "
+                      "./start-macos.sh --play --no-arm64ec.", flush=True)
+                packages.build_arm64ec_host()
+            if not ready or not translator.KERNELS.is_file() or not translator.KERNELS.stat().st_size:
+                packages.build_arm64ec()
+        elif not ready:
+            print("Building the x64 VODKA host.", flush=True)
+            subprocess.run(["sh", "tools/macos/build.sh"], check=True)
+        import audio_follow
+        audio_follow.setup_default(wine, lib)
+        if not args.if_needed:
+            flag = "" if args.arm64ec else " --no-arm64ec"
+            print(f"Setup complete. Play with ./start-macos.sh --play{flag}", flush=True)
+        return
     if args.setup:
-        os.execl("tools/macos/build.sh", "tools/macos/build.sh")
+        return os.execl("tools/macos/build.sh", "tools/macos/build.sh")
     if args.prewarm:
         print("Prewarming shaders. This can take a long time. The game will start automatically.", flush=True)
         subprocess.run(["tools/macos/vodka.sh", "prewarm", str(exe.parent)], check=True)

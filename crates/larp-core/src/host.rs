@@ -11,6 +11,35 @@
 
 use std::sync::OnceLock;
 
+/// Pointer fields shared by the x64 and ARM64EC Windows TEB layouts.
+/// Only the host instruction changes. Code in the guest object still uses GS.
+#[cfg(windows)]
+#[inline(always)]
+fn teb_pointer<const OFFSET: usize>() -> usize {
+    let ptr;
+    // SAFETY: Windows reserves x18 (EC) or GS (x64) for this thread's TEB.
+    // Callers below read only the two pointer-sized fields in that header.
+    unsafe {
+        #[cfg(target_arch = "arm64ec")]
+        std::arch::asm!("ldr {}, [x18, #{offset}]", out(reg) ptr, offset = const OFFSET, options(nostack, readonly, preserves_flags));
+        #[cfg(not(target_arch = "arm64ec"))]
+        std::arch::asm!("mov {}, gs:[{offset}]", out(reg) ptr, offset = const OFFSET, options(nostack, readonly, preserves_flags));
+    }
+    ptr
+}
+
+#[cfg(windows)]
+#[inline(always)]
+pub fn thread_tls_array() -> usize {
+    teb_pointer::<0x58>()
+}
+
+#[cfg(windows)]
+#[inline(always)]
+pub fn process_environment_block() -> usize {
+    teb_pointer::<0x60>()
+}
+
 /// The Wine the process runs under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wine {

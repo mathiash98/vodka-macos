@@ -438,6 +438,8 @@ pub(crate) enum OptProfile {
     LoopOnlyDesc,
     /// `LoopOnlyDesc` + `wide_shifted_loads`.
     LoopOnlyDescWide,
+    /// BalancedRematWide with a guarded fast path for shifted Metal SRV reads.
+    GuardedRematWide,
 }
 
 impl OptProfile {
@@ -464,6 +466,7 @@ impl OptProfile {
             Self::AggressiveSinkRematWide => 18,
             Self::LoopOnlyDesc => 19,
             Self::LoopOnlyDescWide => 20,
+            Self::GuardedRematWide => 21,
         }
     }
 
@@ -496,6 +499,7 @@ impl OptProfile {
             "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
                 Some(Self::AggressiveSinkRematWide)
             }
+            "guardedrematwide" | "guarded_remat_wide" => Some(Self::GuardedRematWide),
             "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
             "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
             _ => None,

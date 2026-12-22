@@ -21,6 +21,9 @@ use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
+mod benchmark;
+pub(crate) use benchmark::{benchmark_driver_xy, benchmark_spawn, benchmark_tick};
+
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -229,6 +232,9 @@ pub fn set_keyboard_driving(on: bool) {
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
 /// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    // Read-only route sampling also works on controller-only setups. It
+    // never enables the keyboard controls or installs a camera hook.
+    benchmark::install_for(blake3_hex, base);
     let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
         return;
     };

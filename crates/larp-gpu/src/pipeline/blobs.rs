@@ -71,6 +71,33 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+// A driver compatibility change can compile identical DXIL into different
+// Metal code. Partition the actual blobs, not just the warm manifest (which
+// already hashes this directory). Keep the original key for ordinary play.
+fn d3dmetal_folder(host: &str, version: &str, setting: impl Fn(&str) -> Option<String>) -> String {
+    let mut key = blake3::Hasher::new();
+    key.update(host.as_bytes());
+    key.update(&[0]);
+    key.update(version.as_bytes());
+    for name in [
+        "D3DM_SAMPLE_NAN_TO_ZERO",
+        "D3DM_MIN_LOD_CLAMP",
+        "D3DM_FLUSH_POS_INF_TO_NAN",
+        "D3DM_BOUNDS_CHECK",
+        "D3DM_POSITION_INVARIANCE",
+        "D3DM_LOD_BIAS",
+        "D3DM_SUPPORT_RGB32_TYPED_BUFFERS",
+    ] {
+        if let Some(value) = setting(name) {
+            key.update(&[0]);
+            key.update(name.as_bytes());
+            key.update(&[0]);
+            key.update(value.as_bytes());
+        }
+    }
+    format!("blobs-d3dmetal-{}", &key.finalize().to_hex()[..16])
+}
+
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
@@ -86,11 +113,11 @@ fn entries() -> Option<&'static Path> {
                 } else if larp_core::host::on_macos() {
                     // D3DMetal has no vkd3d-proton blob header. Partition
                     // even custom cache roots by runtime and driver version.
-                    let mut key = blake3::Hasher::new();
-                    key.update(larp_core::host::describe().as_bytes());
-                    key.update(&[0]);
-                    key.update(std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default().as_bytes());
-                    dir.join(format!("blobs-d3dmetal-{}", &key.finalize().to_hex()[..16]))
+                    dir.join(d3dmetal_folder(
+                        &larp_core::host::describe(),
+                        &std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default(),
+                        |name| std::env::var(name).ok(),
+                    ))
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
                 } else {
@@ -509,14 +536,24 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Blob-only warmup must create the entry for this precise disk key even
+/// if another title pipeline already owns an equivalent runtime PSO.
+pub(super) fn warming() -> bool {
+    WARMING.get().0
+}
+
+pub(super) fn record_name(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+}
+
 /// Record the name once for the manifest and check the cache when warming.
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
         return false;
     }
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
+    record_name(name);
+    if warming() && on_disk(name) {
         WARMING.set((true, true));
         return true;
     }
@@ -963,9 +1000,14 @@ pub(crate) fn waits_for_room() {
     WAITS_FOR_ROOM.set(true);
 }
 
+/// Only pipeline workers may wait for other workers or writer capacity.
+pub(super) fn is_pipeline_worker() -> bool {
+    WAITS_FOR_ROOM.get()
+}
+
 /// How long this thread's blobs wait for room ([`waits_for_room`]).
 fn room_patience() -> Duration {
-    if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
+    if is_pipeline_worker() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
 /// What the writers' queue may hold: an eighth of the commit headroom
@@ -1288,6 +1330,7 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         shader_hits = summary.shader_hits,
         shader_misses = summary.shader_misses,
         shader_store_failures = summary.shader_store_failures,
+        shared_render_psos = super::host::shared_pso::hits(),
         loaded_with_blob = summary.loaded_with_blob,
         made_without = summary.made_without,
         blob_disk_reads = COUNTS.read.n(),
@@ -1392,6 +1435,30 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d3dmetal_partitions_driver_experiments_without_invalidating_play() {
+        let folder = |settings: &[(&str, &str)]| {
+            d3dmetal_folder("mac", "4.0b4", |key| {
+                settings.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+            })
+        };
+        let old = blake3::hash(b"mac\x004.0b4");
+        assert_eq!(folder(&[]), format!("blobs-d3dmetal-{}", &old.to_hex()[..16]));
+        let sample = ("D3DM_SAMPLE_NAN_TO_ZERO", "0");
+        let lod = ("D3DM_MIN_LOD_CLAMP", "0");
+        assert_eq!(folder(&[sample, lod]), folder(&[lod, sample]));
+        let buckets = [
+            folder(&[]),
+            folder(&[sample]),
+            folder(&[lod]),
+            folder(&[sample, lod]),
+            folder(&[(sample.0, "1")]),
+            folder(&[("D3DM_BOUNDS_CHECK", "0")]),
+            folder(&[("D3DM_FLUSH_POS_INF_TO_NAN", "0")]),
+        ];
+        assert_eq!(buckets.iter().collect::<std::collections::HashSet<_>>().len(), buckets.len());
+    }
 
     #[test]
     fn slow_draws_coalesce_until_the_next_sweep() {

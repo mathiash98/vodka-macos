@@ -81,11 +81,18 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 
-/// The sparse chunk size used by `crate::pieces`.
-const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
+/// Use the effective budget, falling back to dedicated memory when the
+/// system reports no figures. Latched with the chunk size in pieces.
+pub(crate) fn geometry_tight() -> bool {
+    if crate::cardmem::figures().is_some() {
+        crate::cardmem::tight_budget()
+    } else {
+        heap_size() <= SMALL_CARD_HEAP
+    }
+}
 
-fn geometry_heap_size(tight: bool) -> u64 {
-    GEOMETRY_CHUNK * if tight { 4 } else { 8 }
+fn geometry_heap_size(chunk: u64, tight: bool) -> u64 {
+    chunk * if tight { 4 } else { 8 }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -154,9 +161,21 @@ fn card_heap_override(raw: &str) -> Option<u64> {
 }
 
 fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
+    selected_heap_size_with(kind, automatic, card, crate::pieces::geometry_sizing)
+}
+
+fn selected_heap_size_with(
+    kind: Kind,
+    automatic: impl FnOnce() -> u64,
+    card: Option<u64>,
+    geometry: impl FnOnce() -> (u64, bool),
+) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
-        Kind::CardGeometryTiles => geometry_heap_size(automatic() <= SMALL_CARD_HEAP),
+        Kind::CardGeometryTiles => {
+            let (chunk, tight) = geometry();
+            geometry_heap_size(chunk, tight)
+        }
         Kind::Card => card.unwrap_or_else(automatic),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
@@ -825,7 +844,7 @@ mod tests {
             (Kind::ReadBack, "ReadBack", HEAP),
             (Kind::Shared, "Shared", HEAP),
             (Kind::CardTilesFixed, "CardTilesFixed", FIXED_TILE_HEAP),
-            (Kind::CardGeometryTiles, "CardGeometryTiles", geometry_heap_size(true)),
+            (Kind::CardGeometryTiles, "CardGeometryTiles", geometry_heap_size(crate::pieces::CHUNK_TIGHT, true)),
             (Kind::Card, "Card", HEAP), // A replacement in the same slot.
         ] {
             let name = heap_name(kind, size);
@@ -980,17 +999,26 @@ mod tests {
     #[test]
     fn geometry_tiles_use_dedicated_fixed_heap_kind() {
         use crate::hostmem::Pool::Geometry;
-        let kind = fixed_kind(Kind::Card, Geometry, 4 << 20);
-        assert_eq!(kind, Kind::CardGeometryTiles);
-        assert!(CARD_KINDS.contains(&kind));
-        assert!(matches!(kind.place(), crate::hostmem::Place::Card));
-        assert_eq!(geometry_heap_size(true), 16 << 20);
-        assert_eq!(geometry_heap_size(false), 32 << 20);
-        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, Some(HEAP)), 16 << 20);
-        assert_eq!(selected_heap_size(kind, || HEAP, Some(SMALL_CARD_HEAP)), 32 << 20);
-        assert_eq!(fixed_kind(Kind::Upload, Geometry, 4 << 20), Kind::Upload);
-        for size in [GEOMETRY_CHUNK - STEP, GEOMETRY_CHUNK + STEP] {
-            assert_eq!(fixed_kind(Kind::Card, Geometry, size), Kind::Card);
+        use crate::pieces::{CHUNK_NORMAL, CHUNK_TIGHT};
+
+        assert_eq!(geometry_heap_size(CHUNK_TIGHT, true), 8 << 20);
+        assert_eq!(geometry_heap_size(CHUNK_NORMAL, false), 32 << 20);
+        for chunk in [1 << 20, CHUNK_TIGHT, CHUNK_NORMAL] {
+            let kind = fixed_kind_with(Kind::Card, Geometry, chunk, || chunk);
+            assert_eq!(kind, Kind::CardGeometryTiles);
+            assert!(CARD_KINDS.contains(&kind));
+            assert!(matches!(kind.place(), crate::hostmem::Place::Card));
+            for (tight, count) in [(true, 4), (false, 8)] {
+                // Neither the general card override nor adapter sizing should
+                // replace the latched geometry budget and chunk size.
+                let size = selected_heap_size_with(kind, || unreachable!(), Some(HEAP), || (chunk, tight));
+                assert_eq!(size, count * chunk);
+                assert!(size <= MOST && size.is_multiple_of(STEP));
+            }
+            assert_eq!(fixed_kind_with(Kind::Upload, Geometry, chunk, || chunk), Kind::Upload);
+            for size in [chunk - STEP, chunk + STEP] {
+                assert_eq!(fixed_kind_with(Kind::Card, Geometry, size, || chunk), Kind::Card);
+            }
         }
     }
 
@@ -1326,11 +1354,15 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`).
 /// Streamed geometry has a separate pool for its larger chunks.
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+    fixed_kind_with(kind, pool, len, crate::pieces::chunk_size)
+}
+
+fn fixed_kind_with(kind: Kind, pool: crate::hostmem::Pool, len: u64, geometry_chunk: impl FnOnce() -> u64) -> Kind {
     match kind {
         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
             Kind::CardTilesFixed
         }
-        Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len == GEOMETRY_CHUNK => {
+        Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len == geometry_chunk() => {
             Kind::CardGeometryTiles
         }
         kind => kind,

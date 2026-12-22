@@ -7,6 +7,8 @@ body:
       value: |
         Please include logs and specs from the same run. Check for updates before reporting.
 
+        On macOS, include the Mac model and memory, macOS version, Wine runtime, D3DMetal version and the command you launched.
+
         On Windows, check **PC Setup** for recommendations. For experimental Radeon or Linux builds, include the build ID. On Linux, include your distribution, Wine or Proton version, and vkd3d-proton version.
 
   - type: input
@@ -22,7 +24,7 @@ body:
     id: gpu
     attributes:
       label: Graphics card and VRAM
-      placeholder: RTX 3070 8 GB
+      placeholder: Apple M4 Pro, 24 GB unified memory
     validations:
       required: true
 
@@ -31,7 +33,7 @@ body:
     attributes:
       label: GPU driver version
       description: Include your driver name and version, such as NVIDIA, AMD Software or Mesa.
-      placeholder: "621.47"
+      placeholder: MetalSharp Wine 15, D3DMetal 4.0b4, Metal 4
     validations:
       required: true
 
@@ -47,7 +49,7 @@ body:
     id: windows
     attributes:
       label: Operating system and version
-      placeholder: Windows 11 24H2
+      placeholder: macOS 27.3
     validations:
       required: true
 
@@ -108,10 +110,11 @@ body:
       label: Logs (required)
       description: |
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
+        - On macOS, attach the latest `play-*.log` from the path printed by CrossArch. For a freeze, the last minute is useful even when there is no crash file. Redact private paths and never upload saves or game files.
         - Windows: `launcher.log` from **Console → Open Logs Folder**
         - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.
-        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
-      placeholder: Drop launcher.log and crashes.log here
+        - If available after a crash, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
+      placeholder: Attach a redacted play log or paste the relevant lines
     validations:
       required: true
 

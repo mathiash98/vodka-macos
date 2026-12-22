@@ -64,10 +64,11 @@ jobs:
                 '<!-- vodka-needs-logs -->',
                 `Thanks for the report @${author}! Please attach the logs below in your post or a reply. Wait for the upload to finish before submitting. A ZIP works too.`,
                 '',
+                '- On macOS, please attach the latest `play-*.log` at the path CrossArch printed. For a freeze, the final minute helps even without a crash file. Redact personal paths and keep saves and game files private.',
                 '- Windows: `launcher.log` from **Console → Open Logs Folder**',
                 '- Linux: attach terminal output. Append `> vodka.log 2>&1` to your launch command to save it.',
-                '- For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.',
+                '- If available after a crash, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.',
                 '',
-                'Include your VODKA version, graphics card, driver and operating system. On Linux, include Wine or Proton and vkd3d-proton versions.',
+                'Include the VODKA build, hardware, operating system and runtime. On macOS, include Wine and D3DMetal versions. On Linux, include Wine or Proton and vkd3d-proton versions.',
               ].join('\n'),
             });

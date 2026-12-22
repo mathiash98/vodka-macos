@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+larp-arm64ec = { path = "crates/larp-arm64ec" }
 # Internal crates
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }

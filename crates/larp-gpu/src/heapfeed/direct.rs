@@ -59,13 +59,27 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
+mod stripes;
+
+fn parallel() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var("LARP_HEAP_DIRECT").as_deref() == Ok("parallel")
+            && larp_core::host::on_macos();
+        if enabled {
+            tracing::info!("LARP_HEAP_DIRECT=parallel requested for mapped heap writes");
+        }
+        enabled
+    })
+}
+
 /// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
 /// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
 /// the parallel `written_sharded` path measured higher mean/1%-low FPS and
 /// lower P95/P99 latency on 6C/12T CPU-bound city runs. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+    *ON.get_or_init(|| parallel() || requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
@@ -270,6 +284,38 @@ pub(super) fn queued(from: usize, to: usize) {
     }
 }
 
+/// The copy queue can run before the submission cut waits for direct writes.
+/// A queued span covering both a busy and a free stripe must not overwrite a
+/// still-running CPU copy in the free stripe. Marking it sent excludes later
+/// writers. This barrier covers earlier writers, including coalesced gaps.
+#[must_use]
+pub(super) enum CopyBarrier {
+    Serial,
+    Parallel(stripes::Turns<'static>),
+}
+
+pub(super) fn before_send(queued: &[super::Queued]) -> Option<CopyBarrier> {
+    if queued.is_empty() || !in_use() {
+        return None;
+    }
+    Some(if parallel() {
+        CopyBarrier::Parallel(stripes::reserve_ranges(
+            queued.iter().map(|q| (q.at as usize, q.len as usize)),
+        ))
+    } else {
+        CopyBarrier::Serial
+    })
+}
+
+impl CopyBarrier {
+    pub(super) fn wait(self) {
+        match self {
+            Self::Serial => drop(WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Parallel(turns) => drop(turns), // Retire in order, with no new CPU writes.
+        }
+    }
+}
+
 /// Submission `number`'s take of the queued copies (heap-relative offsets).
 /// Under the feed's lock.
 pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
@@ -336,11 +382,41 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// The feed lock fixes the decision order and epoch. In parallel mode we
+/// reserve all stripes here but only wait after releasing that lock. This
+/// avoids stalling submit and unrelated announcements behind a long copy.
+pub(super) fn reserve(start: usize, writes: &super::DirectWrites) -> Write {
+    let (serial, turns) = if parallel() {
+        (None, Some(stripes::reserve(start, writes)))
+    } else {
+        (Some(WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())), None)
+    };
+    Write { epoch: writing(writes.len()), n: writes.len(), turns, _serial: serial }
+}
+
+#[must_use]
+pub(super) struct Write {
+    epoch: u64,
+    n: usize,
+    turns: Option<stripes::Turns<'static>>,
+    _serial: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Write {
+    pub(super) fn copy(mut self, copy_bytes: impl FnOnce()) {
+        if let Some(turns) = &mut self.turns {
+            turns.wait();
+        }
+        copy_bytes();
+    }
+}
+
+impl Drop for Write {
+    fn drop(&mut self) {
+        // Field drops release tickets (or the serial lock) only after the
+        // store fence. Always leave the epoch, including on unwinding.
+        written(self.epoch, self.n);
+    }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have

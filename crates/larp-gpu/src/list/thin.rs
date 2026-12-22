@@ -3277,7 +3277,7 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
+    (124, super::observe_shading_rate as *const ()),
 ];
 
 #[cfg(test)]
@@ -4180,13 +4180,14 @@ mod table_tests {
     /// Methods of the list table that a list written down may keep as they
     /// are: they do not touch the list's host side, or only for PIX (a
     /// front list has no host list, so its markers are logged only).
-    fn kept_as_is() -> [*const (); 6] {
+    fn kept_as_is() -> [*const (); 7] {
         [
             super::super::list_query as *const (),
             super::super::list_release as *const (),
             object::parent_device as *const (),
             super::super::list_type as *const (),
             super::super::ignored_state as *const (),
+            super::super::observe_shading_rate as *const (),
             super::super::driver_hint as *const (),
         ]
     }
@@ -4202,6 +4203,9 @@ mod table_tests {
         for newer in [false, true] {
             let plain = super::super::list_table(newer);
             let thin = table(newer);
+            let rate = if newer { super::super::newer_slot(124) } else { 124 };
+            assert_eq!(plain[rate], super::super::observe_shading_rate as *const ());
+            assert_eq!(thin[rate], plain[rate]);
             for slot in 0..160 {
                 if plain[slot] == missing[slot] {
                     assert_eq!(thin[slot], missing[slot], "slot {slot} (newer {newer}) is new in the thin table only");

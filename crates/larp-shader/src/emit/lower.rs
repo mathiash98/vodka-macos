@@ -33,6 +33,11 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+mod native16;
+
+pub(super) fn metal_color16() -> bool {
+    native16::enabled() == native16::Mode::Color
+}
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -1317,6 +1322,79 @@ fn plan_latches(
     guards
 }
 
+// Adapted from WinMac c497761. The high product is exact for each
+// packed field. Add the low product to recover correctly rounded UNORM.
+fn unorm_reciprocal(bits: u32) -> Option<(u32, u32)> {
+    match bits {
+        2 => Some((0x3eaa_aaa8, 0x33aa_aaab)),
+        8 => Some((0x3b80_8000, 0x3380_8081)),
+        10 => Some((0x3a80_2000, 0x3080_2008)),
+        _ => None,
+    }
+}
+
+fn metal_split_unorm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_metal()
+        && *ON.get_or_init(|| std::env::var("LARP_MACOS_SPLIT_UNORM").as_deref() == Ok("1"))
+}
+
+#[test]
+fn metal_split_unorm_matches_every_code_with_or_without_fusion() {
+    for bits in 1..=32 {
+        let Some((hi, lo)) = unorm_reciprocal(bits) else {
+            assert!(!matches!(bits, 2 | 8 | 10));
+            continue;
+        };
+        let (hi, lo) = (f32::from_bits(hi), f32::from_bits(lo));
+        let max = (1u32 << bits) - 1;
+        for code in 0..=max {
+            let x = code as f32;
+            let reference = (x / max as f32).to_bits();
+            assert_eq!(f64::from(x * hi), f64::from(x) * f64::from(hi));
+            assert_eq!((x * hi + x * lo).to_bits(), reference);
+            assert_eq!(x.mul_add(hi, x * lo).to_bits(), reference);
+        }
+    }
+}
+
+fn metal_wave_pair() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_metal()
+        && *REQUESTED.get_or_init(|| std::env::var("LARP_MACOS_WAVE_PAIR").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitBase {
+    Counter(u32),
+    Vote,
+}
+
+impl SplitBase {
+    fn reserve(group: u32, lds: &mut u32, vote: bool) -> Self {
+        if vote && group == 64 {
+            return Self::Vote;
+        }
+        let slot = *lds;
+        *lds += 1;
+        Self::Counter(slot)
+    }
+}
+
+// Exactly two full Wave32s run the entry block. Only one contains group
+// thread zero, even if the hardware interleaves the two waves' indices.
+// Assign it lanes 0..31 and the other 32..63. This removes the shared
+// counter, atomic adds and startup barrier seen in the cabb8759 compute pass.
+fn voted_wave_base(s: &mut Shader) -> V {
+    let e = s.entry;
+    let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+    let zero = s.m.i32(0);
+    let first = s.m.cmp(e, pred::EQ, flat, zero);
+    let low = s.op(e, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[first]);
+    let high = s.m.i32(32);
+    s.m.select(e, low, zero, high)
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -1467,9 +1545,9 @@ struct Lower<'a> {
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
     exchange_sites: Vec<super::bitcode::ExchangeSite>,
-    /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
-    /// handed to host waves (`wave_base`), and the base made in the entry block.
-    halves: Option<u32>,
+    /// How a wave64 program assigns console threads to host waves of 32,
+    /// and the base made once in the entry block.
+    halves: Option<SplitBase>,
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
@@ -1584,6 +1662,7 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered ([`round16`]).
     round16: &'a [Option<u8>],
     mode16: Option<u8>,
+    native_f16: native16::Mode,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
@@ -3802,8 +3881,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_bank_stride: Option<u32> = None;
         let mut exchange_bank_pairs: u8 = 1;
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
+        let mut halves = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike = None;
         let mut batch_slots: Option<(u32, u32)> = None;
@@ -4001,9 +4079,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                halves = Some(SplitBase::reserve(group, &mut s.lds_dwords, metal_wave_pair()));
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -4278,6 +4354,7 @@ impl<'a> Lower<'a> {
             live_guards: HashMap::new(),
             round16: &shared.round16,
             mode16: Some(0),
+            native_f16: native16::enabled(),
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
@@ -6419,6 +6496,15 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
         if self.fast_fp() {
+            // PengVIn observed that Metal expands legacyF32ToF16 into a
+            // clamp and bit masks. Use a single native narrowing only for
+            // known round-to-nearest sites. Packed RTZ can override MODE.
+            if self.native_f16.extended() && !rtz && self.mode16 == Some(0) {
+                self.s.flags |= flags::NATIVE16;
+                let half = self.s.m.half();
+                let value = self.s.m.cast(c, Cast::FpTrunc, f, half);
+                return self.native_bits(value);
+            }
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -7063,14 +7149,20 @@ impl<'a> Lower<'a> {
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
+    /// 8 x 8 groups). Outside the two-wave vote, each wave takes the next 32 from an LDS counter: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let halves = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
+        let SplitBase::Counter(slot) = halves else {
+            let base = voted_wave_base(&mut self.s);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        };
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
@@ -8183,7 +8275,11 @@ impl<'a> Lower<'a> {
         if tight || !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            if !fits(mesh) {
+            // During a Metal relink, mesh_link::apply remaps the stores
+            // once against the actual pixel inputs and checks the result.
+            // Applying the empty depth-only map here first lost COLOR and
+            // TEXCOORD stores and dropped oversized downtown meshes.
+            if !fits(mesh) && !super::mesh_link::linking_metal_outputs(super::host_metal()) {
                 let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
                 let mut linked = outputs.clone();
                 for (e, &(_, cols)) in linked.iter_mut().zip(&links) {
@@ -10784,8 +10880,17 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                    let max = self.s.m.f32((((1u64 << w) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let q = if let Some((high, low)) = unorm_reciprocal(w)
+                        && metal_split_unorm()
+                    {
+                        let hi = self.s.m.f32(high);
+                        let lo = self.s.m.f32(low);
+                        let correction = self.s.m.bin(c, Bin::Mul, f, lo);
+                        self.fmad(f, hi, correction)
+                    } else {
+                        let max = self.s.m.f32((((1u64 << w) - 1) as f32).to_bits());
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
                     float(self, q)
                 }
                 Numeric::Snorm => {
@@ -14168,9 +14273,7 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
+                let r = self.widen_half(a);
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -14702,10 +14805,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let h = self.half_src(inst, k)?;
-        let f32t = self.s.t.f32;
-        let mut f = self
-            .s
-            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let mut f = self.widen_half(h);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -14838,6 +14938,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
+        let extended = self.native_f16.extended() && self.fast_fp();
+        if self.native_f16 != native16::Mode::Off && self.mode16 == Some(0)
+            && v.omod == 0 && (!v.clamp || extended) && v.sdwa.is_none()
+            && let Some(op) = native16::Alu::scalar(name, extended)
+        {
+            return self.native_scalar(inst, op, guard);
+        }
         if name == "v_cvt_f32_f16" {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
@@ -15154,6 +15261,13 @@ impl<'a> Lower<'a> {
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
         }
+        let extended = self.native_f16.extended() && self.fast_fp();
+        let native = if self.native_f16 != native16::Mode::Off && self.mode16 == Some(0)
+            && (!v.clamp || extended) {
+            native16::Alu::packed(op, extended)
+        } else {
+            None
+        };
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
@@ -15161,7 +15275,10 @@ impl<'a> Lower<'a> {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if native.is_some() {
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    xs.push(self.native_half(h, false, neg >> k & 1 != 0));
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -15175,7 +15292,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if let Some(alu) = native {
+                self.native_result(alu, &xs, v.clamp)
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -19050,6 +19169,42 @@ mod rcp_tests {
             let r = (1.0f32 / a).to_bits();
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r);
         }
+    }
+}
+
+#[cfg(test)]
+mod metal_wave_pair_tests {
+    use super::*;
+
+    #[test]
+    fn only_two_full_waves_can_skip_the_counter() {
+        for group in 1..=1024 {
+            for enabled in [false, true] {
+                let mut lds = 17;
+                let base = SplitBase::reserve(group, &mut lds, enabled);
+                if enabled && group == 64 {
+                    assert_eq!((base, lds), (SplitBase::Vote, 17));
+                } else {
+                    assert_eq!((base, lds), (SplitBase::Counter(17), 18));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vote_uses_the_group_index_even_for_a_flattened_dispatch() {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(32);
+        assert_eq!(s.host_threads(), Some([64, 1, 1]));
+        let base = voted_wave_base(&mut s);
+        let bit = s.m.bool(false);
+        let int = s.t.i32;
+        assert_eq!(s.m.type_of(base), int);
+        assert!(s.m.existing_dx_op("flattenedThreadIdInGroup.i32", int, int, &[]).is_some());
+        assert!(s.m.existing_dx_op("waveAnyTrue", s.t.i1, int, &[bit]).is_some());
+        assert!(s.m.existing_dx_op("waveGetLaneIndex", int, int, &[]).is_none());
+        assert_eq!(s.lds_dwords, 0);
     }
 }
 

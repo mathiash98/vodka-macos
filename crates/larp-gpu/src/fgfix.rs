@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::transition;
 
-const SOURCE: &str = include_str!("fgfix.hlsl");
+const SOURCE: &str = concat!(include_str!("fg_guard.hlsl"), include_str!("fgfix.hlsl"));
 const REPAIR: usize = 0;
 const GUARD: usize = 1;
 /// Descriptors in a table: t0-t2, u0.
@@ -212,6 +212,16 @@ impl Drop for Frame {
         if self.tables != 0 {
             *OCCUPIED.lock().unwrap_or_else(|e| e.into_inner()) &= !self.tables;
         }
+    }
+}
+
+#[test]
+#[ignore = "requires native FXC"]
+fn compile_fgfix_guard_and_repair() {
+    for pass in [REPAIR, GUARD] {
+        let source = format!("#define PASS {pass}\n{SOURCE}");
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        assert!(code.starts_with(b"DXBC"));
     }
 }
 

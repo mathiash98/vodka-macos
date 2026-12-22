@@ -24,13 +24,21 @@ unsafe extern "C" {
 pub struct Error(pub i32);
 
 /// A decompressor (a few KB of tables); not shared between threads.
-pub struct Decompressor(*mut c_void);
+// Remember which module owns this allocation. A decoder must be reset
+// and freed by the same libdeflate build that allocated its tables.
+pub struct Decompressor(*mut c_void, Option<&'static larp_arm64ec::Kernels>);
 
 impl Decompressor {
     pub fn new() -> Option<Decompressor> {
         // SAFETY: a plain call; null when out of memory.
-        let d = unsafe { libdeflate_alloc_decompressor() };
-        (!d.is_null()).then_some(Decompressor(d))
+        let native = larp_arm64ec::kernels();
+        let d = unsafe {
+            match native {
+                Some(api) => (api.alloc)(),
+                None => libdeflate_alloc_decompressor(),
+            }
+        };
+        (!d.is_null()).then_some(Decompressor(d, native))
     }
 
     /// Decompresses the zlib stream at the start of `input` into `out`: the bytes written (the stream may be
@@ -50,15 +58,18 @@ impl Decompressor {
         // SAFETY: a live decompressor, readable input and exclusive writable
         // output. libdeflate needs no initial contents in the output buffer.
         let r = unsafe {
-            libdeflate_zlib_decompress_ex(
-                self.0,
-                input.as_ptr().cast(),
-                input.len(),
-                out.as_mut_ptr().cast(),
-                out.len(),
-                &mut used,
-                &mut written,
-            )
+            match self.1 {
+                Some(api) => (api.zlib)(self.0, input.as_ptr(), input.len(), out.as_mut_ptr().cast(), out.len(), &mut written),
+                None => libdeflate_zlib_decompress_ex(
+                    self.0,
+                    input.as_ptr().cast(),
+                    input.len(),
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    &mut used,
+                    &mut written,
+                ),
+            }
         };
         if r == 0 { Ok(written) } else { Err(Error(r)) }
     }
@@ -67,7 +78,12 @@ impl Decompressor {
 impl Drop for Decompressor {
     fn drop(&mut self) {
         // SAFETY: the decompressor this owns.
-        unsafe { libdeflate_free_decompressor(self.0) };
+        unsafe {
+            match self.1 {
+                Some(api) => (api.free)(self.0),
+                None => libdeflate_free_decompressor(self.0),
+            }
+        }
     }
 }
 

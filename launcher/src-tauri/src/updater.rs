@@ -567,7 +567,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut names = BTreeSet::new();
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let name = member.name().replace('\\', "/");
+        let name = member.name().context("Reading ZIP entry name")?.replace('\\', "/");
         let name = name.trim_start_matches("./");
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;

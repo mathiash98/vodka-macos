@@ -64,6 +64,9 @@ if [ -f "$core" ] && [ ! -f "$WINE_LIB/wine/$unix_arch-windows/nvngx.dll" ]; the
     ln -sf "$WINE_LIB/external/libd3dshared.dylib" "$aliases/$unix_arch-unix/nvngx.so"
     export WINEDLLPATH="$aliases${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
+if [ "$unix_arch" = aarch64 ] && [ -n "${VODKA_AUDIO_DRIVER_ROOT:-}" ]; then
+    export WINEDLLPATH="$VODKA_AUDIO_DRIVER_ROOT${WINEDLLPATH:+:$WINEDLLPATH}"
+fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}"
 export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-1}"

@@ -13,13 +13,18 @@ from collections import Counter
 from pathlib import Path
 
 import rates
+import host_pressure
 
 
 HITCH = "hitch: frame interval exceeded threshold"
 STALL = "pipeline: stall on draw/dispatch"
+SUBMIT = "deferred lists: submission time on the calling thread"
+COMMAND = "deferred lists: slow command"
+SUBMIT_TIMERS = ("total", "closed", "inline", "sleep", "other")
 SPACING = "macOS 2x Present spacing"
 RATE = "macOS frame rates "
 FIELDS = re.compile(r'(\w+)="?([\w.-]+)')
+WORKER = re.compile(r'\bthread=Some\("(larp-list-\d+)"\)')
 PHASES = ("prep", "gpu_wait", "thin_wait", "frame_wait", "pso_wait", "fg")
 
 
@@ -60,11 +65,14 @@ def window(lines, start, seconds, until=None):
             if RATE in line:
                 current = dict(FIELDS.findall(line))
             else:
-                for tag in (HITCH, STALL, SPACING):
+                for tag in (HITCH, STALL, SPACING, SUBMIT, COMMAND):
                     if tag in line:
                         when = timestamp(line.split()[0])
                         if when >= start:
-                            events.append((when, tag, dict(FIELDS.findall(line))))
+                            fields = dict(FIELDS.findall(line))
+                            if tag == COMMAND and (match := WORKER.search(line)):
+                                fields["worker"] = match[1]
+                            events.append((when, tag, fields))
                         break
             yield line
 
@@ -88,6 +96,27 @@ def window(lines, start, seconds, until=None):
     raise ValueError(f"Incomplete benchmark window after {elapsed:.2f}s of samples")
 
 
+def worker_overlap(edges):
+    """Estimate wall time covered by slow commands, counting each worker once."""
+    if not edges:
+        return None
+    # Worker logs can arrive out of order. At equal times process stops before
+    # starts so two adjacent calls never create a false concurrency peak.
+    active = Counter()
+    last = covered = concurrent = peak = 0
+    for when, delta, worker in sorted(edges):
+        if active:
+            covered += when - last
+            if len(active) > 1:
+                concurrent += when - last
+        active[worker] += delta
+        if not active[worker]:
+            del active[worker]
+        peak = max(peak, len(active))
+        last = when
+    return dict(covered_ms=covered / 1000, concurrent_ms=concurrent / 1000, peak_workers=peak)
+
+
 def analyze(lines, start, seconds=60, until=None):
     begin, end, duration, rows, events = window(lines, start, seconds, until)
     frames, real, generated, dxr = map(sum, zip(*(counts for counts, _, _ in rows)))
@@ -108,8 +137,35 @@ def analyze(lines, start, seconds=60, until=None):
     stalls = {}
     hitches = []
     batches = []
+    # thin_wait covers the entire submission, including work the caller
+    # does itself. Only count complete caller records. The last worker's
+    # timeline overlaps the caller and adding it would double-count work.
+    submissions = 0
+    submit_us = Counter()
+    commands = {}
+    worker_edges = []
     for when, tag, fields in events:
-        if tag == STALL and fields.keys() >= {"key", "frame", "ms", "kind"}:
+        if tag == SUBMIT:
+            values = [fields.get(k + "_us", "") for k in SUBMIT_TIMERS]
+            if all(v.isdecimal() for v in values):
+                submissions += 1
+                submit_us.update(dict(zip(SUBMIT_TIMERS, map(int, values))))
+        elif tag == COMMAND:
+            name = fields.get("command")
+            elapsed = fields.get("elapsed_us", "")
+            if name and elapsed.isdecimal():
+                # Workers run concurrently. Rank individual spikes without
+                # claiming their sum would be saved by moving code to ARM64.
+                command = commands.setdefault(name, dict(command=name, count=0, max_us=0))
+                command["count"] += 1
+                elapsed_us = int(elapsed)
+                command["max_us"] = max(command["max_us"], elapsed_us)
+                if (worker := fields.get("worker")) and elapsed_us > 0:
+                    # Completion timestamps approximate the end of the timed
+                    # call. Clip commands already in flight at the left edge.
+                    stop = (when - begin) // dt.timedelta(microseconds=1)
+                    worker_edges.extend(((max(0, stop - elapsed_us), 1, worker), (stop, -1, worker)))
+        elif tag == STALL and fields.keys() >= {"key", "frame", "ms", "kind"}:
             key = fields["key"]
             entry = stalls.setdefault(key, dict(key=key, kind=fields["kind"], frames=set(), max_ms=0))
             entry["frames"].add(fields["frame"])
@@ -136,10 +192,18 @@ def analyze(lines, start, seconds=60, until=None):
         spacing = dict(pairs=pairs, worst_ms=max(int(b["worst_midpoint_us"]) for b in batches) / 1000,
                        mean_ms=round(sum(int(b["pairs"]) * int(b["mean_midpoint_us"]) for b in batches)
                                      / pairs / 1000, 3))
+    logged_submissions = None
+    if submissions:
+        logged_submissions = dict(count=submissions, ms_per_frame={
+            k: round(submit_us[k] / (1000 * frames), 3) for k in SUBMIT_TIMERS
+        })
     return dict(start=begin.isoformat(), end=end.isoformat(), seconds=round(duration, 6),
                 frames=frames, native_fps=round(frames / duration, 3), real_presents=real,
                 generated_presents=generated, present_fps=round((real + generated) / duration, 3),
                 dxr_builds=dxr, exact_hitches=exact, phase_avg_ms=phases or None,
+                logged_submissions=logged_submissions,
+                slow_worker_overlap=worker_overlap(worker_edges),
+                slow_commands=sorted(commands.values(), key=lambda c: (-c["max_us"], c["command"])),
                 logged_ge_100ms=len(hitches), with_wait_fields=len(measured),
                 pso_and_thin_over_half=len(correlated), worst_logged=hitches[:5],
                 pipeline_keys_by_kind=dict(Counter(item["kind"] for item in ranked)),
@@ -160,11 +224,26 @@ def display(report):
           ", ".join(f">{key[5:]} {count}" for key, count in exact.items()))
     print(f"Logged intervals >=100 ms  {r['logged_ge_100ms']}, with wait fields {r['with_wait_fields']}, "
           f"any pipeline wait plus translation wait >50% of interval {r['pso_and_thin_over_half']}")
+    if "host" in r:
+        print("System-wide host samples", r["host"]["samples"], "peaks", r["host"]["peaks"])
+        for hitch in r["worst_logged"]:
+            if "host" in hitch:
+                print(f"  {hitch['when']} {hitch['dt_ms']} ms", hitch["host"])
     if r["worst_logged"]:
         worst = r["worst_logged"][0]
         print(f"Longest logged interval >=100 ms  {worst['dt_ms']} ms at {worst['when']}")
     print("Host averages in ms/frame (overlap possible)", ", ".join(
         f"{key} {v:.3f}" for key, v in (r["phase_avg_ms"] or {}).items()) or "unavailable")
+    if traced := r.get("logged_submissions"):
+        print(f"Logged submissions only ({traced['count']}, ms/frame, included in thin_wait)",
+              ", ".join(f"{key} {v:.3f}" for key, v in traced["ms_per_frame"].items()))
+    if overlap := r.get("slow_worker_overlap"):
+        print(f"Estimated slow worker command coverage {overlap['covered_ms']:.3f} ms, "
+              f"including {overlap['concurrent_ms']:.3f} ms on multiple workers, "
+              f"peak {overlap['peak_workers']} workers")
+    for command in r.get("slow_commands", [])[:5]:
+        print(f"Slow command {command['command']}  {command['count']} logged, "
+              f"longest {command['max_us'] / 1000:.3f} ms")
     sp = r["present_midpoint_error"]
     if sp:
         print(f"Present midpoint error across {sp['pairs']} pairs  "
@@ -208,6 +287,9 @@ def main():
             parser.error("--start is required for a log file")
         with path.open(errors="replace") as stream:
             result = analyze(stream, start, 60 if args.seconds is None else args.seconds, until)
+        samples = path.with_suffix(".host.jsonl")
+        if samples.is_file():
+            host_pressure.correlate(samples, result)
         if args.drawn_list:
             with args.drawn_list.open() as history:
                 compare_history(result, history, args.known_prefix)

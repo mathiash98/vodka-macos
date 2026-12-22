@@ -2,14 +2,7 @@
 
 use super::{CopySpan, copy_spans};
 
-pub(super) struct Upload {
-    pub(super) to: usize,
-    pub(super) from: usize,
-    pub(super) at: u64,
-    pub(super) offset: u64,
-    pub(super) len: u64,
-    pub(super) class: usize,
-}
+pub(super) use larp_arm64ec::Upload;
 
 pub(super) enum Plan {
     Direct(usize),

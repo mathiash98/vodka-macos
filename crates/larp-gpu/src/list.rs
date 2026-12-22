@@ -2547,6 +2547,21 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+// Observe the title's requests before considering any change to image quality.
+// Combiners stay opaque. A tier query alone cannot establish actual usage.
+static RATES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+extern "system" fn observe_shading_rate(_: This, rate: u32, _: *const u32) {
+    if larp_core::host::on_macos() {
+        RATES[usize::from(rate != 0)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn shading_rate_counts() -> [u64; 2] {
+    std::array::from_fn(|i| RATES[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
@@ -3383,7 +3398,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, observe_shading_rate as *const ()),     // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.

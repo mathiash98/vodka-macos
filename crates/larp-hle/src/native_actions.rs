@@ -736,8 +736,8 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
 
         // SAFETY: acquires the control system's own lock around control/source-map reads & patches.
         unsafe {
-            let lock: extern "win64" fn(usize) = std::mem::transmute(base + LOCK_FN);
-            let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
+            let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK_FN);
+            let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
             let changed = update_control_indices(base as u64, &mut st, layout_seat);
@@ -838,7 +838,7 @@ unsafe fn subscribe_keyboard(base: usize) {
         return;
     }
     // SAFETY: verified `SUBSCRIBE` prologue; idempotent in the engine.
-    let sub: extern "win64" fn(u8) = unsafe { std::mem::transmute(base + SUBSCRIBE) };
+    let sub: extern "system" fn(u8) = unsafe { std::mem::transmute(base + SUBSCRIBE) };
     sub(0);
 }
 
@@ -1255,7 +1255,7 @@ unsafe fn log_new_right_stick_controls(base: u64, seen: &mut Vec<u32>) {
 // ---------------------------------------------------------------------------
 
 unsafe fn record_value(
-    find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize,
+    find_insert: extern "system" fn(usize, *mut u8, *const u32) -> usize,
     base: usize,
     key: u32,
 ) -> Option<u64> {
@@ -1367,8 +1367,8 @@ unsafe fn collect_target_mappings(base: u64, count: usize, cptr: u64, st: &Engin
 /// Mirrors an already-active mapping `m` (`+0x41 == 1`) onto `new_src`'s record list A/B
 /// wherever `m` is currently listed under any of its original pad sources (`0x3000..=0x3013`).
 unsafe fn mirror_active_listing(
-    find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize,
-    append: extern "win64" fn(usize, usize, usize),
+    find_insert: extern "system" fn(usize, *mut u8, *const u32) -> usize,
+    append: extern "system" fn(usize, usize, usize),
     base: usize,
     m: u64,
     orig_entries: &[(u32, u32, u32)],
@@ -1397,10 +1397,10 @@ unsafe fn mirror_active_listing(
 /// Patches existing mappings for our surgical PC actions and creates mappings for the
 /// two PC-only weapon-cycle controls (`INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`).
 unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u64, cands: &[u64]) {
-    let alloc: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + GAME_ALLOC) };
-    let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
+    let alloc: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + GAME_ALLOC) };
+    let find_insert: extern "system" fn(usize, *mut u8, *const u32) -> usize =
         unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
-    let append: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
+    let append: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
 
     // Register every KBM source record before using the source map to patch mappings.
     if !st.sources_registered {
@@ -1600,7 +1600,7 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
             }
         }
         if let Some((ctx, stamp)) = anchor {
-            let ctor: extern "win64" fn(usize, usize, *const u8) -> usize =
+            let ctor: extern "system" fn(usize, usize, *const u8) -> usize =
                 unsafe { std::mem::transmute(base + MAPPING_CTOR) };
             for &(hash, slot, label) in &CREATED_TARGETS {
                 if st.created.iter().any(|c| c.hash == hash) {
@@ -1726,10 +1726,10 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
         }
     }
 
-    let set_active: extern "win64" fn(usize, u8) = unsafe { std::mem::transmute(base + MAPPING_SET_ACTIVE) };
-    let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
+    let set_active: extern "system" fn(usize, u8) = unsafe { std::mem::transmute(base + MAPPING_SET_ACTIVE) };
+    let find_insert: extern "system" fn(usize, *mut u8, *const u32) -> usize =
         unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
-    let append: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
+    let append: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
 
     for cm in &st.created {
         if !ptr_ok(cm.mapping) {
@@ -1826,7 +1826,7 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
-    let set: extern "win64" fn(usize, *mut f32, u32, *const u32, f32) =
+    let set: extern "system" fn(usize, *mut f32, u32, *const u32, f32) =
         unsafe { std::mem::transmute(base + KBM_SET_SOURCE) };
 
     for (slot, &down) in desired.iter().enumerate() {

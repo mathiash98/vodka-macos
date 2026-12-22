@@ -101,7 +101,7 @@ mod alike;
 mod bitcode;
 mod mesh_link;
 pub use mesh_link::{
-    link_mesh_declared, link_mesh_read, mesh_declared_contract, mesh_declared_prune_enabled, mesh_declared_savings, mesh_metal_bytes,
+    link_mesh_declared, link_mesh_depth, link_mesh_read, mesh_declared_contract, mesh_declared_prune_enabled, mesh_declared_savings, mesh_metal_bytes,
     mesh_over_metal_limit,
 };
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.

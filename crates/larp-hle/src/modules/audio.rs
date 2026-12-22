@@ -16,6 +16,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+pub(crate) mod steady;
 pub(crate) mod timing;
 
 use std::alloc::Layout;

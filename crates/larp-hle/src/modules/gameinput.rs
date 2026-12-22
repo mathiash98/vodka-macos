@@ -50,6 +50,7 @@ pub(crate) fn f10_open() -> bool {
 }
 mod script;
 mod quick_start;
+pub(crate) mod benchmark;
 #[cfg(windows)]
 mod switch_pad;
 mod sdl;
@@ -1802,6 +1803,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        benchmark::arm();
         quick_start::arm();
         larp_gpu::on_every_report(|| {
             stats::report();
@@ -1869,6 +1871,7 @@ impl Hub {
         reports: &mut Vec<(u64, PadState)>,
         gameplay: impl FnOnce() -> bool,
     ) {
+        crate::vehicle::benchmark_tick();
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
@@ -2016,7 +2019,8 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        let merged_pad = with_keys(pad, &typed);
+        let mut keys = keys;
+        let merged_pad = benchmark::apply(now, with_keys(pad, &typed), &mut keys, holding);
         let mag = (merged_pad.left_x * merged_pad.left_x
             + merged_pad.left_y * merged_pad.left_y)
             .sqrt()

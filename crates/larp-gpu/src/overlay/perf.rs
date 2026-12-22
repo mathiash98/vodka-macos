@@ -629,6 +629,49 @@ mod sampler {
         bytes as f64 / f64::from(1u32 << 30)
     }
 
+    // The macOS launcher publishes one little-endian record per second
+    // (tools/macos/host_pressure.py). Never read a file on Present.
+    fn mac_memory_sample() -> Option<(u64, u64)> {
+        use std::io::Read;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        if !off_present() {
+            return None;
+        }
+        let path = std::env::var_os("VODKA_MACOS_MEMORY")?;
+        let mut record = [0; 32];
+        std::fs::File::open(path).ok()?.read_exact(&mut record).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        decode_mac_memory(record, now)
+    }
+
+    fn decode_mac_memory(record: [u8; 32], now: u64) -> Option<(u64, u64)> {
+        let (words, _) = record.as_chunks::<8>();
+        let [stamp, used, total, check] = std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        // Reject a torn write or a stale sample. Compressed memory can
+        // legitimately make footprint larger than installed memory.
+        (stamp.abs_diff(now) <= 3 && used != 0 && total != 0 && check == (stamp ^ used ^ total))
+            .then_some((used, total))
+    }
+
+    fn mac_ram_row(sample: Option<(u64, u64)>, rss: impl FnOnce() -> u64) -> Row {
+        if let Some((used, total)) = sample {
+            return line("Game RAM", format!("{:.1} / {:.0} GiB", gb(used), gb(total)), Tone::Value);
+        }
+        match rss() {
+            0 => line("Game RSS", "-", Tone::Dim),
+            bytes => line("Game RSS", format!("{:.1} GiB", gb(bytes)), Tone::Value),
+        }
+    }
+
+    fn mac_gpu_rows(rows: &mut Vec<Row>, used: u64, target: Option<u64>, budget: u64) {
+        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
+        rows.push(line("GPU (shared)", format!("{:.1} GiB", gb(used)), tone));
+        if let Some(target) = target {
+            rows.push(line("GPU target", format!("{:.1} GiB", gb(target)), Tone::Value));
+        }
+        rows.push(line("DXGI budget", format!("{:.1} GiB", gb(budget)), Tone::Value));
+    }
+
     fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
         let tone = if used > budget { Tone::Fixed } else { Tone::Value };
         let used = gb(used);
@@ -643,10 +686,9 @@ mod sampler {
         [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
     }
 
-    /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
-    /// else MB.
     fn size(bytes: u64) -> String {
-        if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+        let (large, small) = if larp_core::host::on_macos() { ("GiB", "MiB") } else { ("GB", "MB") };
+        if bytes >= 1 << 30 { format!("{:.1} {large}", gb(bytes)) } else { format!("{} {small}", bytes >> 20) }
     }
 
     /// A pool's colour, harmonized with the VODKA launcher theme palette.
@@ -831,18 +873,23 @@ mod sampler {
                     rows.push(line("busiest thread", "-", Tone::Dim));
                 }
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            let mac = larp_core::host::on_macos();
+            if mac {
+                rows.push(mac_ram_row(mac_memory_sample(), crate::host::private_resident));
+            } else {
+                rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
-                rows.extend(vram_rows(g[0][1], target, g[0][0]));
+                // D3DMetal reports the same unified memory in both groups.
+                // GPU allocations overlap the game's physical footprint.
+                if mac {
+                    mac_gpu_rows(&mut rows, g[0][1], target, g[0][0]);
+                } else {
+                    rows.extend(vram_rows(g[0][1], target, g[0][0]));
+                }
                 memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+                if !mac && g[1][1] >= 1 << 29 {
                     let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
                 }
@@ -922,6 +969,41 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
+
+        #[test]
+        fn mac_footprint_rejects_missing_stale_and_torn_readings() {
+            let packet = |used: u64, total: u64| {
+                [100, used, total, 100 ^ used ^ total].map(u64::to_le_bytes).as_flattened().try_into().unwrap()
+            };
+            let mut record = packet(27 << 30, 48 << 30);
+            let sample = decode_mac_memory(record, 101);
+            assert_eq!(mac_ram_row(sample, || panic!()), line("Game RAM", "27.0 / 48 GiB", Tone::Value));
+            assert_eq!(decode_mac_memory(record, 104), None);
+            assert_eq!(decode_mac_memory(packet(0, 48 << 30), 100), None);
+            assert_eq!(decode_mac_memory(packet(60 << 30, 48 << 30), 100), Some((60 << 30, 48 << 30)));
+            record[9] ^= 1;
+            assert_eq!(decode_mac_memory(record, 101), None);
+            assert_eq!(mac_ram_row(None, || 5 << 30), line("Game RSS", "5.0 GiB", Tone::Value));
+            assert_eq!(mac_ram_row(None, || 0), line("Game RSS", "-", Tone::Dim));
+        }
+
+        #[test]
+        fn mac_gpu_used_target_and_budget_are_distinct_and_fit_columns() {
+            let mut rows = Vec::new();
+            mac_gpu_rows(&mut rows, 9 << 30, Some(36 << 30), 37 << 30);
+            assert_eq!(rows, [
+                line("GPU (shared)", "9.0 GiB", Tone::Value),
+                line("GPU target", "36.0 GiB", Tone::Value),
+                line("DXGI budget", "37.0 GiB", Tone::Value),
+            ]);
+            rows.clear();
+            mac_gpu_rows(&mut rows, 512 << 30, None, 256 << 30);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].spans[1].tone, Tone::Fixed);
+            for row in rows {
+                assert!(row.spans[0].text.len() < row.spans[1].column as usize);
+            }
+        }
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {

@@ -343,10 +343,20 @@ fn extrq(value: u64, len: u8, index: u8) -> u64 {
 
 /// `insertq`: `dst` with its field at `index` replaced by the low bits of
 /// `src`. The bits of a field that would run past bit 63 are dropped.
-fn insertq(dst: u64, src: u64, len: u8, index: u8) -> u64 {
+pub(crate) fn insertq(dst: u64, src: u64, len: u8, index: u8) -> u64 {
     let mask = field_mask(len);
     let at = index & 63;
     (dst & !(mask << at)) | ((src & mask) << at)
+}
+
+/// Share the exact decoder with the exception path. The register form uses
+/// a dynamic bitfield and stays with that handler.
+pub(crate) fn immediate_insertq(bytes: &[u8]) -> Option<(usize, u8, u8, u8, u8)> {
+    let decoded = classify(bytes, 0);
+    let Op::Insertq { dst, src, field: Field::Immediate { len, index } } = decoded.op? else {
+        return None;
+    };
+    matches!(decoded.next, 6 | 7).then_some((decoded.next as usize, dst as u8, src as u8, len, index))
 }
 
 /// A field's length and index as a register holds them: bits 5:0 and 13:8
@@ -514,6 +524,14 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
+// Reserve the high bit so normal emulation needs no extra atomic load.
+// Distinguish recurring SSE4a exceptions from the first CLWB on a site.
+#[cfg(windows)]
+const COUNT_OPS: u32 = 1 << 31;
+#[cfg(windows)]
+static INSERTQ_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CLWB_COUNT: AtomicU64 = AtomicU64::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
@@ -547,7 +565,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         return 0;
     }
     let (name, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+    let previous = LOGGED.fetch_or(bit, Relaxed);
+    if previous & COUNT_OPS != 0 {
+        match op {
+            Op::Insertq { .. } => { INSERTQ_COUNT.fetch_add(1, Relaxed); }
+            Op::Clwb { .. } => { CLWB_COUNT.fetch_add(1, Relaxed); }
+            _ => {}
+        }
+    }
+    if previous & bit == 0 {
         tracing::debug!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
@@ -947,24 +973,25 @@ fn clzero_stats_enabled() -> bool {
 }
 
 #[cfg(windows)]
-fn maybe_start_clzero_stats_reporter() {
+pub(crate) fn maybe_start_clzero_stats_reporter() {
     if !clzero_stats_env_enabled() {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        LOGGED.fetch_or(COUNT_OPS, Relaxed);
         let _ = std::thread::Builder::new()
             .name("clzero-stats".into())
             .spawn(|| {
-                let mut last = (0u64, 0u64, 0u64);
+                let mut last = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     let (aligned, unaligned) = clzero_thunk_stats();
                     let emulated = EMULATED.load(Relaxed);
-                    if (aligned, unaligned, emulated) == last {
+                    if Some((aligned, unaligned, emulated)) == last {
                         continue;
                     }
-                    last = (aligned, unaligned, emulated);
+                    last = Some((aligned, unaligned, emulated));
                     let total = aligned.saturating_add(unaligned);
                     let aligned_pct = if total > 0 {
                         (aligned as f64) * 100.0 / (total as f64)
@@ -976,6 +1003,8 @@ fn maybe_start_clzero_stats_reporter() {
                         unaligned_fallbacks = unaligned,
                         aligned_pct = format_args!("{aligned_pct:.4}%"),
                         veh_emulated = emulated,
+                        veh_insertq = INSERTQ_COUNT.load(Relaxed),
+                        veh_clwb = CLWB_COUNT.load(Relaxed),
                         veh_queries = QUERIES.load(Relaxed),
                         "clzero thunk stats"
                     );

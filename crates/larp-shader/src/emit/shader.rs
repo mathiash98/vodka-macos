@@ -301,6 +301,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// LowPrecisionPresent and UseNativeLowPrecision must agree with the ABI.
+    pub const NATIVE16: u64 = (1 << 5) | (1 << 23);
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// Inline ray queries (`crate::emit::sites`).
@@ -1066,11 +1068,24 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            if self.pixel && fast_fp && super::lower::metal_color16()
+                && self.m.narrow_metal_colors(&self.outputs)
+            {
+                self.flags |= flags::NATIVE16;
+            }
+            if (self.pixel || self.threads.is_some())
+                && self.mesh.is_none()
+                && super::host_metal()
+                && passes & super::bitcode::opt::DEAD != 0
+            {
+                self.m.schedule_metal_material_reads();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE16, used.native16),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1086,6 +1101,9 @@ impl Shader {
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
+        }
+        if passes == 0 && self.flags & flags::NATIVE16 != 0 && !self.m.usage().native16 {
+            self.flags &= !flags::NATIVE16;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1539,7 +1557,8 @@ impl Shader {
         }
         self.m.single_latches();
         self.m.shape_loops();
-        let bitcode = self.m.write();
+        let native16 = self.flags & flags::NATIVE16 != 0;
+        let bitcode = self.m.write_with_native16(native16);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1550,6 +1569,9 @@ impl Shader {
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
+        if native16 {
+            features |= 0x4_0000; // D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
+        }
         if self.flags & flags::UAVS_64 != 0 {
             features |= 0x8;
         }

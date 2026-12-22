@@ -437,6 +437,9 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A view or loaded texture object requested the resource before its
+    /// first drain. Monotonic, even after the slot is reused or released.
+    early_view: AtomicBool,
     /// A loaded handle is visible, but its detile has not queued the first copy yet.
     unlanded: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
@@ -684,6 +687,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            early_view: AtomicBool::new(false),
             unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -745,6 +749,7 @@ impl Hosted {
             made,
             kind: self.kind,
             ready: AtomicBool::new(false),
+            early_view: AtomicBool::new(false),
             unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -794,6 +799,12 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        // Mark before handing the resource to either descriptor creation or
+        // a title resource object. Allocation by a detile worker alone does
+        // not expose the resource to shaders.
+        if matches!(by, Maker::Slot) && !self.ready() {
+            self.early_view.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.made
             .get_or_init(|| {
                 // One made early is taken; one being made early is waited
@@ -906,6 +917,13 @@ impl Hosted {
     /// Whether it has had a drain (it is in the shader-read state).
     pub(crate) fn ready(&self) -> bool {
         self.ready.load(Relaxed)
+    }
+
+    /// Asked under the submission lock. An earlier flight can only name
+    /// this texture through a slot/object or a previous drain. Checking
+    /// ready alone misses views created while the upload was in progress.
+    pub(crate) fn private_first_upload(&self) -> bool {
+        !self.ready() && !self.early_view.load(std::sync::atomic::Ordering::Acquire) && !self.unmade()
     }
 
     pub(crate) fn unlanded(&self) -> bool {
@@ -6238,6 +6256,22 @@ pub mod mips {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn a_slot_request_before_drain_permanently_rules_out_a_private_upload() {
+        let hosted = Hosted::for_compaction_test(0);
+        assert!(hosted.private_first_upload());
+        // No real device needed. A failed creation still runs the same
+        // access checks as a successfully preallocated texture.
+        hosted.failed_for_test();
+        assert!(hosted.texture(Maker::Thread).is_none());
+        assert!(hosted.texture(Maker::Drain).is_none());
+        assert!(!hosted.early_view.load(Relaxed));
+        assert!(hosted.texture(Maker::Slot).is_none());
+        assert!(hosted.early_view.load(Relaxed));
+        assert!(!hosted.ready());
+        assert!(!hosted.private_first_upload());
+    }
 
     #[test]
     fn texture_reader_sizing_and_routing() {

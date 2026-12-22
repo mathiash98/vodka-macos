@@ -29,9 +29,12 @@ mod parachute_guard;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
+pub mod rush;
 mod hooks;
 pub mod prepare;
 mod after;
+#[cfg(test)]
+mod guest_test;
 mod relocate;
 mod replay;
 pub mod resolve;

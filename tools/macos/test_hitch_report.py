@@ -57,6 +57,36 @@ class HitchReport(unittest.TestCase):
         self.assertEqual(result["exact_hitches"]["over_100ms"], 2)
         self.assertEqual(result["logged_ge_100ms"], 0)
 
+    def test_submission_breakdown_uses_only_complete_caller_rows_and_native_frames(self):
+        msg = (report.SUBMIT + " total_us=5000 closed_us=100 inline_us=1800 sleep_us=3000 "
+               "inline_lists=3 waits=1 incomplete=8 lists=20 other_us=100")
+        lines = [line("00", msg), line("00.2", msg), line("00.3", report.SUBMIT + " total_us=1000"),
+                 line("00.4", "deferred lists: last recording during submission translate_overlap_us=5000"),
+                 row("01", 10), line("01.5", msg), row("02", 30), line("02.1", msg)]
+        result = report.analyze(lines, self.start, 2)
+        self.assertEqual(result["logged_submissions"], dict(
+            count=2, ms_per_frame=dict(total=0.25, closed=0.005, inline=0.09, sleep=0.15, other=0.005)))
+        self.assertIsNone(report.analyze([row("01")], self.start, 1)["logged_submissions"])
+
+    def test_concurrent_slow_commands_rank_by_largest_single_call(self):
+        def command(name, us):
+            return line("00.5", f'{report.COMMAND} elapsed_us={us} command="{name}" frame=12')
+        result = report.analyze([command("close", 1200), command("close", 1300),
+                                 command("barrier", 1600), row("01")], self.start, 1)
+        self.assertEqual(result["slow_commands"], [
+            dict(command="barrier", count=1, max_us=1600), dict(command="close", count=2, max_us=1300)])
+        self.assertIsNone(result["logged_submissions"])
+
+    def test_worker_overlap_counts_distinct_workers_and_clips_at_start(self):
+        def slow(when, worker, us):
+            return line(when, f'{report.COMMAND} elapsed_us={us} command="draw" thread=Some("{worker}")')
+        lines = [slow("00.003", "larp-list-3", 2000), slow("00.002", "larp-list-1", 4000),
+                 slow("00.002", "larp-list-1", 1500), slow("00.005", "larp-list-2", 2000),
+                 slow("00.006", "submitter", 6000), row("01")]
+        self.assertEqual(report.analyze(lines, self.start, 1)["slow_worker_overlap"],
+                         dict(covered_ms=5, concurrent_ms=1, peak_workers=2))
+        self.assertIsNone(report.analyze(lines[-2:], self.start, 1)["slow_worker_overlap"])
+
     def test_worker_duplicates_never_add_waits(self):
         stall = 'pipeline: stall on draw/dispatch kind="graphics_depth" '
         result = report.analyze([line("00.1", stall + "key=abc frame=5 ms=180"),

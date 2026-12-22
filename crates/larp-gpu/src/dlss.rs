@@ -364,6 +364,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     SIZES.store(0, Relaxed);
+    EVALUATED_SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
     let asked = asked_for();
@@ -1066,6 +1067,15 @@ fn pack_sizes(sizes: [u32; 4]) -> u64 {
 
 fn unpack_sizes(bits: u64) -> [u32; 4] {
     [48, 32, 16, 0].map(|shift| ((bits >> shift) & 0xffff) as u32)
+}
+
+// A requested dispatch can still fail to create its feature or evaluate.
+// The route timer needs a successful 1:1 image before it starts settling.
+static EVALUATED_SIZES: AtomicU64 = AtomicU64::new(0);
+
+pub fn evaluated_sizes() -> Option<[u32; 4]> {
+    let bits = EVALUATED_SIZES.load(Relaxed);
+    (bits != 0).then(|| unpack_sizes(bits))
 }
 
 pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
@@ -2168,6 +2178,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         drop(restore_mask);
         if let Some(reset) = evaluated_reset {
+            EVALUATED_SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             if dispatch == 1 {

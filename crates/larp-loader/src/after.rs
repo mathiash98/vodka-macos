@@ -34,11 +34,13 @@ thread_local! {
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_after_enter"))]
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
+#[cfg_attr(target_arch = "arm64ec", unsafe(export_name = "vodka_ec_after_leave"))]
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
     let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
@@ -50,49 +52,9 @@ unsafe extern "C" {
     fn larp_after_thunk();
 }
 
+#[cfg(not(target_arch = "arm64ec"))]
 std::arch::global_asm!(
-    "
-    .globl larp_after_thunk
-    .def larp_after_thunk; .scl 2; .type 32; .endef
-larp_after_thunk:
-    push rcx
-    push rdx
-    push r8
-    push r9
-    sub rsp, 0x68
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    mov [rsp + 0x60], r10
-    mov r8, rcx
-    mov rdx, [rsp + 0x88]
-    mov rcx, r11
-    call {enter}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    mov r10, [rsp + 0x60]
-    add rsp, 0x68
-    pop r9
-    pop r8
-    pop rdx
-    pop rcx
-    lea r11, [rip + 2f]
-    mov [rsp], r11
-    jmp rax
-2:
-    sub rsp, 0x40
-    mov [rsp + 0x20], rax
-    movups [rsp + 0x28], xmm0
-    call {leave}
-    mov r11, rax
-    mov rax, [rsp + 0x20]
-    movups xmm0, [rsp + 0x28]
-    add rsp, 0x40
-    jmp r11
-    ",
+    include_str!("after_x64.s"),
     enter = sym enter,
     leave = sym leave,
 );
@@ -131,5 +93,54 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         let mut was = 0u32;
         VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
         call_site(target, old, stub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_test::invoke;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn callback(first: usize, cookie: usize) {
+        EVENTS.with_borrow_mut(|events| events.push((first, cookie)));
+    }
+
+    extern "C" fn original(
+        site: usize, _: unsafe extern "C" fn(), value: f64, n: u64,
+        a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+    ) -> f64 {
+        if [n, a, b, c, d, e, f, g, h] != [4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            return -1.0;
+        }
+        let depth = UNDER_WAY.with_borrow(Vec::len);
+        EVENTS.with_borrow_mut(|events| events.push((site, depth)));
+        if depth == 1 {
+            // SAFETY: The caller reserved two consecutive sites with this signature.
+            let nested = unsafe { invoke(site + 1, larp_after_thunk, 0.25, 4, 5, 6, 7, 8, 9, 10, 11, 12) };
+            return value + nested;
+        }
+        value
+    }
+
+    #[test]
+    fn after_thunk_preserves_nested_arguments_returns_and_cookies() {
+        let first = {
+            let mut sites = SITES.lock().unwrap();
+            let first = sites.len();
+            for cookie in [101, 202] {
+                sites.push(Site { callee: original as *const () as usize, after: callback, cookie });
+            }
+            first
+        };
+        // SAFETY: invoke uses the Win64 signature of original. The test stub
+        // sends the site index in both r11 and rcx so we can verify both.
+        let result = unsafe { invoke(first, larp_after_thunk, 2.5, 4, 5, 6, 7, 8, 9, 10, 11, 12) };
+        assert_eq!(result, 2.75);
+        assert_eq!(EVENTS.take(), [(first, 1), (first + 1, 2), (first + 1, 202), (first, 101)]);
+        assert!(UNDER_WAY.with_borrow(Vec::is_empty));
     }
 }

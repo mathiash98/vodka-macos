@@ -492,6 +492,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3024x1964", size(3024, 1964)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2304x1440", size(2304, 1440)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -1151,6 +1152,9 @@ mod tests {
             }
         }
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
+        assert_eq!(ui_plane(2304, 1440), (3840, 2400));
+        assert_eq!(output_choice("2304x1440"), Some((2304, 1440)));
+        assert!(!title_lists(2304, 1440));
         assert_eq!(output_choice("3024x1964"), Some((3024, 1964)));
         assert!(!title_lists(3024, 1964));
         assert_eq!(output_choice("3456x2234"), Some((3456, 2234)));

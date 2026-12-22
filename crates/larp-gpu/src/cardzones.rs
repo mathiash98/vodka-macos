@@ -140,6 +140,14 @@ fn limit() -> usize {
 /// Marks not taken since the last report because their list was full.
 static FULL: AtomicU64 = AtomicU64::new(0);
 
+// Count only first uploads that actually had an outstanding, unordered
+// compute flight. A new texture alone is not evidence of overlap.
+static UPLOAD_OVERLAPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn upload_overlap() {
+    UPLOAD_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Frames presented since the last report: what the sums are divided by.
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
@@ -875,6 +883,10 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let uploads = UPLOAD_OVERLAPS.swap(0, Ordering::Relaxed);
+    if uploads != 0 {
+        tracing::info!(uploads, frames, "first texture uploads avoiding a compute queue wait");
+    }
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel

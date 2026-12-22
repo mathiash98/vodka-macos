@@ -61,6 +61,8 @@ pub(crate) fn finish(start: Option<Instant>, jobs: &Jobs, failed: bool) {
 }
 
 pub(crate) fn report() {
+    #[cfg(windows)]
+    super::steady::report();
     if !enabled() {
         return;
     }

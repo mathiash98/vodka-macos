@@ -21,6 +21,8 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+# COM proxy implementations for the spatial audio initializer.
+windows-core.workspace = true
 # DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).
 windows = { workspace = true, features = [
     "Win32_Foundation",

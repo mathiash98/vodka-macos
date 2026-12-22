@@ -171,22 +171,41 @@ pub(crate) fn least_total(outputs: &[SigElement], prims: &[SigElement], max_vert
     total(outputs, prims).min(total(&smallest(outputs), &smallest(prims)))
 }
 
-/// A mesh shader's vertex and primitive outputs for a host that counts them
-/// as Metal does: left as they are when they fit [`LIMIT`] with these
-/// maxima, and otherwise put in the order in which they are smallest (which
-/// may still be over: Metal then refuses the pipeline as before). Returns the
-/// totals before and after when the order changed.
+fn pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MACOS_MESH_PACK").as_deref() == Ok("1"))
+}
+
+/// Keep the over-limit recovery on all Metal builds. The opt-in also
+/// removes alignment gaps in smaller records, without renumbering registers.
 pub(crate) fn fit(
     outputs: &mut Vec<SigElement>,
     prims: &mut Vec<SigElement>,
     max_vertices: u32,
     max_primitives: u32,
 ) -> Option<(u32, u32)> {
+    fit_layout(outputs, prims, max_vertices, max_primitives, pack_enabled())
+}
+
+fn fit_layout(
+    outputs: &mut Vec<SigElement>,
+    prims: &mut Vec<SigElement>,
+    max_vertices: u32,
+    max_primitives: u32,
+    pack: bool,
+) -> Option<(u32, u32)> {
     let total = |v: &[SigElement], p: &[SigElement]| {
         total_bytes(record_bytes(v), record_bytes(p), max_vertices, max_primitives)
     };
     let before = total(outputs, prims);
-    if before <= LIMIT {
+    if before <= LIMIT && !pack {
+        return None;
+    }
+    // Skip the combinatorial search if no padding can be recovered.
+    let minimum = |els: &[SigElement]| fixed_bytes(els) + els.iter()
+        .filter(|e| counted(e) && e.kind != POSITION)
+        .map(|e| 4 * u32::from(e.cols)).sum::<u32>();
+    if before == total_bytes(minimum(outputs), minimum(prims), max_vertices, max_primitives) {
         return None;
     }
     let (v, p) = (smallest(outputs), smallest(prims));
@@ -381,8 +400,14 @@ mod tests {
 
         let mut small = parse("P f3 f4 f3 f4");
         let kept = small.clone();
-        assert_eq!(fit(&mut small, &mut p, 128, 128), None);
+        assert_eq!(fit_layout(&mut small, &mut p, 128, 128, false), None);
         assert_eq!(small, kept);
+        let (before, after) = fit_layout(&mut small, &mut p, 128, 128, true).unwrap();
+        assert!(before <= LIMIT && after < before);
+        assert_eq!(after, least_total(&kept, &[], 128, 128));
+        assert_eq!(small.len(), kept.len());
+        assert!(kept.iter().all(|e| small.contains(e)));
+        assert_eq!(fit_layout(&mut small, &mut p, 128, 128, true), None);
     }
 
     /// The fitted order is the least over every order (checked against all

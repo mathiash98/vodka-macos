@@ -23,6 +23,8 @@ use crate::host::host;
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
+#[path = "shared_pso.rs"]
+pub(super) mod shared_pso;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -926,6 +928,8 @@ impl BindTrace {
 
 /// Device objects and binding locations produced by the root/PSO builder.
 pub(crate) struct BuiltPipeline {
+    // Shared lookup keys live until DXIL trimming or the last owner drops.
+    shared_pso: Option<shared_pso::Owner>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -969,6 +973,15 @@ pub(crate) struct BuiltPipeline {
     /// none: its draws are repeated at sub-pixel viewport offsets
     /// (`crate::draw::State::conservative_repeat`).
     pub(crate) conservative: bool,
+}
+
+impl BuiltPipeline {
+    /// The promoted-stage cache guards against a reused stage address.
+    /// Each binding plan needs its own identity even when the PSO is shared.
+    #[inline]
+    pub(crate) fn stage_cache_id(&self) -> usize {
+        self.shared_pso.as_ref().map_or_else(|| self.pso.as_raw() as usize, |owner| owner.stage_id)
+    }
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -1861,6 +1874,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                shared_pso: None,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1925,7 +1939,13 @@ impl HostPipeline {
             let base_ms = code(0);
             let base_ps = code(1);
             let pixel = find("pixel").map(|ps| (&**ps, quad));
-            let linked = super::mesh_prune::pruned_mesh(ms, pixel, code_bytes(&base_ms), code_bytes(&base_ps), &shaders);
+            // Relinking translates with promotions. On a lean retry the root
+            // signature omits those bindings, even for a depth-only mesh.
+            let linked = if lean.of(0) || lean.of(1) {
+                None
+            } else {
+                super::mesh_prune::pruned_mesh(ms, pixel, code_bytes(&base_ms), code_bytes(&base_ps), &shaders)
+            };
             let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
@@ -1945,15 +1965,30 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let (pso, owner) = match shared_pso::build(
+                &name,
+                shaders,
+                || {
+                    // Match the linked bytes actually submitted, including a
+                    // pruned mesh whose pixel shader stayed unchanged.
+                    let ms = linked.as_ref().map(|pair| pair.mesh.clone()).or_else(|| dxils[0].clone());
+                    let ps = linked.as_ref().and_then(|pair| pair.pixel.clone())
+                        .or_else(|| dxils.get(1).cloned().flatten());
+                    shared_pso::Key::new(
+                        host.device.as_raw() as usize, root.as_raw() as usize,
+                        &places, [ms, ps], g, sample_mask, depth_bounds, None,
+                    )
+                },
+                || mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name),
+            ) {
+                Ok(pair) => pair,
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                shared_pso: owner,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -2051,17 +2086,28 @@ impl HostPipeline {
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
-            }
-            super::blobs::pipeline(
+            shared_pso::build(
                 name,
-                "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |attempt| unsafe {
-                    let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
-                    attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                shaders,
+                || shared_pso::Key::new(
+                    host.device.as_raw() as usize, root.as_raw() as usize,
+                    &places, [dxils[0].clone(), dxils.get(1).cloned().flatten()],
+                    g, sample_mask, depth_bounds, Some(desc),
+                ),
+                || {
+                    if depth_bounds {
+                        return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                    }
+                    super::blobs::pipeline(
+                        name,
+                        "graphics",
+                        // SAFETY: the description points at live data; the cached
+                        // blob outlives the call.
+                        |attempt| unsafe {
+                            let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                            attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                        },
+                    )
                 },
             )
         };
@@ -2083,12 +2129,11 @@ impl HostPipeline {
             blob = name(None);
             made = make(&desc, &blob);
         }
-        let pso = match made {
-            Ok(pso) => pso,
+        let (pso, owner) = match made {
+            Ok(pair) => pair,
             Err(e) => return rejected("graphics", e),
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -2103,6 +2148,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            shared_pso: owner,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,

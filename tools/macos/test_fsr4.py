@@ -61,6 +61,64 @@ class Fsr4Tests(unittest.TestCase):
                 self.assertIsNone(fsr4.installed_runtime(home))
                 build.assert_called_once()
 
+    def test_inline_requires_its_own_reviewed_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LARP_MACOS_FSR4_INLINE":"1"}, clear=True):
+            home = Path(tmp)
+            runtime = home / "fsr4-runtime-0123456789abcdef"
+            (runtime / "build").mkdir(parents=True)
+            (runtime / "build/runtime-msl-v1").touch()
+            hook = runtime / "libfsr4hook.dylib"
+            hook.write_bytes(b"reviewed")
+            with patch.object(setup, "HOME", home), patch.object(fsr4, "inline_runtime", return_value=runtime) as build:
+                with self.assertRaisesRegex(ValueError, "inline-metal4"):
+                    setup.fsr4_settings("full-rg", None)
+                fsr4.install(home, home / "trusted", inline=True)
+                self.assertIsNone(fsr4.installed_runtime(home))
+                self.assertEqual(setup.fsr4_settings("full-rg", None)["VODKA_FSR4_INSTALLED_HOME"], str(home))
+                for mode, source in (("full-rg", "/unchecked"), ("lossy", None)):
+                    with self.assertRaisesRegex(ValueError, "inline-metal4"):
+                        setup.fsr4_settings(mode, source)
+                path = home / "data/7952987A/settings.ini"
+                path.parent.mkdir(parents=True)
+                path.write_text("macos_upscaler=fsr4")
+                self.assertEqual(fsr4.menu_settings(home)["VODKA_FSR4"], "full-rg")
+                hook.write_bytes(b"changed")
+                self.assertEqual(fsr4.menu_settings(home), {})
+                build.assert_called_once()
+
+    def test_inline_reinstall_never_repins_a_modified_hook(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fsr4.subprocess, "run") as build:
+            root = Path(tmp)
+            def create(args, **kwargs):
+                runtime = Path(args[2])
+                (runtime / "build").mkdir(parents=True)
+                (runtime / "libfsr4hook.dylib").write_bytes(b"trusted")
+                (runtime / "build/runtime-msl-v1").touch()
+                return fsr4.subprocess.CompletedProcess(args, 0, stdout="")
+            build.side_effect = create
+            def install():
+                return fsr4.ensure_runtime(root / "source", root, (1080, 2160), "full-rg", inline=True)
+            runtime = install()
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                install()
+            with patch.object(fsr4, "inline_runtime", return_value=runtime):
+                fsr4.install(root, root / "source", inline=True)
+            self.assertEqual(install(), runtime)
+            (runtime / "libfsr4hook.dylib").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                install()
+            build.assert_called_once()
+
+    def test_inline_rejects_source_drift_before_build(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fsr4, "ensure_runtime") as build:
+            home = Path(tmp)
+            src = home / "trusted"
+            for folder in ("src", "hook", "third_party", "tools"):
+                (src / folder).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "2f65640"):
+                fsr4.inline_runtime(home, src)
+            build.assert_not_called()
+
     def test_resolution_tiers(self):
         self.assertEqual(fsr4.parse_resolution_tiers("1920x1080"), (1080,))
         self.assertEqual(fsr4.parse_resolution_tiers("1280x720"), (1080,))

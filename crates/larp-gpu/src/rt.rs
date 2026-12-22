@@ -110,6 +110,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod reuse;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -184,8 +186,13 @@ struct Copies {
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
     _pool: ID3D12Resource,
     gpu: u64,
+    size: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
+    /// Same root signature and output layout, specialized for static indexed meshes.
+    static_triangles: Option<[Option<Pass>; 4]>,
+    /// Only the static PSOs can use a lane per vertex, as they never transform.
+    per_vertex: bool,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
@@ -316,6 +323,15 @@ fn make_ready() -> Option<Ready> {
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    let per_vertex = larp_core::host::on_macos()
+        && std::env::var("LARP_MACOS_RT_VERTEX_COPY").as_deref() == Ok("1");
+    let static_triangles = (larp_core::host::on_macos()
+        && std::env::var("LARP_MACOS_RT_SPECIALIZE").as_deref() == Ok("1"))
+        .then(|| {
+            let variants = STATIC_FORMATS.map(|fmt| static_triangle_pass(device, &triangles, fmt, per_vertex));
+            tracing::info!(ready = variants.iter().flatten().count(), per_vertex, "macOS static triangle pipelines");
+            variants
+        });
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
@@ -339,7 +355,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     WHOLE_POSITIONS.store(if sparse.is_none() { size } else { 0 }, Ordering::Relaxed);
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, size, triangles, static_triangles, per_vertex, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -5129,12 +5145,21 @@ mod indexed_table_tests {
 /// result is read-only after the UAV transition, through the list's own hold.
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
+type Decode<const N: usize> = Option<(u64, [u32; N], u64)>;
+
 #[derive(Default)]
-struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
+struct LastDecode<const N: usize> {
+    last: Decode<N>,
+    older: Option<[Decode<N>; 3]>,
+}
 
 impl<const N: usize> LastDecode<N> {
+    fn new(reuse: bool) -> Self {
+        Self { last: None, older: reuse.then_some([None; 3]) }
+    }
+
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.0
+        if let Some((old, params, output)) = self.last
             && old == source
             && params == constants
         {
@@ -5142,8 +5167,23 @@ impl<const N: usize> LastDecode<N> {
             DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
             return output;
         }
+        // Nonadjacent reuse is restricted to this pass and private outputs.
+        // Keep the original offsets even on hits so scratch sizing is unchanged.
+        if let Some(older) = &mut self.older {
+            for entry in older.iter_mut() {
+                if let Some((old, params, output)) = *entry
+                    && old == source && params == constants
+                {
+                    std::mem::swap(entry, &mut self.last);
+                    reuse::note_decode();
+                    return output;
+                }
+            }
+            older.rotate_right(1);
+            older[0] = self.last;
+        }
         dispatch();
-        self.0 = Some((source, constants, next));
+        self.last = Some((source, constants, next));
         next
     }
 }
@@ -5326,10 +5366,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.ResourceBarrier(&[uav_barrier()]);
             out.GetGPUVirtualAddress()
         };
-        // Preserve the original allocation and offsets even on a hit. No
-        // lookup table or separate sizing pass for unrelated geometries.
+        let reuse = reuse::decodes(&jobs, base, decoded);
         let mut at = 0u64;
-        let mut indices = LastDecode::default();
+        let mut indices = LastDecode::new(reuse);
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -5355,7 +5394,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
         }
-        let mut positions = LastDecode::default();
+        let mut positions = LastDecode::new(reuse);
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let constants = [vertices, stride, bias as u32, 0];
@@ -5423,6 +5462,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut repeated_dest = false;
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
@@ -5461,6 +5501,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // A destination already in this batch is read again once the
             // builds before it are published.
             let previous = if dests.repeat(job.dest) {
+                repeated_dest = true;
                 publish_builds(&mut accepted, &mut published_into, &mut access);
                 current(job.dest)
             } else {
@@ -5778,6 +5819,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
+        if repeated_dest && writes.len() > 1 {
+            reuse::copies(&ready.copies, &jobs, &mut writes);
+        }
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
@@ -6236,6 +6280,40 @@ fn instance_array(dest: u64, len: u64) -> Option<Arc<Range>> {
     Some(made)
 }
 
+const STATIC_FORMATS: [DXGI_FORMAT; 4] = [
+    DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM,
+];
+const STATIC_THREADS: u32 = 128;
+
+fn static_triangle_pass(device: &ID3D12Device, generic: &Pass, format: DXGI_FORMAT, per_vertex: bool) -> Option<Pass> {
+    // Specialize the same HLSL so clamping, signed conversion and halfword
+    // alignment stay identical to the fallback. Layer passes are built at
+    // startup and do not share the title's persistent shader cache.
+    let mode = if per_vertex { "#define VERTEX_COPY\n" } else { "" };
+    let source = format!(
+        "{mode}#define STATIC_FORMAT {}u\n#define STATIC_THREADS {STATIC_THREADS}\n{TRIANGLES}",
+        format.0
+    );
+    pass_with_root(device, "static triangle positions", &source, &TRIANGLES_ROOT, Some(&generic.root))
+}
+
+fn static_variant(format: DXGI_FORMAT, index_size: u32, transform: u64) -> Option<usize> {
+    if index_size != 2 || transform != 0 {
+        return None;
+    }
+    STATIC_FORMATS.iter().position(|&f| f == format)
+}
+
+fn triangle_dispatch(triangles: u32, specialized: bool, per_vertex: bool) -> (u32, u32) {
+    // Keep one group for the offsets even on an empty geometry. If the static
+    // PSO failed to compile, the fallback always consumes one triangle per lane.
+    let threads = if specialized { STATIC_THREADS } else { 64 };
+    let items = if specialized && per_vertex { triangles.saturating_mul(3) } else { triangles };
+    let groups = items.div_ceil(threads).clamp(1, MOST_GROUPS);
+    (groups, groups * threads)
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
@@ -6243,6 +6321,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     l.used_pipeline_static("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
+    let mut bound = None;
     let align = |a: u64| (a & !15, (a & 15) as u32);
     let mut previous_views = None;
     let mut written = crate::host::FastSet::default();
@@ -6273,7 +6352,19 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let variant = copies.static_triangles.as_ref().and_then(|passes| {
+                let i = static_variant(t.VertexFormat, index_size, t.Transform3x4)?;
+                passes[i].as_ref().map(|p| (i, p))
+            });
+            let wanted = variant.map(|(i, _)| i);
+            if bound != wanted {
+                let pass = variant.map_or(&copies.triangles, |(_, p)| p);
+                // SAFETY: all variants use the very same root object. Keep
+                // the previous GPU views valid when changing pipelines.
+                unsafe { l.list.SetPipelineState(&pass.pso) };
+                bound = wanted;
+            }
+            let (groups, step) = triangle_dispatch(triangles, wanted.is_some(), copies.per_vertex);
             let constants = [
                 triangles,
                 first,
@@ -6287,7 +6378,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 ibias,
                 u32::from(t.Transform3x4 != 0),
                 tbias,
-                groups * 64,
+                step,
                 0,
                 0,
                 0,
@@ -6526,6 +6617,13 @@ const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    pass_with_root(device, what, source, shape, None)
+}
+
+fn pass_with_root(
+    device: &ID3D12Device, what: &str, source: &str, shape: &RootShape, shared: Option<&ID3D12RootSignature>,
+) -> Option<Pass> {
+    const OPTIMIZATION_LEVEL3: u32 = 1 << 15;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -6538,7 +6636,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            if shared.is_some() { OPTIMIZATION_LEVEL3 } else { 0 },
             0,
             &mut code,
             Some(&mut errors),
@@ -6554,10 +6652,14 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         return None;
     }
     let code = code?;
-    let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
-    params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
-    params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
-    let root = crate::host::root_signature_from_params(device, &params).ok()?;
+    let root = if let Some(root) = shared {
+        root.clone()
+    } else {
+        let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
+        params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
+        params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
+        crate::host::root_signature_from_params(device, &params).ok()?
+    };
     // SAFETY: the blob's own bytes; the root signature outlives the call.
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -6769,6 +6871,13 @@ cbuffer C : register(b0) {
     uint index_size; uint ibias; uint transform; uint tbias;
     uint threads; uint unused0; uint unused1; uint unused2;
 };
+#ifdef STATIC_FORMAT
+#define format STATIC_FORMAT
+#define index_size 2u
+#define transform 0u
+#else
+#define STATIC_THREADS 64
+#endif
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
@@ -6823,13 +6932,26 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
-[numthreads(64, 1, 1)]
+[numthreads(STATIC_THREADS, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
         if (geometry == 0u) outb.Store(0u, geometries);
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    uint area = 4u * (geometries + 2u);
+#ifdef VERTEX_COPY
+    // Adjacent Apple GPU lanes write consecutive float3 positions instead
+    // of striding 36 bytes and keeping three positions live. Only static
+    // u16 meshes enter here. Read just the dword containing this index.
+    uint count = 3u * triangles;
+    for (uint i = id.x; i < count; i += threads) {
+        uint a = ibias + 2u * i;
+        uint v = (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        outb.Store3(area + 36u * first + 12u * i, asuint(vertex(v)));
+        if (count - i <= threads) break;
+    }
+#else
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
@@ -6838,7 +6960,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
         uint3 idx = indices_of(3u * t);
         float3 p0 = placed(vertex(idx.x), r0, r1, r2);
@@ -6849,6 +6970,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store3(at + 12u, asuint(p1));
         outb.Store3(at + 24u, asuint(p2));
     }
+#endif
 }
 ";
 
@@ -8024,7 +8146,7 @@ mod meshlet_bounds_tests {
         };
 
         let mut fence_val = 0u64;
-        let mut dispatch = |p: &Pass, srvs: u32, input: &[u8], constants: &[u32], out_len: usize| -> Vec<u8> {
+        let mut dispatch_groups = |p: &Pass, srvs: u32, input: &[u8], constants: &[u32], out_len: usize, groups: u32| -> Vec<u8> {
             let in_size = input.len().max(256) as u64;
             let out_size = out_len.max(256) as u64;
             let upload = make_buf(
@@ -8083,7 +8205,7 @@ mod meshlet_bounds_tests {
                     list.SetComputeRootShaderResourceView(slot, upload.GetGPUVirtualAddress());
                 }
                 list.SetComputeRootUnorderedAccessView(srvs + 1, output.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
+                list.Dispatch(groups, 1, 1);
                 list.ResourceBarrier(&[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -8107,6 +8229,9 @@ mod meshlet_bounds_tests {
                 readback.Unmap(0, None);
                 res
             }
+        };
+        let mut dispatch = |p: &Pass, srvs: u32, input: &[u8], constants: &[u32], out_len: usize| {
+            dispatch_groups(p, srvs, input, constants, out_len, 1)
         };
         let mut run_pass = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize| {
             dispatch(p, 1, input, constants, out_len)
@@ -8284,6 +8409,12 @@ mod meshlet_bounds_tests {
         // component and include an out-of-range index (clamped to the last vertex).
         use super::{TRIANGLES, TRIANGLES_ROOT};
         let triangles = pass(&host.device, "test triangle copies", TRIANGLES, &TRIANGLES_ROOT).expect("TRIANGLES PSO");
+        let variants = super::STATIC_FORMATS.map(|fmt| {
+            super::static_triangle_pass(&host.device, &triangles, fmt, false).expect("static TRIANGLES PSO")
+        });
+        let per_vertex = super::STATIC_FORMATS.map(|fmt| {
+            super::static_triangle_pass(&host.device, &triangles, fmt, true).expect("per-vertex TRIANGLES PSO")
+        });
         for (format, one) in [(10, 0x3c00u16), (11, 0xffff), (13, 0x7fff)] {
             for (vbias, ibias, index_size) in [(0, 0, 2), (2, 2, 2), (2, 4, 4), (0, 0, 0)] {
                 let mut input = [0xa5u8; 96];
@@ -8306,13 +8437,74 @@ mod meshlet_bounds_tests {
                 ];
                 let actual = dispatch(&triangles, TRIANGLES_ROOT.srvs, &input, &constants, expected.len() * 4);
                 assert_eq!(to_u32s(actual), expected, "format {format}, biases {vbias}/{ibias}, indices {index_size}");
+                if index_size == 2 {
+                    let index = super::static_variant(super::DXGI_FORMAT(format as i32), 2, 0).unwrap();
+                    let mut specialized = constants;
+                    specialized[12] = super::STATIC_THREADS;
+                    let actual = dispatch(&variants[index], TRIANGLES_ROOT.srvs, &input, &specialized, expected.len() * 4);
+                    assert_eq!(to_u32s(actual), expected, "static format {format}, biases {vbias}/{ibias}");
+                    let actual = dispatch(&per_vertex[index], TRIANGLES_ROOT.srvs, &input, &specialized, expected.len() * 4);
+                    assert_eq!(to_u32s(actual), expected, "per-vertex format {format}, biases {vbias}/{ibias}");
+                }
             }
         }
+        let mut bytes = [0u8; 64];
+        for (i, v) in [0_u16, 2, 1].into_iter().enumerate() {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..9 {
+            bytes[8 + i * 4..12 + i * 4].copy_from_slice(&(i as f32 - 4.5).to_le_bytes());
+        }
+        let mut constants = [1, 0, 0, 1, 6, 12, 3, 8, 2, 0, 0, 0, 64, 0, 0, 0];
+        let expected = dispatch(&triangles, TRIANGLES_ROOT.srvs, &bytes, &constants, 48);
+        constants[12] = super::STATIC_THREADS;
+        assert_eq!(dispatch(&variants[0], TRIANGLES_ROOT.srvs, &bytes, &constants, 48), expected);
+        assert_eq!(dispatch(&per_vertex[0], TRIANGLES_ROOT.srvs, &bytes, &constants, 48), expected);
+
+        // The last group has just five live vertices. Compare both the normal
+        // dispatch and a single group forced to stride across the entire mesh.
+        // Include the poisoned gap before geometry 1 and the exact index tail.
+        let mut mesh = bytes[..46].to_vec();
+        for i in 0..261_u16 {
+            mesh.extend_from_slice(&(i % 4).to_le_bytes());
+        }
+        let mut c = [87, 1, 1, 2, 6, 12, 3, 8, 2, 46, 0, 0, 64, 0, 0, 0];
+        let len = 16 + 36 * 88;
+        let expected = dispatch(&triangles, TRIANGLES_ROOT.srvs, &mesh, &c, len);
+        c[12] = super::STATIC_THREADS;
+        assert_eq!(dispatch(&per_vertex[0], TRIANGLES_ROOT.srvs, &mesh, &c, len), expected);
+        constants[0] = 0;
+        assert_eq!(to_u32s(dispatch(&per_vertex[0], TRIANGLES_ROOT.srvs, &bytes, &constants, 12)), [1, 0, 0]);
+        let (groups, step) = super::triangle_dispatch(c[0], true, true);
+        c[12] = step;
+        assert_eq!(dispatch_groups(&per_vertex[0], TRIANGLES_ROOT.srvs, &mesh, &c, len, groups), expected);
     }
 }
 #[cfg(test)]
 mod triangles_shader_tests {
     use super::*;
+
+    #[test]
+    fn vertex_copy_group_count_and_fallback() {
+        assert_eq!(triangle_dispatch(0, true, true), (1, 128));
+        assert_eq!(triangle_dispatch(42, true, true), (1, 128));
+        assert_eq!(triangle_dispatch(43, true, true), (2, 256));
+        assert_eq!(triangle_dispatch(87, true, true), (3, 384));
+        assert_eq!(triangle_dispatch(87, true, false), (1, 128));
+        assert_eq!(triangle_dispatch(87, false, true), (2, 128));
+        assert_eq!(triangle_dispatch(u32::MAX / 3, true, true), (MOST_GROUPS, MOST_GROUPS * 128));
+    }
+
+    #[test]
+    fn static_triangle_selection_requires_known_format_no_transform_and_u16() {
+        for (i, format) in STATIC_FORMATS.into_iter().enumerate() {
+            assert_eq!(static_variant(format, 2, 0), Some(i));
+            assert_eq!(static_variant(format, 2, 16), None);
+            assert_eq!(static_variant(format, 4, 0), None);
+            assert_eq!(static_variant(format, 0, 0), None);
+        }
+        assert_eq!(static_variant(DXGI_FORMAT_R16G16_FLOAT, 2, 0), None);
+    }
 
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {

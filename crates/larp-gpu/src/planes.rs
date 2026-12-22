@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 mod composite;
 pub(crate) use composite::Composite;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("fg_guard.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
@@ -76,7 +76,7 @@ float4 texel(Corner c) : SV_Target {
     return col;
 }
 Texture2D<float4> scene : register(t1);
-float4 composite(Corner c) : SV_Target {
+float4 read_hud(Corner c) {
     int3 at = int3(int2(c.at.xy), 0);
     // flags & 4: HUD was pre-sampled to exact output resolution (and PQ-converted in HDR10).
     float4 hud;
@@ -88,10 +88,26 @@ float4 composite(Corner c) : SV_Target {
     [branch] if ((flags & 2u) != 0u) {
         hud = sdr_ui_to_pq(hud);
     }
-    float4 background = scene.Load(at);
-    return hud + background * (1.0 - hud.a);
+    return hud;
 }
-"#;
+float4 composite(Corner c) : SV_Target {
+    float4 hud = read_hud(c);
+    return hud + scene.Load(int3(int2(c.at.xy), 0)) * (1.0 - hud.a);
+}
+// Both real colors are SDR UNORM, so no compression or non-finite
+// fallback is needed. Their order does not matter to guard_weight.
+Texture2D<float4> color_a : register(t2);
+Texture2D<float4> color_b : register(t3);
+float4 guarded_midpoint(Corner c) : SV_Target {
+    int3 at = int3(int2(c.at.xy), 0);
+    float4 mid = scene.Load(at);
+    float3 a = color_a.Load(at).rgb;
+    float3 b = color_b.Load(at).rgb;
+    mid.rgb = lerp(mid.rgb, (a + b) * 0.5, guard_weight(mid.rgb, a, b));
+    float4 hud = read_hud(c);
+    return hud + mid * (1.0 - hud.a);
+}
+"#);
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.

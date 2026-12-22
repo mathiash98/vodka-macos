@@ -66,6 +66,10 @@ const DRAWN_FILE: &str = "drawn-pipelines.txt";
 /// Subset of actual draws that blocked a frame for at least half a second.
 /// Used only to rank predictions. This list never establishes a cache hit.
 const HITCH_FILE: &str = "macos-hitch-pipelines.txt";
+// Creation order can be months older than the last hitch. Keep this small
+// recency hint independent of the append-only severe hitch history.
+const RECENT_FILE: &str = "macos-recent-depth-v1.txt";
+const RECENT_LIMIT: usize = 128;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -81,6 +85,30 @@ pub(crate) struct Record {
     /// The subobjects of a stream, each as its type, its length and its
     /// data; `None` for a description that is no stream.
     state: Option<Vec<u8>>,
+}
+
+// The title creates many shader pairs with byte-identical graphics state.
+// Share the immutable state (including its formatted key description), never
+// the shaders or the PSO. A small thread-local index avoids a creation lock
+// and weak references let unused states die with their last pipeline.
+#[derive(Default)]
+struct StreamStates(HashMap<Box<[u8]>, Weak<GraphicsState>>);
+
+impl StreamStates {
+    fn share(&mut self, bytes: &[u8], state: GraphicsState) -> Arc<GraphicsState> {
+        if bytes.len() > 1024 {
+            return Arc::new(state);
+        }
+        if let Some(prior) = self.0.get(bytes).and_then(Weak::upgrade) {
+            return prior;
+        }
+        if self.0.len() >= 128 {
+            self.0.clear();
+        }
+        let state = Arc::new(state);
+        self.0.insert(bytes.into(), Arc::downgrade(&state));
+        state
+    }
 }
 
 impl Record {
@@ -140,6 +168,20 @@ impl Record {
         state.extend_from_slice(&data);
     }
 
+    pub(super) fn finish_graphics(&self, graphics: GraphicsState) -> Arc<GraphicsState> {
+        static SHARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        thread_local! {
+            static STATES: std::cell::RefCell<StreamStates> = Default::default();
+        }
+        if let Some(bytes) = self.state.as_deref()
+            && *SHARE.get_or_init(|| larp_core::host::on_macos()
+                && std::env::var("LARP_MACOS_SHARE_STATES").as_deref() == Ok("1"))
+        {
+            return STATES.with(|states| states.borrow_mut().share(bytes, graphics));
+        }
+        Arc::new(graphics)
+    }
+
     fn body(&self) -> Vec<u8> {
         let mut body = vec![self.count];
         body.extend_from_slice(&self.shaders);
@@ -164,6 +206,7 @@ struct Noted {
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
     fresh_hitches: HashSet<String>,
+    recent_depth: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -227,6 +270,51 @@ pub(super) fn hitches() -> HashSet<String> {
     read_keys(&dir.join(HITCH_FILE))
 }
 
+/// Only called after a successful slow first use. Do no file work on
+/// the list translator, and collapse workers waiting on the same draw.
+pub(super) fn note_recent_depth(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let recent = &mut noted.get_or_insert_with(Noted::default).recent_depth;
+    if !recent.iter().any(|k| k == key) {
+        if recent.len() == RECENT_LIMIT {
+            recent.remove(0);
+        }
+        recent.push(key.to_owned());
+    }
+}
+
+fn recent_keys(path: &Path) -> io::Result<Vec<String>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take((RECENT_LIMIT * 33) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes.split(|b| *b == b'\n')
+        .filter(|s| s.len() == 32 && s.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(|s| std::str::from_utf8(s).expect("ASCII hex").to_owned())
+        .collect())
+}
+
+pub(super) fn recent_depth() -> Vec<String> {
+    super::blobs::dir().and_then(|dir| recent_keys(&dir.join(RECENT_FILE)).ok()).unwrap_or_default()
+}
+
+fn save_recent(path: &Path, pending: &[String]) -> io::Result<()> {
+    let previous = recent_keys(path)?;
+    let mut seen = HashSet::new();
+    let mut bytes = Vec::new();
+    for key in pending.iter().rev().chain(&previous).filter(|k| seen.insert(k.as_str())).take(RECENT_LIMIT) {
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.push(b'\n');
+    }
+    super::manifest::write_whole(path, &bytes)
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -239,6 +327,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
                 || !n.fresh_hitches.is_empty()
+                || !n.recent_depth.is_empty()
         })
 }
 
@@ -453,7 +542,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_hitches) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_hitches, recent_depth) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -462,10 +551,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
             std::mem::take(&mut noted.fresh_hitches),
+            std::mem::take(&mut noted.recent_depth),
         )
     };
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty()
-        && fresh_drawn.is_empty() && fresh_hitches.is_empty()
+        && fresh_drawn.is_empty() && fresh_hitches.is_empty() && recent_depth.is_empty()
     {
         return None;
     }
@@ -480,6 +570,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
             noted.fresh_hitches.extend(fresh_hitches.iter().cloned());
+            let mut retry = recent_depth.clone();
+            retry.append(&mut noted.recent_depth);
+            retry.drain(..retry.len().saturating_sub(RECENT_LIMIT));
+            noted.recent_depth = retry;
         }
     };
     if !new_shaders.is_empty() {
@@ -527,6 +621,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if !fresh_hitches.is_empty()
         && let Err(e) = append_hitches(&dir.join(HITCH_FILE), &fresh_hitches)
     {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return Some(Err(e));
+    }
+    if !recent_depth.is_empty() && let Err(e) = save_recent(&dir.join(RECENT_FILE), &recent_depth) {
         put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         return Some(Err(e));
     }
@@ -1198,6 +1296,34 @@ mod stream_tests {
     }
 
     #[test]
+    fn shared_stream_states_use_all_bytes_and_keep_shader_keys_separate() {
+        let mut states = StreamStates::default();
+        let mask = |bits: u32| subobject(9, &bits.to_le_bytes());
+        let make = |states: &mut StreamStates, bytes: &[u8]| {
+            states.share(bytes, Stream::decode(bytes).unwrap())
+        };
+        let a = make(&mut states, &mask(1));
+        let b = make(&mut states, &mask(1));
+        let c = make(&mut states, &mask(2));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(a.describe(), Stream::decode(&mask(1)).unwrap().describe());
+        assert_ne!(a.describe(), c.describe());
+        let key = |id: u64, g: &GraphicsState| record_key(&[("pixel", format!("{id:016x}"))], Some(g));
+        assert_ne!(key(1, &a), key(2, &b));
+        assert_ne!(key(1, &a), key(1, &c));
+        drop((a, b));
+        assert!(states.0[mask(1).as_slice()].upgrade().is_none());
+        for i in 0..300 {
+            let _ = make(&mut states, &mask(i));
+        }
+        assert!(states.0.len() <= 128);
+        let large = vec![0; 1025];
+        let _ = states.share(&large, GraphicsState::default());
+        assert!(!states.0.contains_key(large.as_slice()));
+    }
+
+    #[test]
     #[ignore = "run alone with LARP_WARP=1 and a private LARP_TEST_COMPUTE_CONTAINER"]
     fn warp_preparation_keeps_drawn_history_without_opening_hardware() {
         use crate::shader_cache as cache;
@@ -1488,6 +1614,22 @@ mod tests {
         append_keys(&path, std::slice::from_ref(&one))?;
         assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
         assert_eq!(read_keys(&path), HashSet::from([one, two]));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn recent_depth_prefers_repeat_stalls_and_bounds_invalid_hints() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-depth-{}-{nonce}", std::process::id()));
+        let ids: Vec<_> = (0..=RECENT_LIMIT).map(|i| format!("{i:032x}")).collect();
+        std::fs::write(&path, b"bad\n\xff\n")?;
+        assert!(recent_keys(&path)?.is_empty());
+        save_recent(&path, &ids[..RECENT_LIMIT])?;
+        save_recent(&path, &[ids[0].clone(), ids[RECENT_LIMIT].clone()])?;
+        let list = recent_keys(&path)?;
+        assert_eq!(list.len(), RECENT_LIMIT);
+        assert_eq!(&list[..2], &[ids[RECENT_LIMIT].clone(), ids[0].clone()]);
+        assert!(!list.contains(&ids[1]));
         std::fs::remove_file(path)
     }
 

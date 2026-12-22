@@ -528,18 +528,33 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// Try to order the shadow sources against the submission's earlier writes.
+/// On failure no barrier has been emitted and the legacy wait is still owed.
+pub(super) fn prepare_scoped(list: &ID3D12GraphicsCommandList, copies: &[Copy]) -> bool {
+    crate::barriers::before_readbacks(list, copies.iter().map(|c| &c.shadow.buffer))
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
+    if !prepare_scoped(list, copies) {
+        // SAFETY: the caller owns the open list. Preserve the global wait
+        // when a bounded set of enhanced buffer barriers is unavailable.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+    }
+    copy_ranges(list, copies);
+}
+
+/// Copy after the caller has recorded the source waits.
+pub(super) fn copy_ranges(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        if !crate::barriers::before_readbacks(list, copies.iter().map(|c| &c.shadow.buffer)) {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
