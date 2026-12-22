@@ -26,11 +26,9 @@ use super::{
 
 const SONY: u16 = 0x054C;
 
-/// Set while the pad's speaker plays (`haptics::padspeaker`): the DualSense
-/// output report then routes the right audio channel to the speaker and sets
-/// its volume (the values Linux uses without headphones).
-pub(super) static SPEAKER_ROUTE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+pub(super) mod speaker;
+
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
 const DONGLE: u16 = 0x0BA0;
@@ -1383,13 +1381,6 @@ fn encode_report(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
-            if SPEAKER_ROUTE.load(std::sync::atomic::Ordering::Relaxed) && r.len() > common + 37 {
-                r[common] |= 0x80 | 0x20; // audio control valid, speaker volume valid
-                r[common + 1] |= 0x80; // audio control 2 valid
-                r[common + 5] = 0x64; // speaker volume
-                r[common + 7] = 0x30; // right channel to the speaker, headphones muted
-                r[common + 37] = 0x02; // speaker preamp +6 dB
-            }
             if let Some([red, green, blue]) = lightbar
                 && r.len() > common + 46
             {
@@ -2199,7 +2190,7 @@ mod host {
         } else {
             false
         };
-        let mut sent_speaker = false;
+        let mut speaker = super::speaker::PadRoute::new(kind == Sony::DualSense);
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -2228,12 +2219,11 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            let speaker = kind == Sony::DualSense
-                && super::SPEAKER_ROUTE.load(std::sync::atomic::Ordering::Relaxed);
+            let route = speaker.pending();
             if (wanted != sent
                 || wanted_triggers != sent_triggers
                 || need_lightbar
-                || speaker != sent_speaker)
+                || route.is_some())
                 && reports.output > 0
                 && !wrote.is_null()
                 && retry.ready(Instant::now())
@@ -2245,7 +2235,7 @@ mod host {
                 if start {
                     let _ = write(handle, wrote, &super::rumble_start(bluetooth, reports.output));
                 }
-                let report = super::encode_report(
+                let mut report = super::encode_report(
                     kind,
                     bluetooth,
                     reports.output,
@@ -2254,11 +2244,19 @@ mod host {
                     lightbar,
                     enhanced,
                 );
-                if write(handle, wrote, &report) {
+                if let Some(on) = route {
+                    super::speaker::apply(&mut report, bluetooth, on);
+                }
+                let went = write(handle, wrote, &report);
+                if went {
+                    speaker.written(route);
+                } else {
+                    speaker.lost(route);
+                }
+                if went {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = lightbar;
-                    sent_speaker = speaker;
                     retry = OutputRetry::default();
                 } else if retry.failed(Instant::now()) && !RELEASING.load(Ordering::Acquire) {
                     tracing::info!(
@@ -2324,6 +2322,7 @@ mod host {
                 // pad may be gone without the read failing.
                 touchpad.reset();
                 set(None, Some(None));
+                speaker.lost(None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2398,6 +2397,24 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
+        // The pad's own audio route back, if it may still have the speaker's.
+        // Dropped first: the main mix has its sounds back whatever the write does.
+        let restore = speaker.needs_restore();
+        drop(speaker);
+        if restore && reports.output > 0 && !wrote.is_null() {
+            let mut report = super::encode_report(
+                kind,
+                bluetooth,
+                reports.output,
+                (0, 0),
+                Triggers::default(),
+                None,
+                enhanced,
+            );
+            super::speaker::apply(&mut report, bluetooth, false);
+            let restored = write(handle, wrote, &report);
+            tracing::info!(restored, "padspeaker: pad audio route restored");
+        }
         // Release adaptive triggers before closing the HID handle so resistance
         // does not stick until the pad is power-cycled (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);

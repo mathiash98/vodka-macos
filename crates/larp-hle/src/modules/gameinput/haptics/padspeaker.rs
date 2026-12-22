@@ -6,8 +6,11 @@
 //! from the groups that carry them on this build (`LARP_PADSPEAKER_GROUPS`,
 //! group indices, default `117..=124`: the mono voice groups the scanner,
 //! GPS and phone-call voices play through), in front of each group's output
-//! step, like `PadHaptics`. While a pad's speaker takes them they leave the
-//! main mix, as on the PS5 (`LARP_PADSPEAKER_MOVE=0` keeps them on both).
+//! step, like `PadHaptics`. They stay on the main mix too.
+//! `LARP_PADSPEAKER_MOVE=1` takes them off it, as on the PS5, but only while
+//! the pad is known to play them ([`moved`]): its reader sent it the speaker
+//! route, the report went out, and the player is feeding the endpoint. When
+//! any of that ends they fade back in over one mixer frame.
 //! Those groups run hot (peaks above 0 dBFS before
 //! the mix's gain), hence the default gain of -12 dB
 //! (`LARP_PADSPEAKER_GAIN_DB`) and a soft clip.
@@ -19,8 +22,8 @@
 //! It peaks some 18 dB under the voices, so it is raised by
 //! `LARP_PADSPEAKER_RING_DB` (default 18) while `PadHaptics` vibrates, as it
 //! does with every ring. The few other sounds put there directly stay low.
-//! While it rings, the ring leaves the main mix too (unless
-//! `LARP_PADSPEAKER_MOVE=0`): Bed's front pair keeps only its submixes'.
+//! With `LARP_PADSPEAKER_MOVE=1` the ring leaves the main mix the same way
+//! while it rings: Bed's front pair keeps only its submixes'.
 //!
 //! The group indices belong to one build of the title. The mixer hook already
 //! needs that build's code at its address; on top of that nothing is taken
@@ -39,8 +42,9 @@
 //! endpoint; on macOS over Bluetooth, dualsense-mac-bluetooth makes an
 //! endpoint of the same name and layout and carries it to the pad. While the
 //! speaker plays, the pad's output report routes its audio to the speaker
-//! ([`SPEAKER_ROUTE`](super::super::playstation::SPEAKER_ROUTE)).
+//! ([`speaker`](super::super::playstation::speaker)), and back after.
 
+use super::super::playstation::speaker;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -68,6 +72,14 @@ static MOVE: AtomicBool = AtomicBool::new(false);
 static GAIN: AtomicU32 = AtomicU32::new(0);
 /// When the speaker last carried sound.
 static LAST_SOUND: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the player last gave the endpoint speaker frames, and how long that
+/// holds: an endpoint that stopped taking them plays nothing.
+static LAST_FEED: Mutex<Option<Instant>> = Mutex::new(None);
+const FEED_HOLD: Duration = Duration::from_millis(250);
+/// The main mix's gain each voice slot's, and the ring's, last frame ended on,
+/// as f32 bits.
+static SLOT_MAIN: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(1f32.to_bits()) }; MAX_SLOTS];
+static RING_MAIN: AtomicU32 = AtomicU32::new(1f32.to_bits());
 /// Group index -> ring slot + 1 (0: not taken).
 static SLOT_OF: [AtomicU8; MAX_GROUPS] = [const { AtomicU8::new(0) }; MAX_GROUPS];
 static RINGS: Mutex<Vec<VecDeque<f32>>> = Mutex::new(Vec::new());
@@ -223,7 +235,7 @@ pub(super) fn init() {
     );
     *rings() = vec![VecDeque::with_capacity(BACKLOG + 256); slots + 1];
     MOVE.store(
-        flag("LARP_PADSPEAKER_MOVE") != Some(false),
+        flag("LARP_PADSPEAKER_MOVE") == Some(true),
         Ordering::Relaxed,
     );
     let gain_db = std::env::var("LARP_PADSPEAKER_GAIN_DB")
@@ -326,46 +338,43 @@ fn push(ring_index: usize, mono: &[f32]) {
     }
 }
 
-/// Zeroes the group's buffers.
+/// The pad is known to play its sounds, so the main mix may drop them.
+fn moved() -> bool {
+    MOVE.load(Ordering::Relaxed) && speaker::confirmed() && seen_within(&LAST_FEED, FEED_HOLD)
+}
+
+/// Slides the main mix's share of the group's first `channels` channels from
+/// the gain in `last` to nothing (`off`) or all of it, over the frame. `keep`
+/// is what stays whatever the gain: a channel's samples, or none.
 ///
 /// # Safety
 /// `group` is a live group during its output step.
-unsafe fn silence(group: usize) {
+unsafe fn fade(
+    group: usize,
+    channels: usize,
+    last: &AtomicU32,
+    off: bool,
+    keep: impl Fn(usize, usize) -> f32,
+) {
+    let to = if off { 0.0 } else { 1.0 };
+    let from = f32::from_bits(last.swap(f32::to_bits(to), Ordering::Relaxed));
+    if from == 1.0 && to == 1.0 {
+        return;
+    }
     // SAFETY: as `mono_of`.
     unsafe {
-        let channels =
-            std::ptr::read_volatile((group + super::GROUP_CHANNELS) as *const u32) as usize;
+        let has = std::ptr::read_volatile((group + super::GROUP_CHANNELS) as *const u32) as usize;
         let buffers = (group + super::GROUP_BUFFERS) as *const *mut f32;
-        for c in 0..channels.min(16) {
+        for c in 0..has.min(channels) {
             let b = *buffers.add(c);
-            if !b.is_null() {
-                std::slice::from_raw_parts_mut(b, super::FRAME).fill(0.0);
-            }
-        }
-    }
-}
-
-/// Sets Bed Channels' front pair to its submixes' alone, taking what was put
-/// there directly (the ring) off the main mix.
-///
-/// # Safety
-/// `group` is group 0 during its output step.
-unsafe fn keep_submixes(group: usize) {
-    let front = SUBMIX_FRONT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: as `channel_of`.
-    unsafe {
-        let channels =
-            std::ptr::read_volatile((group + super::GROUP_CHANNELS) as *const u32) as usize;
-        for c in 0..channels.min(2) {
-            let b = *((group + super::GROUP_BUFFERS) as *const *mut f32).add(c);
             if b.is_null() {
                 continue;
             }
             let out = std::slice::from_raw_parts_mut(b, super::FRAME);
             for (i, o) in out.iter_mut().enumerate() {
-                *o = front.iter().map(|f| f[c][i]).sum();
+                let gain = from + (to - from) * (i + 1) as f32 / super::FRAME as f32;
+                let kept = keep(c, i);
+                *o = kept + (*o - kept) * gain;
             }
         }
     }
@@ -410,9 +419,13 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         {
             raise_ring(&mut ring);
             push(RING_SLOT.load(Ordering::Relaxed), &ring);
-            if MOVE.load(Ordering::Relaxed) && seen_within(&VIBRATION_SEEN, VIBRATION_HOLD) {
-                keep_submixes(group);
-            }
+            let off = moved() && seen_within(&VIBRATION_SEEN, VIBRATION_HOLD);
+            let front = SUBMIX_FRONT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fade(group, 2, &RING_MAIN, off, |c, i| {
+                front.iter().map(|f| f[c][i]).sum()
+            });
         }
         if group == haptics_at {
             if (0..2).any(|c| {
@@ -460,9 +473,8 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
             }
         }
         push(slot - 1, &mono);
-        if MOVE.load(Ordering::Relaxed) {
-            silence(group);
-        }
+        let last = &SLOT_MAIN[(slot - 1).min(MAX_SLOTS - 1)];
+        fade(group, 16, last, moved(), |_, _| 0.0);
     }
 }
 
@@ -477,6 +489,13 @@ pub(super) fn connected(on: bool) {
         *LAST_SOUND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *LAST_FEED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // Nothing is taken from here on, so the main mix is whole again.
+        for last in SLOT_MAIN.iter().chain([&RING_MAIN]) {
+            last.store(1f32.to_bits(), Ordering::Relaxed);
+        }
         route(false);
     }
 }
@@ -514,6 +533,11 @@ pub(super) fn mix_into(out: &mut [f32], channels: usize, frames: usize) {
             o[1] = (o[1] + s).clamp(-1.0, 1.0);
         }
     }
+    if frames > 0 {
+        *LAST_FEED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
     if loud {
         *LAST_SOUND
             .lock()
@@ -528,9 +552,8 @@ pub(super) fn update_route() {
 }
 
 fn route(on: bool) {
-    let was = super::super::playstation::SPEAKER_ROUTE.swap(on, Ordering::Relaxed);
-    if was != on {
-        tracing::info!(on, "padspeaker: pad audio routed to its speaker");
+    if speaker::want(on) {
+        tracing::info!(on, "padspeaker: speaker route asked of the pad");
     }
 }
 
@@ -673,7 +696,7 @@ mod tests {
             m.set(g, 0.25, 0.25);
         }
 
-        // No pad: nothing is taken, and MOVE leaves the voice on the main mix.
+        // No pad: nothing is taken, and the voice stays on the main mix.
         for g in 0..TITLE_GROUPS {
             m.step(g);
         }
@@ -697,9 +720,16 @@ mod tests {
         }
         assert!(taken().is_empty());
 
-        // The voice goes to its ring and, with MOVE, off the main mix.
+        // The voice goes to its ring and, the pad playing it, off the main mix.
+        speaker::want(true);
+        let mut pad = speaker::PadRoute::new(true);
+        pad.written(pad.pending());
+        fed();
         m.step(120);
         assert_eq!(*rings()[0].make_contiguous(), [0.25; super::super::FRAME]);
+        assert!(m.buffers[240].windows(2).all(|w| w[1] < w[0]));
+        m.set(120, 0.25, 0.25);
+        m.step(120);
         assert_eq!(m.buffers[240], [0.0; super::super::FRAME]);
         taken();
 
@@ -721,19 +751,20 @@ mod tests {
 
         // The phone vibrates with its ring: the ring slides up, then holds,
         // and leaves the main mix (Bed keeps SFX Mix and Speech).
+        fed();
         m.step(0);
         let ring = taken();
         assert!(ring[0] < 0.31 && (ring[255] - 0.6).abs() < 1e-5, "{ring:?}");
         assert!(ring.windows(2).all(|w| w[1] - w[0] < 0.01));
+        m.set(0, 0.7, 0.5);
+        m.step(0);
+        assert!(taken().iter().all(|s| (s - 0.6).abs() < 1e-5));
         assert!(
             m.buffers[0..2]
                 .iter()
                 .flatten()
                 .all(|s| (s - 0.3).abs() < 1e-6)
         );
-        m.set(0, 0.7, 0.5);
-        m.step(0);
-        assert!(taken().iter().all(|s| (s - 0.6).abs() < 1e-5));
         // A running engine is no ring, so it comes back down.
         std::thread::sleep(VIBRATION_HOLD);
         m.set(126, 0.035, 0.035);
@@ -741,9 +772,10 @@ mod tests {
         m.set(0, 0.7, 0.5);
         m.step(0);
         assert!((taken()[255] - 0.3).abs() < 1e-5);
-        // Not ringing: what was put in Bed stays on the main mix.
-        assert_eq!(m.buffers[0][0], 0.7);
+        // Not ringing: what was put in Bed is back on the main mix.
+        m.set(0, 0.7, 0.5);
         m.step(0);
+        assert_eq!(m.buffers[0][0], 0.7);
         assert!(taken().iter().all(|s| (s - 0.3).abs() < 1e-5));
 
         // While the scanner plays, the voice is softened.
@@ -753,10 +785,154 @@ mod tests {
         assert!(taken().iter().all(|s| (s - 0.125).abs() < 1e-6));
     }
 
+    fn fed() {
+        *LAST_FEED.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// The call of vodka-macos#15: voice group 120, one frame at a time, as
+    /// the title mixes it. Returns the main mix's level at the frame's end.
+    fn call(m: &mut Mixer) -> f32 {
+        m.set(120, 0.25, 0.25);
+        m.step(120);
+        // The player hands the frame to the endpoint and asks for the route.
+        let mut out = vec![0.0; 4 * super::super::FRAME];
+        mix_into(&mut out, 4, super::super::FRAME);
+        assert!(out[0] > 0.0, "the pad gets the call throughout");
+        update_route();
+        m.buffers[240][super::super::FRAME - 1]
+    }
+
+    fn call_setup(moves: bool) -> Mixer {
+        SLOT_OF[120].store(1, Ordering::Relaxed);
+        MOVE.store(moves, Ordering::Relaxed);
+        GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+        *rings() = vec![VecDeque::new(); 2];
+        ENABLED.store(true, Ordering::Relaxed);
+        connected(true);
+        Mixer::new()
+    }
+
+    #[test]
+    fn a_call_stays_on_the_main_mix_until_the_pad_took_the_route() {
+        if !isolated("LARP_TEST_PADSPEAKER_CALL") {
+            return;
+        }
+        let mut m = call_setup(true);
+        let mut pad = speaker::PadRoute::new(true);
+        // The endpoint is open and fed, the route asked for but not sent.
+        assert_eq!((call(&mut m), call(&mut m)), (0.25, 0.25));
+        assert_eq!(pad.pending(), Some(true));
+        // The report fails: still audible, and to be sent again.
+        pad.lost(Some(true));
+        assert_eq!((call(&mut m), pad.pending()), (0.25, Some(true)));
+        // It goes out: the call moves to the pad.
+        pad.written(Some(true));
+        assert_eq!((call(&mut m), call(&mut m)), (0.0, 0.0));
+
+        // A later report fails mid-call: back, sliding in, then full level.
+        pad.lost(None);
+        assert_eq!(call(&mut m), 0.25);
+        assert!(m.buffers[240][0] < 0.01);
+        call(&mut m);
+        assert_eq!(m.buffers[240], [0.25; super::super::FRAME]);
+        pad.written(pad.pending());
+        assert_eq!(call(&mut m), 0.0);
+
+        // The pad disconnects mid-call, before the endpoint closes.
+        assert!(pad.needs_restore());
+        drop(pad);
+        assert_eq!(call(&mut m), 0.25);
+        // Back, and then the endpoint closes under it.
+        let mut pad = speaker::PadRoute::new(true);
+        pad.written(pad.pending());
+        assert_eq!(call(&mut m), 0.0);
+        connected(false);
+        m.set(120, 0.25, 0.25);
+        m.step(120);
+        assert_eq!(m.buffers[240], [0.25; super::super::FRAME]);
+
+        // Reopened, but the endpoint stops taking frames: audible again.
+        connected(true);
+        call(&mut m);
+        pad.written(pad.pending());
+        assert_eq!(call(&mut m), 0.0);
+        std::thread::sleep(FEED_HOLD);
+        m.set(120, 0.25, 0.25);
+        m.step(120);
+        assert_eq!(m.buffers[240][super::super::FRAME - 1], 0.25);
+
+        // A second pad that has not taken the route: the endpoint may be its.
+        let second = speaker::PadRoute::new(true);
+        assert_eq!(call(&mut m), 0.25);
+        drop(second);
+        assert_eq!(call(&mut m), 0.0);
+        // Another kind of pad has no say.
+        let _other = speaker::PadRoute::new(false);
+        assert_eq!(call(&mut m), 0.0);
+    }
+
+    #[test]
+    fn mirrors_unless_asked_to_move() {
+        if !isolated("LARP_TEST_PADSPEAKER_MIRROR") {
+            return;
+        }
+        let mut m = call_setup(false);
+        let mut pad = speaker::PadRoute::new(true);
+        call(&mut m);
+        pad.written(pad.pending());
+        assert!(speaker::confirmed());
+        call(&mut m);
+        assert_eq!(m.buffers[240], [0.25; super::super::FRAME]);
+    }
+
+    #[test]
+    fn the_pads_own_route_comes_back() {
+        use super::super::super::playstation::{Sony, Triggers, rumble_report_with_lightbar};
+        if !isolated("LARP_TEST_PADSPEAKER_RESTORE") {
+            return;
+        }
+        let mut pad = speaker::PadRoute::new(true);
+        // Never routed from here: left alone.
+        assert_eq!((pad.pending(), pad.needs_restore()), (None, false));
+        speaker::want(true);
+        pad.written(pad.pending());
+        // Idle: the next report has to say so; leaving the flags out would
+        // keep the pad on its speaker.
+        speaker::want(false);
+        assert!(!speaker::confirmed());
+        assert_eq!(pad.pending(), Some(false));
+        pad.lost(Some(false));
+        assert_eq!((pad.pending(), pad.needs_restore()), (Some(false), true));
+        pad.written(Some(false));
+        assert_eq!((pad.pending(), pad.needs_restore()), (None, false));
+        // A route whose report timed out may have arrived.
+        speaker::want(true);
+        pad.lost(Some(true));
+        speaker::want(false);
+        assert_eq!(pad.pending(), Some(false));
+
+        for (bluetooth, at) in [(true, 3), (false, 1)] {
+            let quiet = rumble_report_with_lightbar(
+                Sony::DualSense,
+                bluetooth,
+                48,
+                0,
+                0,
+                Triggers::default(),
+                None,
+            );
+            let mut report = quiet.clone();
+            speaker::apply(&mut report, bluetooth, false);
+            assert_eq!(report[at], quiet[at] | 0x80);
+            assert_eq!(report[at + 1], quiet[at + 1] | 0x80);
+            assert_eq!((report[at + 7], report[at + 37]), (0, 0));
+        }
+    }
+
     #[test]
     fn plays_on_the_front_pair_and_routes_while_it_sounds() {
         use super::super::super::playstation::{
-            SPEAKER_ROUTE, Sony, Triggers, crc32, rumble_report_with_lightbar,
+            Sony, Triggers, crc32, rumble_report_with_lightbar,
         };
         if !isolated("LARP_TEST_PADSPEAKER_MIX") {
             return;
@@ -771,27 +947,38 @@ mod tests {
         let mut out = [0.0, 0.0, 0.3, -0.3].repeat(4);
         mix_into(&mut out, 4, 4);
         let (a, b) = (0.75f32.tanh(), 0.5f32.tanh());
-        assert_eq!(out[..8], [a, a, 0.3, -0.3, a, a, 0.3, -0.3]);
-        assert_eq!(out[8..], [b, b, 0.3, -0.3, 0.0, 0.0, 0.3, -0.3]);
+        let want = [
+            [a, a, 0.3, -0.3],
+            [a, a, 0.3, -0.3],
+            [b, b, 0.3, -0.3],
+            [0.0, 0.0, 0.3, -0.3],
+        ];
+        // The compiler's tanh and the runtime's differ in the last bit.
+        assert!(
+            out.iter()
+                .zip(want.as_flattened())
+                .all(|(o, w)| (o - w).abs() < 1e-6),
+            "{out:?}"
+        );
         assert_eq!(waiting(), 0);
         update_route();
-        assert!(SPEAKER_ROUTE.load(Ordering::Relaxed));
+        let mut pad = speaker::PadRoute::new(true);
+        assert_eq!(pad.pending(), Some(true));
+        pad.written(Some(true));
         // The pad's ordinary report now sends its audio to the speaker, on
         // Bluetooth (checksum included) and on USB alike.
         for (bluetooth, at) in [(true, 3), (false, 1)] {
-            let report = |route: bool| {
-                SPEAKER_ROUTE.store(route, Ordering::Relaxed);
-                rumble_report_with_lightbar(
-                    Sony::DualSense,
-                    bluetooth,
-                    48,
-                    0,
-                    0,
-                    Triggers::default(),
-                    None,
-                )
-            };
-            let (quiet, routed) = (report(false), report(true));
+            let quiet = rumble_report_with_lightbar(
+                Sony::DualSense,
+                bluetooth,
+                48,
+                0,
+                0,
+                Triggers::default(),
+                None,
+            );
+            let mut routed = quiet.clone();
+            speaker::apply(&mut routed, bluetooth, true);
             assert_eq!(routed[at], quiet[at] | 0xa0);
             assert_eq!(routed[at + 1], quiet[at + 1] | 0x80);
             assert_eq!(
@@ -810,7 +997,7 @@ mod tests {
         rings()[0].extend([0.5; 8]);
         connected(false);
         assert_eq!(waiting(), 0);
-        assert!(!SPEAKER_ROUTE.load(Ordering::Relaxed));
+        assert_eq!(pad.pending(), Some(false));
         // Closed, nothing is taken from the mixer either.
         assert!(!CONNECTED.load(Ordering::Relaxed));
     }
