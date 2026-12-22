@@ -90,6 +90,8 @@ scene with `LARP_AUDIO_TIMING=1 ./start-macos.sh --play` and then add
 disable the x86 SIMD kernels. Those kernels are already absent on ARM64EC.
 Report whether music, dialogue and effects are all affected. Timing counters
 can identify late blocks but cannot prove that the decoded samples are correct.
+On CrossArch include the `vodkaaudio:` lines too, and the sample rate that
+Audio MIDI Setup shows for the output device.
 
 #### Photo Mode and graphics options
 
@@ -237,8 +239,20 @@ It leaves microphones, exclusive streams and other explicitly selected
 outputs alone. A failed handoff keeps the old output active and retries.
 Look for `vodkaaudio: switched render device` in the game log.
 
+The driver wakes the game from the device's own playback position and keeps
+20 ms of audio in reserve. Wine's timer keeps none, so each late write left a
+short gap on devices that take less than 10 ms at a time, such as the Mac
+speakers at 88.2 kHz. When the game is later than the reserve allows, the gap
+fades out and in and the reserve grows by 5 ms, up to 40 ms. The game log
+then says `vodkaaudio: output ran dry` with the number of gaps and the longest
+one, at most every ten seconds. Without that line the driver never ran out of
+audio, except perhaps in the last ten seconds. It says nothing about silence
+that the game itself sent.
+
 If the device or driver fails the startup check, the launcher warns and
-uses standard Wine audio. Use `LARP_MACOS_AUDIO_FOLLOW_DEFAULT=0` for a
+uses standard Wine audio. It does the same after an update that changes the
+driver, until you run `./start-macos.sh --setup-audio` again. Use
+`LARP_MACOS_AUDIO_FOLLOW_DEFAULT=0` for a
 single launch with the standard driver, or `=1` to require the private
 driver and stop on a failed check. Run `python3 tools/macos/audio_follow.py --probe`
 to check the installation without starting the game.
@@ -930,6 +944,7 @@ identify the cause of a stutter.
   without peak measurements show `n/a`. Pass and
   rest times are maxima in microseconds. The decoder requests a 2 ms rest.
 - These counters cannot confirm an output underrun in Wine or Core Audio.
+  With the CrossArch audio driver, look for `vodkaaudio: output ran dry`.
   `LARP_AUDIO_BUFFER_MS` only controls XMA decode-ahead. Leave it unchanged
   for this comparison. Both test options are off by default.
 
