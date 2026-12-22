@@ -11,21 +11,29 @@ use super::fit::Fit;
 
 const SOURCE: &str = r#"
 Texture2D<float4> panel : register(t0);
+SamplerState point_panel : register(s0);
 cbuffer Params : register(b0) {
     int2 origin;
     float paper_white_nits;
     uint linear_output;
 };
-float4 corner(uint i : SV_VertexID) : SV_Position {
-    return float4((i & 1) * 4.0 - 1.0, 1.0 - (i >> 1) * 4.0, 0.0, 1.0);
+struct Corner {
+    float4 at : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    return c;
 }
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float4 texel(float4 at : SV_Position) : SV_Target {
-    float4 col = panel.Load(int3(int2(at.xy) - origin, 0));
+float4 texel(Corner c) : SV_Target {
+    float4 col = panel.SampleLevel(point_panel, c.uv, 0);
     // Convert straight display RGB, then premultiply in the target's space.
     float3 straight = saturate(col.rgb / max(col.a, 1e-4));
     if (paper_white_nits > 0.0) {
@@ -107,12 +115,26 @@ impl Pass {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
         ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: 0.0,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
             pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
             ..Default::default()
         };
-        // SAFETY: the description points at the live parameters and range.
+        // SAFETY: the description points at the live parameters, range and sampler.
         // The blob's bytes are used before it is dropped; plain
         // heap creation and queries.
         unsafe {
@@ -147,7 +169,15 @@ impl Pass {
         unsafe {
             let mut cpu = self.views.GetCPUDescriptorHandleForHeapStart();
             cpu.ptr += (slot * self.step) as usize;
-            device.CreateShaderResourceView(texture, None, cpu);
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(texture, Some(&desc), cpu);
             crate::shows::wrote(cpu, Some(texture), "as an overlay panel");
         }
         Some(View { pass: self, slot })
