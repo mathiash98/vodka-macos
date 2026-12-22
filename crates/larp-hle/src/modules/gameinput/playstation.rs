@@ -25,6 +25,10 @@ use super::{
 };
 
 const SONY: u16 = 0x054C;
+
+#[cfg(windows)]
+pub(super) mod speaker;
+
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
 const DONGLE: u16 = 0x0BA0;
@@ -1246,7 +1250,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -2186,6 +2190,7 @@ mod host {
         } else {
             false
         };
+        let mut speaker = super::speaker::PadRoute::new(kind == Sony::DualSense);
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -2214,7 +2219,11 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let route = speaker.pending();
+            if (wanted != sent
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || route.is_some())
                 && reports.output > 0
                 && !wrote.is_null()
                 && retry.ready(Instant::now())
@@ -2226,7 +2235,7 @@ mod host {
                 if start {
                     let _ = write(handle, wrote, &super::rumble_start(bluetooth, reports.output));
                 }
-                let report = super::encode_report(
+                let mut report = super::encode_report(
                     kind,
                     bluetooth,
                     reports.output,
@@ -2235,7 +2244,16 @@ mod host {
                     lightbar,
                     enhanced,
                 );
-                if write(handle, wrote, &report) {
+                if let Some(on) = route {
+                    super::speaker::apply(&mut report, bluetooth, on);
+                }
+                let went = write(handle, wrote, &report);
+                if went {
+                    speaker.written(route);
+                } else {
+                    speaker.lost(route);
+                }
+                if went {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = lightbar;
@@ -2304,6 +2322,7 @@ mod host {
                 // pad may be gone without the read failing.
                 touchpad.reset();
                 set(None, Some(None));
+                speaker.lost(None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2378,6 +2397,24 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
+        // The pad's own audio route back, if it may still have the speaker's.
+        // Dropped first: the main mix has its sounds back whatever the write does.
+        let restore = speaker.needs_restore();
+        drop(speaker);
+        if restore && reports.output > 0 && !wrote.is_null() {
+            let mut report = super::encode_report(
+                kind,
+                bluetooth,
+                reports.output,
+                (0, 0),
+                Triggers::default(),
+                None,
+                enhanced,
+            );
+            super::speaker::apply(&mut report, bluetooth, false);
+            let restored = write(handle, wrote, &report);
+            tracing::info!(restored, "padspeaker: pad audio route restored");
+        }
         // Release adaptive triggers before closing the HID handle so resistance
         // does not stick until the pad is power-cycled (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);

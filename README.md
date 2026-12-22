@@ -645,6 +645,8 @@ With multiple controllers connected, Auto checks for duplicate input from remapp
 
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
 
+A DualSense on a USB cable plays the PS5 version's haptics on its actuators and the police scanner, GPS and phone calls on its speaker, through the controller's own audio device. On a Mac the same works over Bluetooth with [dualsense-mac-bluetooth](https://github.com/TxCsOffc/dualsense-mac-bluetooth), which gives the pad an audio device of the same name and layout. The sounds stay on the main mix too. `LARP_PADSPEAKER_MOVE=1` takes them off it, as on the PS5, once the pad has accepted the speaker route, and puts them back when it disconnects. `LARP_PADSPEAKER=0` turns the speaker off.
+
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
 
 ### GUI launcher

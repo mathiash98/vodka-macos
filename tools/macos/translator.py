@@ -447,7 +447,7 @@ def main(argv=None):
         # Forward play controls to both prewarm and the title. Keep probes
         # and paired comparisons isolated from these overrides.
         for key, value in os.environ.items():
-            if key.startswith("LARP_DS_") or key in (
+            if key.startswith(("LARP_DS_", "LARP_PADSPEAKER")) or key in (
                 "LARP_EXIT_GAME", "LARP_STREAMED_DISCARD", "LARP_RGB32_RAW", "VODKA_KEEP_AWAKE",
                 "LARP_AUDIO_TIMING", "LARP_MACOS_STEREO", "LARP_PIPELINE_WORKERS",
                 "LARP_PHOTO_DIR", "LARP_ANISOTROPY", "LARP_BARRIER_PRUNE", "LARP_RAIN_FIX",
