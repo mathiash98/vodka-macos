@@ -1,4 +1,5 @@
 """Exercise the comparison launcher without Wine, game data or a GPU."""
+from contextlib import ExitStack
 from pathlib import Path
 import json
 import os
@@ -118,9 +119,11 @@ class Comparison(unittest.TestCase):
                 patch.object(t.setup, "gptk_path", return_value=self.lib), \
                 patch.object(t.setup, "digest", return_value="digest"), \
                 patch.object(t.setup, "compiler", return_value=self.root/"fxc"), \
-                patch.object(t, "validate", return_value="4.0b4"), \
-                patch.object(t, "probe", return_value="passed") as probe, \
-                patch.object(t.subprocess, "run") as run:
+                ExitStack() as runtime:
+            # Keep the deeper benchmark cases within Python's static block limit.
+            runtime.enter_context(patch.object(t, "validate", return_value="4.0b4"))
+            probe = runtime.enter_context(patch.object(t, "probe", return_value="passed"))
+            run = runtime.enter_context(patch.object(t.subprocess, "run"))
             overrides = dict(
                 LARP_AUDIO_TIMING="1", LARP_MACOS_STEREO="1", LARP_PIPELINE_WORKERS="6",
                 LARP_MACOS_FAST_WAIT="spin", LARP_MACOS_STREAMING="1", LARP_BARRIER_PRUNE="1",
