@@ -421,6 +421,12 @@ class Comparison(unittest.TestCase):
                             self.assertEqual(preset["LARP_FRAME_RATE"], "0")
                             self.assertEqual(preset["LARP_FRAME_GENERATION"], "off")
                             self.assertNotIn("LARP_VSYNC", preset)
+                    for wires, sent in (("smooth", "smooth"), ("4", None)):
+                        with patch.dict(os.environ, LARP_MACOS_WIRES=wires, LARP_MACOS_WIRE_TUNE="1,120,0.25"):
+                            t.main(bench)
+                        env = run.call_args.kwargs["env"]
+                        self.assertEqual(env.get("LARP_MACOS_WIRES"), sent)
+                        self.assertEqual(env.get("LARP_MACOS_WIRE_TUNE"), sent and "1,120,0.25")
                     t.main([*bench, "--framegen", "--no-vsync"])
                     self.assertNotIn("--card-budget", run.call_args.args[0])
                     self.assertNotIn("LARP_KEPT_MIPS_MB", run.call_args.kwargs["env"])

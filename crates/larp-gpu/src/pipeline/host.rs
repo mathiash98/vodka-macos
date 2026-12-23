@@ -47,6 +47,33 @@ pub(crate) struct GraphicsState {
     described: OnceLock<Box<str>>,
 }
 
+/// `PS_CompositeIndirectDrawBlend`: the title's depth of field over its picture.
+const DOF_COMPOSITE: &str = "456f02b52910aabc";
+
+impl GraphicsState {
+    /// Conservatively rasterized, depth-tested, opaque G-buffer geometry:
+    /// the power lines. Leaving their draw out loses no blending and no
+    /// stencil count.
+    fn scene_wire(&self) -> bool {
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let repeats = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|op| {
+                [D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_ZERO, D3D12_STENCIL_OP_REPLACE].contains(op)
+            })
+        };
+        let blends = |i: usize| {
+            let target = &self.blend.RenderTarget[if self.blend.IndependentBlendEnable.as_bool() { i } else { 0 }];
+            target.BlendEnable.as_bool() || target.LogicOpEnable.as_bool()
+        };
+        self.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            && count >= 3
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && (!self.depth.StencilEnable.as_bool() || repeats(&self.depth.FrontFace) && repeats(&self.depth.BackFace))
+            && !(0..count).any(blends)
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -1146,6 +1173,13 @@ pub(crate) struct BuiltPipeline {
     /// none: its draws are repeated at sub-pixel viewport offsets
     /// (`crate::draw::State::conservative_repeat`).
     pub(crate) conservative: bool,
+    /// Opaque scene geometry the title rasterizes conservatively and the host
+    /// cannot, with no pixel stage, into the wires' depth (`crate::wires`),
+    /// under the same root signature.
+    pub(crate) wire_depth: Option<ID3D12PipelineState>,
+    /// The title's depth of field composite, whose focus the wires follow
+    /// (`crate::wires::focus`).
+    pub(crate) focuses: bool,
 }
 
 impl BuiltPipeline {
@@ -2322,6 +2356,8 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 conservative: false,
+                wire_depth: None,
+                focuses: false,
             });
         }
         let Some(g) = g else {
@@ -2354,6 +2390,13 @@ impl HostPipeline {
             && !host.conservative_raster();
         if conservative {
             crate::draw::note_conservative_pipeline();
+        }
+        let wire = crate::wires::on()
+            && g.scene_wire()
+            && find("pixel").is_some()
+            && !host.conservative_raster();
+        if wire {
+            crate::draw::note_wire_pipeline(&format!("{shaders:?}"));
         }
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
@@ -2437,6 +2480,15 @@ impl HostPipeline {
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            let wire_depth = (wire && !quad)
+                .then(|| {
+                    let samples = crate::wires::samples(&host.device);
+                    let blob = super::blobs::name("mesh wire depth", &root_blob, &[submitted], &format!("{samples} samples"));
+                    wire_pipeline(&host.device, &root, submitted, &g.rasterizer, samples, &blob)
+                        .map_err(|error| tracing::warn!(%error, ?shaders, "scene wires: no depth pipeline"))
+                        .ok()
+                })
+                .flatten();
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -2461,6 +2513,8 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 conservative,
+                wire_depth,
+                focuses: false,
             });
         }
 
@@ -2626,6 +2680,10 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             conservative,
+            wire_depth: None,
+            focuses: crate::wires::on()
+                && !crate::shader_cache::postfx_asked().dof
+                && shaders.iter().any(|s| s.hash.starts_with(DOF_COMPOSITE)),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2791,6 +2849,53 @@ fn graphics_depth_bounds_pipeline(
         };
         stream_pipeline(device, &mut stream, name, "graphics")
     }
+}
+
+/// The mesh program `ms` with no pixel stage into the wires' multisampled,
+/// reversed depth (`crate::wires`).
+fn wire_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: &[u8],
+    raster: &D3D12_RASTERIZER_DESC,
+    samples: u32,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    let code = D3D12_SHADER_BYTECODE { pShaderBytecode: ms.as_ptr().cast(), BytecodeLength: ms.len() };
+    let raster = D3D12_RASTERIZER_DESC {
+        ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+        MultisampleEnable: true.into(),
+        ..*raster
+    };
+    let depth = D3D12_DEPTH_STENCIL_DESC {
+        DepthEnable: true.into(),
+        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+        DepthFunc: D3D12_COMPARISON_FUNC_GREATER,
+        ..Default::default()
+    };
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, crate::wires::DEPTH),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: samples, Quality: 0 }),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        ),
+    };
+    stream_pipeline(device, &mut stream, name, "mesh")
 }
 
 /// A mesh pipeline from the title's graphics state: the pipeline-state
@@ -4025,6 +4130,41 @@ pub(super) mod tests {
         custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn only_opaque_conservative_scene_geometry_counts_as_a_wire() {
+        let wire = || {
+            let mut g = GraphicsState::default();
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            g.targets.NumRenderTargets = 4;
+            g.depth_format = DXGI_FORMAT_D32_FLOAT;
+            g.depth.DepthEnable = true.into();
+            g
+        };
+        assert!(wire().scene_wire());
+        let refused: [fn(&mut GraphicsState); 6] = [
+            |g| g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            |g| g.targets.NumRenderTargets = 2,
+            |g| g.depth_format = DXGI_FORMAT_UNKNOWN,
+            |g| g.depth.DepthEnable = false.into(),
+            |g| g.blend.RenderTarget[0].BlendEnable = true.into(),
+            |g| {
+                g.depth.StencilEnable = true.into();
+                g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_INCR;
+            },
+        ];
+        for (at, change) in refused.iter().enumerate() {
+            let mut g = wire();
+            change(&mut g);
+            assert!(!g.scene_wire(), "case {at}");
+        }
+        // Without independent blending, only the first target's setting counts.
+        let mut g = wire();
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        assert!(g.scene_wire());
+        g.blend.IndependentBlendEnable = true.into();
+        assert!(!g.scene_wire());
     }
 
     #[test]

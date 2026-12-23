@@ -161,6 +161,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod wires;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

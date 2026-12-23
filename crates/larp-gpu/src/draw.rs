@@ -5633,6 +5633,12 @@ pub(crate) fn conservative_offsets() -> &'static [(f32, f32)] {
     })
 }
 
+/// Says a wire's pipeline was made, so its draws are looked for ([`State::smooth_wire`]).
+pub(crate) fn note_wire_pipeline(name: &str) {
+    CONSERVATIVE_SEEN.store(true, Ordering::Relaxed);
+    tracing::info!(pipeline = name, "scene wires: drawn at output resolution (LARP_MACOS_WIRES=smooth)");
+}
+
 /// The `n` by `n` grid of offsets over [-0.5, 0.5] in both axes, without
 /// the origin (the draw itself).
 fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
@@ -11471,9 +11477,14 @@ impl State {
             list.note_gpu_work();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             let emit = || unsafe { list.list7.DispatchMesh(x, 1, 1) };
-            emit();
-            if self.conservative() {
-                self.conservative_repeat(list, emit);
+            let smooth = self.smooth_wire(list, &emit);
+            if smooth {
+                self.after_foreign(list);
+            } else {
+                emit();
+                if self.conservative() {
+                    self.conservative_repeat(list, emit);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -15622,6 +15633,62 @@ impl State {
         viewports(list, &self.viewports);
     }
 
+    /// Draws a wire at output resolution in place of the title's draw (`emit`),
+    /// for the blend after the upscale (`crate::wires`). Whether it did: the list
+    /// then has targets and a pipeline of ours ([`State::after_foreign`]).
+    fn smooth_wire(&self, list: &HostList, emit: impl Fn()) -> bool {
+        CONSERVATIVE_SEEN.load(Ordering::Relaxed)
+            && crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                .and_then(|p| p.wire_depth.as_ref())
+                .is_some_and(|depth| crate::wires::draw(list, depth, &self.viewports, emit))
+    }
+
+    /// Keeps the focus of the title's depth of field composite, about to be drawn,
+    /// for the wires (`crate::wires::focus`). Its second table has the camera record
+    /// first and its constants seventh.
+    fn note_focus(&mut self, list: &HostList) {
+        let table = self.graphics.iter().filter_map(|r| if let Root::Table(t) = r { Some(*t) } else { None }).nth(1);
+        let bytes = |entry: u64| {
+            let input = ResolvedInput::of(crate::descriptor::record_words(table.filter(|t| *t != 0)? + entry * 32));
+            match input.decoded? {
+                DecodedRecord::Constant(at, len) => Some((at, u64::from(len))),
+                DecodedRecord::Staged(r) => input
+                    .bytes
+                    .map(|(at, len)| (at, u64::from(len)))
+                    .or_else(|| crate::descriptor::host::buffer_range(&crate::descriptor::view_of_record(&r)?)),
+            }
+        };
+        let (mut camera, mut constants) = ([0; 16], [0; 256]);
+        let read = |range: Option<(u64, u64)>, to: &mut [u8]| {
+            range.is_some_and(|(at, len)| {
+                at != 0 && len >= to.len() as u64 && crate::host::read_title(at as *const u8, to)
+            })
+        };
+        if !read(bytes(6), &mut constants) {
+            return crate::wires::focus(None);
+        }
+        // The card writes the camera: what it has is read back.
+        let from = bytes(0);
+        if let Some((at, len)) = from
+            && len >= 16
+            && let Some(shadow) = self.memo.find_ref(at, 16, Asker::Constants).ok().flatten().cloned()
+            && let Some(offset) = shadow.offset_in(at)
+            && shadow.left(at) >= 16
+            && let Some(host) = crate::host::host()
+            && let Some((to, slot)) = crate::wires::camera_slot(host, &constants)
+        {
+            list.keep(&shadow.buffer);
+            list.keep(&to);
+            crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &shadow.buffer, None);
+            // SAFETY: an open list; both ranges are inside live buffers.
+            unsafe { list.list.CopyBufferRegion(&to, slot, &shadow.buffer, offset, 16) };
+            crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyAfter, &shadow.buffer, None);
+            return;
+        }
+        let focus = if read(from, &mut camera) { crate::wires::Focus::read(&camera, &constants) } else { None };
+        crate::wires::focus(focus);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -15677,9 +15744,14 @@ impl State {
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             let emit = || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) };
-            emit();
-            if self.conservative() {
-                self.conservative_repeat(list, emit);
+            let smooth = self.smooth_wire(list, &emit);
+            if smooth {
+                self.after_foreign(list);
+            } else {
+                emit();
+                if self.conservative() {
+                    self.conservative_repeat(list, emit);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -15875,9 +15947,14 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
-            emit();
-            if self.conservative() {
-                self.conservative_repeat(list, emit);
+            let smooth = self.smooth_wire(list, &emit);
+            if smooth {
+                self.after_foreign(list);
+            } else {
+                emit();
+                if self.conservative() {
+                    self.conservative_repeat(list, emit);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -16419,6 +16496,9 @@ impl State {
         if kind == DISPATCH {
             crate::barriers::before_dispatch(list);
         }
+        if p.focuses {
+            self.note_focus(list);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
@@ -16450,9 +16530,14 @@ impl State {
                     signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
                 )
             };
-            emit();
-            if kind != DISPATCH && p.conservative {
-                self.conservative_repeat(list, emit);
+            let smooth = kind != DISPATCH && self.smooth_wire(list, &emit);
+            if smooth {
+                self.after_foreign(list);
+            } else {
+                emit();
+                if kind != DISPATCH && p.conservative {
+                    self.conservative_repeat(list, emit);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

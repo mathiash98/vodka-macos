@@ -3019,6 +3019,23 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             if let Some((src, strength, mode)) = sharpen_src {
                 crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
             }
+            if crate::wires::on()
+                && let Some(depth) = depth_res.as_ref()
+                && crate::wires::resolve(
+                    list,
+                    &crate::wires::Upscale {
+                        output: out,
+                        depth,
+                        render,
+                        upscale,
+                        jitter: [read(desc, 0x168), read(desc, 0x16C)],
+                        planes,
+                        reversed: depth_inverted,
+                    },
+                )
+            {
+                state.after_foreign(list);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

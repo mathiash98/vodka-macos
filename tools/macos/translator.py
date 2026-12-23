@@ -559,6 +559,10 @@ def main(argv=None):
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
             ):
                 env[key] = value
+        if os.environ.get("LARP_MACOS_WIRES") == "smooth":
+            env["LARP_MACOS_WIRES"] = "smooth"
+            if os.environ.get("LARP_MACOS_WIRE_TUNE"):
+                env["LARP_MACOS_WIRE_TUNE"] = os.environ["LARP_MACOS_WIRE_TUNE"]
         if not args.benchmark:
             # Decoder diagnostics for #3. Keep timing comparisons isolated.
             for key in ("LARP_XMA_SIMD", "LARP_DSP_SIMD", "LARP_AUDIO_ASYNC"):

@@ -820,6 +820,24 @@ The automatic run at the same cap averaged 5,387 draws per frame versus
 the FPS difference cannot all be attributed to the lighting change.
 The slower intervals still missed the 30 FPS target.
 
+#### Power lines and conservative rasterization
+
+The game also draws power lines with conservative rasterization. Without it,
+a line thinner than a rendered pixel breaks into dashes, and neither MetalFX
+nor FSR 4 can restore it.
+
+`LARP_MACOS_WIRES=smooth` draws them at the output resolution instead, into
+multisampled depth, and blends them over the picture after the upscale and its
+sharpening. It needs DLSS's path to MetalFX or FSR 4, reversed depth and a
+16-bit or 32-bit float picture. Otherwise the log says why the wires stay as
+drawn. Wires grow fainter from 80 metres on and blur with the title's depth of
+field, a few frames behind its focus.
+`LARP_MACOS_WIRE_TUNE=1,80,0.25` sets their strength, that distance and how much
+light still passes a covered pixel. Drawing wires again after the upscale is
+WinMac's idea.
+
+The switch is off by default and does not change translated shaders.
+
 #### Local lights and conservative rasterization
 
 The game bins local lights by drawing light proxies at tile resolution,
@@ -832,7 +850,7 @@ sample corners and edge midpoints as well as the center. A value of
 `5` uses quarter-pixel steps. Both modes approximate coverage by
 repeating eligible draws on hosts without conservative rasterization.
 
-Only flagged pixel passes without color or depth attachments qualify.
+`LARP_CONSERVATIVE` only repeats flagged pixel passes without color or depth attachments.
 Light binning uses idempotent writes. Other UAV writes could produce
 different results when repeated, and the extra draws can cost GPU time.
 The default is off (`1`).

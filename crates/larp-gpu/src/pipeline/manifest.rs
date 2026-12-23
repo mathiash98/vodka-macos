@@ -289,6 +289,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MACOS_RT_COPIES",
     "LARP_CARD_WAIT",
     "LARP_CARD_WAIT_BOUND_S",
+    "LARP_MACOS_WIRES",
+    "LARP_MACOS_WIRE_TUNE",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
     "LARP_CAPTURE",
