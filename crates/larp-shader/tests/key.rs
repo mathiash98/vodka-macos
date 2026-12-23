@@ -443,6 +443,12 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/lower.rs", "metal_split_unorm", "ON", EnvCache("LARP_MACOS_SPLIT_UNORM")),
     ("emit/bitcode/opt.rs", "metal_interval_scan", "ON", EnvCache("LARP_MACOS_VIEW_SCAN")),
     ("emit/lower.rs", "metal_wave_pair", "REQUESTED", EnvCache("LARP_MACOS_WAVE_PAIR")),
+    (
+        "emit/bitcode/opt/metal_material.rs",
+        "schedule_metal_material_reads",
+        "ON",
+        EnvCache("LARP_MACOS_LATE_SRV"),
+    ),
     ("emit/bitcode/opt/metal_pages.rs", "enabled", "ON", EnvCache("LARP_MACOS_PAGE_READS")),
     ("emit/abi.rs", "unified", "ON", EnvCache("LARP_UNIFIED_ABI_PLANNER")),
     (
