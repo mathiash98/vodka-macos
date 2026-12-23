@@ -5,13 +5,14 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
-@@ -49,4 +49,5 @@
+@@ -49,4 +49,6 @@
  #include <AudioUnit/AudioUnit.h>
  #include <os/lock.h>
 +#include <dispatch/dispatch.h>
++#include <mach/mach_time.h>
 
  #undef LoadResource
-@@ -77,6 +78,16 @@
+@@ -77,6 +79,19 @@
  WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
 
 +struct render_context
@@ -25,10 +26,13 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    dispatch_source_t watcher;
 +    dispatch_semaphore_t stopped;
 +    AudioDeviceID rejected;
-+    Float32 *gains;
++    Float32 *gains, *tail;
++    HANDLE spare_thread;
++    UINT64 pulled_at, written_at, woken_at, woken_frames;
++    UINT32 hidden_frames, pulled_frames, fade, checks, dropouts, reported, gap, longest_gap;
      os_unfair_lock lock;
      AudioComponentInstance unit;
-@@ -200,4 +211,9 @@
+@@ -200,4 +215,9 @@
  }
 
 +/* Wine remembers the UID reported during enumeration. It can disappear
@@ -38,7 +42,7 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +
  static NTSTATUS unix_get_endpoint_ids(void *args)
  {
-@@ -317,4 +333,12 @@
+@@ -317,4 +337,12 @@
              offset += (device_len + 1) & ~1;
 
 +            if (params->flow == eRender && info[i].id == default_id)
@@ -51,14 +55,14 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +            }
              endpoint++;
          }
-@@ -373,5 +397,5 @@
+@@ -373,5 +401,5 @@
      UINT32 ch;
 
 -    if(stream->mixer_unit){
 +    if(stream->mixer_unit || stream->gains){
          for(ch = 0; ch < data->mNumberBuffers; ++ch)
              memset((float *)data->mBuffers[ch].mData + start_frame, 0, n_frames * sizeof(float));
-@@ -396,4 +420,12 @@
+@@ -396,4 +424,12 @@
          float *dst = (float *)data->mBuffers[ch].mData + dst_offset_frames;
 
 +        /* The gain belongs to the WASAPI stream, not the current device.
@@ -71,14 +75,57 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        }
          if(is_float){
              if(bits == 32){
-@@ -435,4 +467,6 @@
+@@ -435,7 +471,49 @@
              }
          }
 +        if (gain != 1.0f)
 +            for (i = 0; i < src_frames; ++i) dst[i] *= gain;
      }
  }
-@@ -443,8 +477,22 @@
+
++/* Followed streams that write one block per event, see follow_timer_loop(). */
++static BOOL is_paced(const struct coreaudio_stream *stream)
++{
++    return stream->gains && (stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
++}
++
++/* The writer can still be later than the reserve allows. Ramp into and out of
++ * the gap, because a jump to or from silence is heard as a click. */
++static void soften_dropout(struct coreaudio_stream *stream, AudioBufferList *data,
++                           UINT32 frames, UINT32 copied)
++{
++    const UINT32 ramp = 64;
++    UINT32 ch, i;
++
++    if (!frames) return;
++    for (ch = 0; ch < stream->fmt->nChannels; ++ch)
++    {
++        float *dst = data->mBuffers[ch].mData, last;
++
++        for (i = 0; i < min(stream->fade, copied); ++i)
++            dst[i] *= (ramp + 1 - stream->fade + i) / (float)(ramp + 1);
++        last = copied ? dst[copied - 1] : stream->tail[ch];
++        for (i = copied; i < min(copied + ramp, frames); ++i)
++            dst[i] = last * (copied + ramp - 1 - i) / ramp;
++        stream->tail[ch] = dst[frames - 1];
++    }
++    if (copied == frames) stream->fade -= min(stream->fade, copied);
++    else
++    {
++        if (copied || stream->fade != ramp)
++        {
++            stream->gap = 0;
++            if (stream->playing) stream->dropouts++;
++        }
++        if (stream->playing) stream->gap += frames - copied;
++        stream->longest_gap = max(stream->longest_gap, stream->gap);
++        stream->fade = ramp;
++    }
++}
++
+ /* CA is pulling data from us */
+ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+@@ -443,9 +521,25 @@
          AudioBufferList *data)
  {
 -    struct coreaudio_stream *stream = user;
@@ -87,7 +134,7 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
      UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
 
      os_unfair_lock_lock(&stream->lock);
-+
+
 +    /* Two output units can briefly be running. Only one can drain the
 +     * ring. An incoming mixer may have a different buffer layout. */
 +    if (stream->active != ctx)
@@ -100,21 +147,28 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        os_unfair_lock_unlock(&stream->lock);
 +        return noErr;
 +    }
-
++
++    stream->pulled_at = mach_absolute_time();
++    stream->pulled_frames = nframes;
      if(stream->playing){
-@@ -456,5 +504,5 @@
+         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+@@ -456,5 +550,5 @@
          chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
 
 -        if(stream->mixer_unit){
 +        if(stream->mixer_unit || stream->gains){
              if(to_copy_bytes > chunk_bytes){
                  convert_to_canonical(stream, stream->local_buffer + lcl_offs_bytes, data, chunk_frames, 0);
-@@ -689,4 +737,34 @@
-         WARN("Failed to get device ID for UID %s\n", device);
+@@ -478,4 +572,6 @@
+     if(nframes > to_copy_frames)
+         ca_silence_buffer(data, stream, to_copy_frames, nframes - to_copy_frames);
++    if(is_paced(stream) && stream->written_frames)
++        soften_dropout(stream, data, nframes, to_copy_frames);
 
-+    return id;
-+}
-+
+     os_unfair_lock_unlock(&stream->lock);
+@@ -692,4 +788,34 @@
+ }
+
 +static AudioDeviceID default_output(void)
 +{
 +    const AudioObjectPropertyAddress addr = { kAudioHardwarePropertyDefaultOutputDevice,
@@ -142,19 +196,21 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        if (follow) *follow = TRUE;
 +        if (current) return current;
 +    }
-     return id;
- }
-@@ -947,5 +1025,5 @@
++    return id;
++}
++
+ static UINT ca_channel_layout_to_channel_mask(const AudioChannelLayout *layout)
+ {
+@@ -947,5 +1073,5 @@
                                    AudioComponentInstance unit, const WAVEFORMATEX *fmt,
                                    AudioStreamBasicDescription *dev_desc,
 -                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter)
 +                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter, BOOL follow)
  {
      AudioStreamBasicDescription desc;
-@@ -956,4 +1034,19 @@
-     if(FAILED(hr))
+@@ -957,4 +1083,19 @@
          return hr;
-+
+
 +    /* Followed streams use the same planar Float32 callback on either
 +     * side of a stereo <-> surround switch, with or without a mixer.
 +     * Accept exactly the formats supported by convert_to_canonical(). */
@@ -169,24 +225,27 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        desc.mBytesPerPacket = desc.mBytesPerFrame = sizeof(float);
 +        desc.mBitsPerChannel = 32;
 +    }
-
++
      if(dataflow == eCapture){
-@@ -1021,5 +1114,5 @@
+         UInt32 size;
+@@ -1021,5 +1162,5 @@
              UInt32 algorithm;
 
 -            memset(&desc, 0, sizeof(comp_desc));
 +            memset(&comp_desc, 0, sizeof(comp_desc));
              comp_desc.componentType = kAudioUnitType_Mixer;
              comp_desc.componentSubType = kAudioUnitSubType_SpatialMixer;
-@@ -1240,7 +1333,105 @@
- }
-
+@@ -1238,9 +1379,128 @@
+     *n_samples_per_sec = rate;
+     return S_OK;
++}
++
 +/* A device quantum is in hardware frames, while WASAPI exposes a buffer
 + * in stream frames. Round up when resampling (e.g. 44.1 to 48 kHz). */
 +static UINT64 stream_frames(UINT32 frames, UINT32 device_rate, UINT32 stream_rate)
 +{
 +    return ((UINT64)frames * stream_rate + device_rate - 1) / device_rate;
-+}
+ }
 +
 +static BOOL route_fits(struct coreaudio_stream *stream, AudioDeviceID target, BOOL initial)
 +{
@@ -195,16 +254,24 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    if (SUCCEEDED(get_device_period_frame_size(target, eRender, &frames)) && frames &&
 +        SUCCEEDED(get_device_sample_rate(target, eRender, &rate)) && rate)
 +        required = stream_frames(frames, rate, stream->fmt->nSamplesPerSec);
-+
+
 +    /* Only before WASAPI can query GetBufferSize may the ring grow. */
-+    if (initial && stream->fmt->nBlockAlign && required <= UINT_MAX / stream->fmt->nBlockAlign &&
-+        required > stream->bufsize_frames)
-+        stream->bufsize_frames = required;
-+    if (required && required <= stream->bufsize_frames) return TRUE;
++    if (initial && stream->fmt->nBlockAlign && required <= UINT_MAX / stream->fmt->nBlockAlign / 2)
++    {
++        stream->bufsize_frames = max(stream->bufsize_frames, (UINT32)required);
++        /* Room for the reserve that follow_timer_loop() keeps and for two more
++         * blocks. The client does not see it, so one that fills the buffer it
++         * was given gets no extra latency. */
++        if (is_paced(stream))
++            stream->hidden_frames = 2 * stream->period_frames + stream->fmt->nSamplesPerSec / 50;
++        stream->bufsize_frames += stream->hidden_frames;
++    }
++    if (required && required <= stream->bufsize_frames - stream->hidden_frames) return TRUE;
 +    if (stream->rejected != target)
 +    {
 +        fprintf(stderr, "vodkaaudio: refusing device %u, need %llu frames (0 = unavailable), buffer %u\n",
-+                (unsigned)target, (unsigned long long)required, (unsigned)stream->bufsize_frames);
++                (unsigned)target, (unsigned long long)required,
++                (unsigned)(stream->bufsize_frames - stream->hidden_frames));
 +        stream->rejected = target;
 +    }
 +    return FALSE;
@@ -222,7 +289,20 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    AudioConverterRef converter = NULL;
 +    struct render_context *next;
 +    AURenderCallbackStruct input;
++    UINT32 dropouts, longest;
 +
++    /* Log here, never on an audio thread, and at most every ten seconds. */
++    if (!(stream->checks++ % 20))
++    {
++        os_unfair_lock_lock(&stream->lock);
++        dropouts = stream->dropouts;
++        longest = stream->longest_gap;
++        os_unfair_lock_unlock(&stream->lock);
++        if (dropouts != stream->reported)
++            fprintf(stderr, "vodkaaudio: output ran dry %u times since this stream opened, longest gap %u ms\n",
++                    (unsigned)dropouts, (unsigned)(longest * 1000ull / stream->fmt->nSamplesPerSec + 1));
++        stream->reported = dropouts;
++    }
 +    if (!target || target == stream->dev_id) return;
 +    if (!route_fits(stream, target, FALSE)) return;
 +    if (!(unit = get_audiounit(eRender, target))) return;
@@ -284,7 +364,7 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    BOOL follow = FALSE;
      unsigned int min_period_frames, max_period_frames;
      struct coreaudio_stream *stream;
-@@ -1269,5 +1460,6 @@
+@@ -1269,5 +1529,6 @@
      }
 
 -    stream->dev_id = dev_id_from_device(params->device);
@@ -292,14 +372,14 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
      stream->flow = params->flow;
      stream->flags = params->flags;
-@@ -1281,5 +1473,5 @@
+@@ -1281,5 +1542,5 @@
      stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
      stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
 -    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
 +    if (!follow && FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
          goto end;
 
-@@ -1295,7 +1487,18 @@
+@@ -1295,7 +1556,19 @@
      params->result = ca_setup_audiounit(stream->dev_id, stream->flow, stream->share, stream->unit,
                                          stream->fmt, &stream->dev_desc, &stream->mixer_unit,
 -                                        &stream->converter);
@@ -310,7 +390,8 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    {
 +        UINT32 ch;
 +        stream->gains = malloc(stream->fmt->nChannels * sizeof(*stream->gains));
-+        if (!stream->gains)
++        stream->tail = calloc(stream->fmt->nChannels, sizeof(*stream->tail));
++        if (!stream->gains || !stream->tail)
 +        {
 +            params->result = E_OUTOFMEMORY;
 +            goto end;
@@ -319,7 +400,7 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      input.inputProcRefCon = stream;
      if(stream->flow == eCapture){
-@@ -1305,4 +1508,7 @@
+@@ -1305,4 +1578,7 @@
      }else{
          AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
 +        stream->callbacks[0].stream = stream->callbacks[1].stream = stream;
@@ -327,7 +408,7 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        input.inputProcRefCon = stream->active;
          input.inputProc = ca_render_cb;
          sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
-@@ -1331,4 +1537,10 @@
+@@ -1331,4 +1607,10 @@
      }
 
 +    if (follow && !route_fits(stream, stream->dev_id, TRUE))
@@ -338,17 +419,20 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      size = stream->bufsize_frames * stream->fmt->nBlockAlign;
      if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
-@@ -1350,7 +1562,9 @@
+@@ -1350,7 +1632,12 @@
          if(stream->unit) AudioComponentInstanceDispose(stream->unit);
          if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
 +        free(stream->gains);
++        free(stream->tail);
          free(stream->fmt);
          free(stream);
      } else {
 +        if (follow) watch_route(stream);
++        if (is_paced(stream))
++            fprintf(stderr, "vodkaaudio: paced output ready, %u frames per block\n", (unsigned)stream->period_frames);
          *params->channel_count = params->fmt->nChannels;
          *params->stream = (stream_handle)(UINT_PTR)stream;
-@@ -1366,4 +1580,11 @@
+@@ -1366,4 +1653,11 @@
      SIZE_T size;
 
 +    if (stream->watcher)
@@ -360,13 +444,23 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      if(stream->timer_thread){
          stream->please_quit = TRUE;
-@@ -1392,4 +1613,5 @@
+@@ -1371,4 +1665,8 @@
+         NtClose(stream->timer_thread);
+     }
++    if(stream->spare_thread){
++        NtWaitForSingleObject(stream->spare_thread, FALSE, NULL);
++        NtClose(stream->spare_thread);
++    }
+
+     if(stream->unit){
+@@ -1392,4 +1690,6 @@
                              &size, MEM_RELEASE);
      }
 +    free(stream->gains);
++    free(stream->tail);
      free(stream->fmt);
      free(stream);
-@@ -1398,8 +1620,35 @@
+@@ -1398,8 +1698,61 @@
  }
 
 +static NTSTATUS unix_set_volumes(void *args);
@@ -395,6 +489,32 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    return !output && !stream.held_frames && stream_frames(512, 44100, 48000) == 558;
 +}
 +
++/* Let the ring run dry halfway through a pull and then refill it. The gap must
++ * count once and have no step that is heard as a click. */
++static BOOL probe_dropout(void)
++{
++    WAVEFORMATEX fmt = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 192000, 4, 32, 0 };
++    float ring[200], output[400], gain = 1.0f, tail = 0.0f;
++    AudioBufferList data = { 1, {{ 1, sizeof(ring), output }} };
++    AudioUnitRenderActionFlags flags = 0;
++    struct coreaudio_stream stream = { .fmt = &fmt, .playing = TRUE, .gains = &gain, .tail = &tail,
++        .flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK, .local_buffer = (BYTE *)ring, .written_frames = 100,
++        .held_frames = 100, .bufsize_frames = 200 };
++    UINT32 i;
++
++    for (i = 0; i < 200; ++i) ring[i] = 1.0f;
++    stream.active = &stream.callbacks[0];
++    stream.callbacks[0].stream = &stream;
++    ca_render_cb(stream.active, &flags, NULL, 0, 200, &data);
++    stream.held_frames = 200;
++    data.mBuffers[0].mData = output + 200;
++    ca_render_cb(stream.active, &flags, NULL, 0, 200, &data);
++    for (i = 1; i < 400; ++i)
++        if (fabsf(output[i] - output[i - 1]) > 0.02f) return FALSE;
++    return output[99] == 1.0f && !output[199] && output[399] == 1.0f &&
++           stream.dropouts == 1 && stream.longest_gap == 100;
++}
++
  static NTSTATUS unix_get_mix_format(void *args)
  {
      struct get_mix_format_params *params = args;
@@ -403,14 +523,14 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    const AudioDeviceID dev_id = resolve_output(params->device, params->flow, &follow);
 
      params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-@@ -1423,4 +1672,6 @@
+@@ -1423,4 +1776,6 @@
      params->fmt->Samples.wValidBitsPerSample = params->fmt->Format.wBitsPerSample;
      params->fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-+    if (follow && getenv("VODKA_AUDIO_PROBE") && probe_follow_output())
++    if (follow && getenv("VODKA_AUDIO_PROBE") && probe_follow_output() && probe_dropout())
 +        fprintf(stderr, "vodkaaudio: default render endpoint ready, gain and period verified\n");
      params->result = S_OK;
      return STATUS_SUCCESS;
-@@ -1433,5 +1684,7 @@
+@@ -1433,5 +1788,7 @@
      AudioConverterRef converter;
      AudioComponentInstance unit, mixer_unit = NULL;
 -    const AudioDeviceID dev_id = dev_id_from_device(params->device);
@@ -419,24 +539,126 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
 
      unit = get_audiounit(params->flow, dev_id);
-@@ -1439,5 +1692,5 @@
+@@ -1439,5 +1796,5 @@
      converter = NULL;
      params->result = ca_setup_audiounit(dev_id, params->flow, params->share, unit, params->fmt_in,
 -                                        &dev_desc, &mixer_unit, &converter);
 +                                        &dev_desc, &mixer_unit, &converter, follow);
      AudioComponentInstanceDispose(unit);
      if(mixer_unit) AudioComponentInstanceDispose(mixer_unit);
-@@ -1453,5 +1706,5 @@
+@@ -1453,5 +1810,5 @@
      AudioDeviceID dev_id;
 
 -    dev_id = dev_id_from_device(params->device);
 +    dev_id = resolve_output(params->device, params->flow, NULL);
      if (FAILED(params->result = get_device_sample_rate(dev_id, params->flow, &n_samples_per_sec)))
          return STATUS_SUCCESS;
-@@ -2147,4 +2400,13 @@
-         kAudioObjectPropertyElementMain
-     };
+@@ -1589,5 +1946,5 @@
+
+     os_unfair_lock_lock(&stream->lock);
+-    *params->frames = stream->bufsize_frames;
++    *params->frames = stream->bufsize_frames - stream->hidden_frames;
+     os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;
+@@ -1698,10 +2055,63 @@
+
+     os_unfair_lock_lock(&stream->lock);
+-    *params->padding = get_current_padding_nolock(stream);
++    *params->padding = min(get_current_padding_nolock(stream), stream->bufsize_frames - stream->hidden_frames);
+     os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;
+     return STATUS_SUCCESS;
+ }
 +
++/* Wake the writer when the ring has drained to a reserve, on the clock of the
++ * device that plays it. Wine's free-running timer starts with no reserve and
++ * never rebuilds one. That shows once a device pulls less than the 10 ms WASAPI
++ * period at a time, e.g. 512 frames at 88.2 or 96 kHz: each late write is then
++ * a gap of a few samples, heard as crackling. */
++static void follow_timer_loop(struct coreaudio_stream *stream)
++{
++    const UINT32 rate = stream->fmt->nSamplesPerSec, block = stream->period_frames;
++    const UINT64 period = stream->period; /* in 100 ns units, like all times here */
++    mach_timebase_info_data_t base;
++    UINT64 now;
++    UINT32 level, played, reserve;
++    LARGE_INTEGER delay;
++    BOOL playing, wake;
+
++    mach_timebase_info(&base);
++#define SINCE(at) min((now - (at)) / 100 * base.numer / base.denom, 10000000)
++    while (!stream->please_quit)
++    {
++        os_unfair_lock_lock(&stream->lock);
++        now = mach_absolute_time();
++        /* Count what is left of the last pull too, the device is still playing it. */
++        played = SINCE(stream->pulled_at) * rate / 10000000;
++        level = stream->held_frames + (played < stream->pulled_frames ? stream->pulled_frames - played : 0);
++        /* One pull, and 20 ms for a late writer. Learn from dropouts up to 40 ms. */
++        reserve = max(block, stream->pulled_frames) + rate / 50 + min(stream->dropouts, 4) * (rate / 200);
++        reserve = min(reserve, stream->bufsize_frames - 2 * block);
++        if (!(playing = stream->playing))
++            wake = SINCE(stream->woken_at) >= period;
++        else if (stream->written_frames != stream->woken_frames)
++            /* Refill faster than real time after a stall, but no faster than the
++             * game can mix. It sends silence when woken too early. */
++            wake = level <= reserve && SINCE(stream->written_at) >= (level < block ? period / 2 : period * 3 / 4);
++        else
++            /* No answer yet: the writer is busy, or its next block did not fit. */
++            wake = SINCE(stream->woken_at) >= period / 4;
++        if (wake)
++        {
++            stream->woken_frames = stream->written_frames;
++            stream->woken_at = now;
++        }
++        os_unfair_lock_unlock(&stream->lock);
++
++        if (wake) NtSetEvent(stream->event, NULL);
++        if (!playing) delay.QuadPart = period;
++        else if (level <= reserve) delay.QuadPart = 10000;
++        else delay.QuadPart = max(1000, min(period / 2, (UINT64)(level - reserve) * 10000000 / rate));
++        delay.QuadPart = -delay.QuadPart;
++        NtDelayExecution(FALSE, &delay);
++    }
++#undef SINCE
++}
++
+ static void unix_timer_loop(void *args)
+ {
+@@ -1710,4 +2120,10 @@
+     int adjust;
+
++    if (is_paced(stream))
++    {
++        follow_timer_loop(stream);
++        return;
++    }
++
+     delay.QuadPart = -stream->period;
+     NtQueryPerformanceCounter(&last, NULL);
+@@ -1748,5 +2164,12 @@
+
+     os_unfair_lock_unlock(&stream->lock);
+-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++    if (!stream->timer_thread)
++    {
++        create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++        /* NtSetEvent sometimes needs the wineserver, which can take tens of
++         * milliseconds while the game keeps every core busy. A second thread
++         * running the same loop then takes over. */
++        if (is_paced(stream)) create_unix_thread( &stream->spare_thread, name, unix_timer_loop, stream );
++    }
+
+     return STATUS_SUCCESS;
+@@ -1891,4 +2314,5 @@
+         stream->held_frames += params->written_frames;
+         stream->written_frames += params->written_frames;
++        stream->written_at = mach_absolute_time();
+         stream->getbuf_last = 0;
+
+@@ -2148,4 +2572,13 @@
+     };
+
 +    if (stream->gains)
 +    {
 +        os_unfair_lock_lock(&stream->lock);
@@ -445,5 +667,6 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        os_unfair_lock_unlock(&stream->lock);
 +        return STATUS_SUCCESS;
 +    }
-
++
      sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
+     if (sc == noErr)
