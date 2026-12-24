@@ -240,6 +240,8 @@ def main(argv=None):
                         help="request MetalFX 2x for Series X play or Rush Hour")
     parser.add_argument("--mvfg", action="store_true",
                         help="use motion-vector frame generation at 2x for Series X play")
+    parser.add_argument("--settle", action="store_true",
+                        help="use WinMac's settle frame generation at 2x for Series S or Series X play")
     parser.add_argument("--vsync", action="store_true",
                         help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--no-vsync", action="store_true",
@@ -280,6 +282,11 @@ def main(argv=None):
         if not (interactive and args.series_x and args.translator == CROSS) or args.framegen:
             parser.error("Use --mvfg with CrossArch --play --series-x instead of --framegen")
         args.framegen = True
+    if args.settle:
+        if (not interactive or args.translator != CROSS or args.framegen or args.series_s
+                or args.low_memory or args.no_framegen):
+            parser.error("Use --settle with CrossArch --play, alone or with --series-x, instead of --framegen or --mvfg")
+        args.framegen = args.series_x
     custom_output = args.output not in (*setup.OUTPUT_SIZES, "qhd")
     if (custom_output or args.render_scale) and not interactive:
         parser.error("--output auto, --output WIDTHxHEIGHT and --render-scale require normal --play")
@@ -373,6 +380,10 @@ def main(argv=None):
             with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
                 if image.find(b"LARP_MACOS_MVFG") < 0:
                     raise ValueError(f"Rebuild with ./start-macos.sh {build} for direct MVFG.")
+        if args.settle:
+            with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                if image.find(b"LARP_MACOS_SETTLE") < 0:
+                    raise ValueError(f"Rebuild with ./start-macos.sh {build} for settle frame generation.")
 
     session = None
     if args.benchmark:
@@ -463,6 +474,8 @@ def main(argv=None):
             overrides["LARP_KEPT_MIPS_MB"] = str(memory["kept_mips_mib"])
             print(f"Card budget {memory['card_mib']} MiB • streaming target {memory['stream_mib']} MiB • "
                   "texture and geometry detail may drop", flush=True)
+    if args.settle:
+        overrides["LARP_MACOS_SETTLE"] = "1"
     if args.low_memory or args.no_framegen:
         overrides["LARP_FRAME_GENERATION"] = "off"
     if args.low_memory:

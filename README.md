@@ -362,6 +362,8 @@ full preparation for one session and `--quick-start` returns to selective loadin
   honors this setting at native resolution. Add `--fsr4 off` for a one-time override.
   For native 1080p and motion-vector frame generation, run
   `./start-macos.sh --play --series-x --mvfg`. Use `--framegen` instead for MetalFX 2×.
+  Add `--settle` to `--play` or `--play --series-x` to try WinMac's
+  [settle generator](docs/macos.md#settle-frame-generation) instead (experimental).
 - **Per-launch controls**. `--fps` caps game frames before interpolation.
   CrossArch uses `--play --render-scale`. The Rosetta option `--render-mode` accepts `quality`, `ultra-quality` and `native`. At 1080p
   output, native requests a 1920×1080 input. `--output 720p` sets both

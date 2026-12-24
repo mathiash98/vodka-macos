@@ -116,7 +116,7 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
 }
 
 fn shown_value(s: &State, opt: &Opt, number: Option<f64>) -> String {
-    if let Some((ref name, _)) = opt.env && matches!(name.as_str(), "MetalFX" | "FSR 4" | "MVFG") {
+    if let Some((ref name, _)) = opt.env && matches!(name.as_str(), "MetalFX" | "FSR 4" | "MVFG" | "Settle") {
         return name.clone();
     }
     if framegen::is_auto(s, opt) { framegen::auto_label(&s.menu.frame_gen) } else { value(opt, number) }

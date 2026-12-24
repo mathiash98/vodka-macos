@@ -184,6 +184,24 @@ For a performance check, verify `input=1920x1080 output=1920x1080`,
 Compare the same route after warm-up, excluding menus and loading. Check
 frame times during movement and collect separate images to check quality.
 
+#### Settle frame generation
+
+`--settle` is an experimental 2× generator from
+[WinMac](https://github.com/sahib453/WinMac) (GPL-3.0-or-later), written again
+for D3D12. It checks the motion of every generated pixel against both real
+frames and uses whatever fits better: the title's motion, no motion or an
+optical flow between the frames. WinMac made it to reduce tearing in the shadow
+under a moving car, at poles and at overhead wires.
+
+```sh
+./start-macos.sh --play --settle
+./start-macos.sh --play --series-x --settle
+```
+
+It needs CrossArch and an 8-bit SDR picture between 1280×720 and 3840×2160.
+Anything else, including HDR, uses MVFG instead. MetalFX remains the default.
+`LARP_MACOS_SETTLE=1` selects it for other launchers.
+
 #### Experimental Mac ports
 
 These options are off by default. Add one to the environment before the

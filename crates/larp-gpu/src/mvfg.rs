@@ -174,88 +174,110 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
     });
 }
 
+/// A compute root signature: `constants` 32-bit values at b0, one table of `srvs` textures and then `uavs` views, and
+/// a linear clamping sampler at s0. Shared with [`crate::settle`].
+pub(crate) fn root_signature(device: &ID3D12Device, constants: u32, srvs: u32, uavs: u32) -> Result<ID3D12RootSignature, String> {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    let ranges = [
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, srvs, 0),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, uavs, srvs),
+    ];
+    let params = [
+        crate::host::root_param_constants(0, constants),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: the description points at the live parameters, ranges and sampler; the blob's bytes are used before it
+    // is dropped.
+    unsafe {
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+            .map_err(|e| format!("its root signature ({e})"))?;
+        let blob = blob.ok_or("its root signature (no blob)")?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))
+    }
+}
+
+/// The pipeline of one pass of `source`, compiled with PASS defined.
+pub(crate) fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str, pass: usize) -> Result<ID3D12PipelineState, String> {
+    let source = format!("#define PASS {pass}\n{source}");
+    let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+}
+
+/// Writes a view of a whole texture into a slot of a heap.
+pub(crate) fn texture_srv(device: &ID3D12Device, resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: read_format(format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a live resource and a slot of the caller's heap.
+    unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
+}
+
 impl Shared {
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
-        let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
-            RangeType: kind,
-            NumDescriptors: count,
-            BaseShaderRegister: 0,
-            RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: at,
-        };
-        let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TABLE - SRVS, SRVS),
-        ];
-        let params = [
-            crate::host::root_param_constants(0, CONSTANTS),
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: ranges.len() as u32,
-                        pDescriptorRanges: ranges.as_ptr(),
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
-        ];
-        let sampler = D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-            MaxLOD: f32::MAX,
-            ShaderRegister: 0,
-            RegisterSpace: 0,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            ..Default::default()
-        };
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
+        let root = root_signature(device, CONSTANTS, SRVS, TABLE - SRVS)?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: the description points at the live parameters, ranges and sampler; the blob's bytes are used
-        // before it is dropped; plain heap creation and queries.
-        let (root, views) = unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
-                .map_err(|e| format!("its root signature ({e})"))?;
-            let blob = blob.ok_or("its root signature (no blob)")?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
-            let views: ID3D12DescriptorHeap = device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: TABLE * TABLES,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .map_err(|e| format!("its heap ({e})"))?;
-            (root, views)
-        };
+        // SAFETY: plain heap creation.
+        let views: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: TABLE * TABLES,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("its heap ({e})"))?;
         let started = std::time::Instant::now();
-        let pipeline = |pass: usize| -> Result<ID3D12PipelineState, String> {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            Ok(pso)
-        };
+        let pipeline = |pass: usize| compute_pipeline(device, &root, SOURCE, pass);
         let mut pipelines = (0..PASSES).map(pipeline).collect::<Result<Vec<_>, _>>()?;
         if std::env::var("LARP_MVFG_TILED").as_deref() != Ok("0") {
             match pipeline(TILED) {
@@ -326,7 +348,7 @@ fn heap_default() -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
 }
 
-fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
+pub(crate) fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
     let host = crate::host::host().ok_or("no host device")?;
     let heap = heap_default();
     let mut made: Option<ID3D12Resource> = None;
@@ -338,7 +360,7 @@ fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what:
     Ok(made)
 }
 
-fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub(crate) fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0].max(1)),
@@ -472,16 +494,7 @@ impl Context {
         // The tables: one per generated frame, alike but for the output.
         let first = shared.next.fetch_add(count as u32, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: read_format(format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-                },
-            };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
+            texture_srv(device, resource, format, at);
         };
         let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {

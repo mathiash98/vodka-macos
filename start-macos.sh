@@ -46,6 +46,7 @@ CrossArch play options
   --play --qhd                             Series S, 720p to 2560x1440 (16:9)
   --play --series-x [--1440p] [--framegen | --mvfg]
       --mvfg uses motion-vector frame generation at 2x during story play.
+  --play [--series-x] --settle             WinMac's settle frame generation at 2x (experimental)
   --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see README.md
   --play --check | --play --probe
 Benchmark options
@@ -222,9 +223,9 @@ if [ "${1:-}" = --play ]; then
                 shift 2
                 continue ;;
             --1440p) wide=--1440p; shift; continue ;;
-            --framegen|--mvfg)
+            --framegen|--mvfg|--settle)
                 if [ -n "$framegen" ] && [ "$framegen" != "$1" ]; then
-                    echo "Choose either --framegen or --mvfg." >&2
+                    echo "Choose one of --framegen, --mvfg or --settle." >&2
                     exit 2
                 fi
                 framegen=$1; shift; continue ;;
@@ -295,8 +296,17 @@ if [ "${1:-}" = --play ]; then
         echo "Choose one of --output, --4k, --qhd or --1440p." >&2
         exit 2
     fi
-    if [ -n "$wide$framegen" ] && [ -z "$series" ]; then
-        echo "Use --play --series-x for --1440p, --framegen or --mvfg." >&2
+    if [ "$framegen" = --settle ]; then
+        if [ "$mode" != --play ] || [ -n "$series_s$low_memory$no_framegen" ]; then
+            echo "Use --settle with --play or --play --series-x. The other Series S options turn frame generation off." >&2
+            exit 2
+        fi
+    elif [ -n "$framegen" ] && [ -z "$series" ]; then
+        echo "Use --play --series-x for --framegen or --mvfg." >&2
+        exit 2
+    fi
+    if [ -n "$wide" ] && [ -z "$series" ]; then
+        echo "Use --play --series-x for --1440p." >&2
         exit 2
     fi
     if [ -n "$series" ]; then
@@ -332,6 +342,7 @@ if [ "${1:-}" = --play ]; then
             if [ -n "$wide" ]; then size=2304x1440; fi
             if [ "$framegen" = --framegen ]; then frames="MetalFX 2x requested"; fi
             if [ "$framegen" = --mvfg ]; then frames="MVFG 2x requested"; fi
+            if [ "$framegen" = --settle ]; then frames="settle 2x requested"; fi
             echo "Series X • CrossArch${native:+ + ARM64EC} • output $size • $render • hardware RT • $rate • $frames"
         else
             if [ -n "$series_s" ]; then

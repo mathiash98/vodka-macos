@@ -139,6 +139,50 @@ fn direct_mvfg() -> bool {
     on_macos() && *DIRECT.get_or_init(|| std::env::var("LARP_MACOS_MVFG").as_deref() == Ok("1"))
 }
 
+/// What makes the frame between two on macOS, where [`Generator::Dlss`] stands for all three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Midpoint {
+    MetalFx,
+    /// WinMac's ([`crate::settle`]), if asked for.
+    Settle,
+    /// Motion vectors only ([`crate::mvfg`]): asked for, or what the other two fall back to.
+    Motion,
+}
+
+impl Midpoint {
+    fn chosen() -> Midpoint {
+        if on_macos() && crate::settle::asked() {
+            Midpoint::Settle
+        } else if direct_mvfg() {
+            Midpoint::Motion
+        } else {
+            Midpoint::MetalFx
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Midpoint::MetalFx => "MetalFX",
+            Midpoint::Settle => "Settle",
+            Midpoint::Motion => "MVFG",
+        }
+    }
+
+    /// Whether we make the frame ourselves, from two frames of inputs.
+    fn ours(self) -> bool {
+        self != Midpoint::MetalFx
+    }
+
+    /// Whether MVFG may take over. Asking for MetalFX alone (`LARP_MVFG_FALLBACK=0`) says nothing of settle.
+    fn falls_back(self) -> bool {
+        match self {
+            Midpoint::MetalFx => std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0"),
+            Midpoint::Settle => true,
+            Midpoint::Motion => false,
+        }
+    }
+}
+
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
@@ -158,8 +202,7 @@ impl Generator {
 
     pub fn name(self) -> &'static str {
         match self {
-            Generator::Dlss if direct_mvfg() => "MVFG",
-            Generator::Dlss if on_macos() => "MetalFX",
+            Generator::Dlss if on_macos() => Midpoint::chosen().name(),
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
         }
@@ -1472,6 +1515,7 @@ enum Context {
     Fsr(crate::fsrfg::Context),
     MetalFx(metalfx::NgxFeature),
     Motion(Box<crate::mvfg::Context>),
+    Settle(Box<crate::settle::Context>),
 }
 
 struct Feature {
@@ -1657,7 +1701,7 @@ struct Presenting {
     /// to the feature.
     anew: bool,
     failures: u32,
-    motion_fallback: bool,
+    midpoint: Midpoint,
     motion_history: Option<MotionHistory>,
     /// Which real color the MetalFX guard most recently wrote. A new
     /// pair of textures needs one real frame to seed its history.
@@ -1704,7 +1748,7 @@ impl Presenting {
             earlier: None,
             anew: true,
             failures: 0,
-            motion_fallback: direct_mvfg(),
+            midpoint: Midpoint::chosen(),
             motion_history: None,
             guard_alternate: None,
             kept_failures: 0,
@@ -2144,10 +2188,19 @@ fn can_composite(format: DXGI_FORMAT, generated: usize, overlays: usize, hdr: bo
     format == expected && generated == 1 && overlays == 1
 }
 
-fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, motion_fallback: bool) -> Option<Feature> {
+fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, midpoint: Midpoint) -> Option<Feature> {
     if made.generator == Generator::Dlss {
-        if motion_fallback {
-            let (w, h, format) = made.picture;
+        let (w, h, format) = made.picture;
+        if midpoint == Midpoint::Settle {
+            match crate::settle::Context::make([w, h], DXGI_FORMAT(format), made.render) {
+                Ok(settle) => {
+                    tracing::info!(w, h, estimated_bytes = settle.memory, "using settle frame generation through D3DMetal");
+                    return Some(Feature { context: Context::Settle(Box::new(settle)), made_for: made });
+                }
+                Err(why) => tracing::warn!(%why, "settle frame generation unavailable, using MVFG"),
+            }
+        }
+        if midpoint.ours() {
             let motion = crate::mvfg::Context::make([w, h], DXGI_FORMAT(format), made.render)
                 .map_err(|why| tracing::error!(%why, "MVFG initialization failed")).ok()?;
             tracing::info!(w, h, estimated_bytes = motion.memory, "using motion-vector frame generation through D3DMetal");
@@ -2354,8 +2407,11 @@ fn switch(
         }
     }
     if generator == Generator::Dlss && on_macos()
-        && (direct_mvfg() || std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0"))
+        && (Midpoint::chosen() == Midpoint::Motion || Midpoint::chosen().falls_back())
     {
+        if Midpoint::chosen() == Midpoint::Settle {
+            crate::settle::prewarm(&host.device);
+        }
         crate::mvfg::prewarm(&host.device);
     }
     invalidate_inputs(true);
@@ -2530,7 +2586,7 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
-    let motion = p.motion_fallback && generator == Generator::Dlss;
+    let motion = p.midpoint.ours() && generator == Generator::Dlss;
     let wanted = Made {
         generator,
         picture,
@@ -2566,7 +2622,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
-    let motion_fallback = p.motion_fallback;
+    let midpoint = p.midpoint;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
     let back = inline_midpoint(generator, each, reset).then(|| p.back_buffer()).flatten();
@@ -2574,7 +2630,7 @@ pub(crate) fn present(
     let mut cleanup = crate::fgfix::Frame::default();
     let ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(list, wanted, motion_fallback).map(Arc::new));
+            made = Some(make_feature(list, wanted, midpoint).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -2631,12 +2687,12 @@ pub(crate) fn present(
                 };
                 failure = match &feature.context {
                     Context::Fsr(context) => context.generate(list, &frame),
-                    Context::Motion(_) if reset => Ok(()),
-                    Context::Motion(context) => {
+                    Context::Motion(_) | Context::Settle(_) if reset => Ok(()),
+                    Context::Motion(_) | Context::Settle(_) => {
                         let prior = history.as_ref().expect("MVFG history checked before recording");
                         let color = pictures.color(prior.alternate);
                         list.ResourceBarrier(&[transition(color, PICTURE_REST, INPUT_REST)]);
-                        let result = context.generate(list, &crate::mvfg::Frame {
+                        let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: current,
@@ -2654,7 +2710,12 @@ pub(crate) fn present(
                                 render: prior.render,
                                 vectors_scale: prior.vectors_scale,
                             },
-                        });
+                        };
+                        let result = match &feature.context {
+                            Context::Settle(context) => context.generate(list, &frame, inputs.fov),
+                            Context::Motion(context) => context.generate(list, &frame),
+                            _ => unreachable!("matched above"),
+                        };
                         list.ResourceBarrier(&[transition(color, INPUT_REST, PICTURE_REST)]);
                         result
                     }
@@ -2728,15 +2789,15 @@ pub(crate) fn present(
             }
             p.failures += 1;
             if p.failures >= FAILURES_TO_GIVE_UP && generator == Generator::Dlss && on_macos()
-                && !p.motion_fallback && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0")
+                && p.midpoint.falls_back()
             {
-                // Keep the last NGX feature alive until its list has retired.
+                // Keep the last feature alive until its list has retired.
                 if let Some(old) = p.feature.take() {
                     p.retire(Box::new(old));
                 }
-                p.motion_fallback = true;
+                let failing = std::mem::replace(&mut p.midpoint, Midpoint::Motion);
                 p.failures = 0;
-                tracing::warn!("MetalFX interpolation failed repeatedly, switching to MVFG on the next frame");
+                tracing::warn!("{} interpolation failed repeatedly, switching to MVFG on the next frame", failing.name());
             } else if p.failures >= FAILURES_TO_GIVE_UP {
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
@@ -2793,9 +2854,14 @@ pub(crate) fn present(
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
     }
     if on_macos() && generator == Generator::Dlss {
-        static FIRST: [Once; 2] = [Once::new(), Once::new()];
-        FIRST[usize::from(motion)].call_once(|| {
-            let backend = if motion { "MVFG" } else { "MetalFX" };
+        static FIRST: [Once; 3] = [const { Once::new() }; 3];
+        let used = match feature.as_ref().map(|f| &f.context) {
+            Some(Context::Settle(_)) => Midpoint::Settle,
+            Some(Context::Motion(_)) => Midpoint::Motion,
+            _ => Midpoint::MetalFx,
+        };
+        FIRST[used as usize].call_once(|| {
+            let backend = used.name();
             tracing::info!(backend, inline = back.is_some(), "macOS frame interpolation succeeded");
         });
     }

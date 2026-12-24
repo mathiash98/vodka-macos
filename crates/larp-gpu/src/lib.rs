@@ -58,6 +58,7 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 mod mvfg;
+mod settle;
 mod fgfix;
 pub mod framewarp;
 pub mod rr;

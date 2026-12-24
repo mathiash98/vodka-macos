@@ -258,7 +258,20 @@ class Comparison(unittest.TestCase):
                 self.assertEqual((x["LARP_MACOS_MVFG"], x["LARP_FRAME_GENERATION"]), ("1", "2x"))
                 self.assertEqual((x["LARP_RESOLUTION"], x["LARP_UPSCALER_SCALE"]), ("1920x1080", "1.0"))
                 self.assertEqual(x["VODKA_FSR4"], "full-rg")
+                with self.assertRaisesRegex(ValueError, "settle frame generation"):
+                    t.main([*story[:-1], "--settle"])
+                binary.write_bytes(binary.read_bytes() + b" LARP_MACOS_SETTLE")
+                for series in (["--series-x"], []):
+                    t.main(["crossarch", "--wine", "arm", "--output", "1080p", *series, "--play", "--settle"])
+                    x = run.call_args.kwargs["env"]
+                    self.assertEqual((x["LARP_MACOS_SETTLE"], x["LARP_FRAME_GENERATION"], x["LARP_FRAME_GENERATOR"]),
+                                     ("1", "2x", "dlss"))
+                    self.assertNotIn("LARP_MACOS_MVFG", x)
+                for other in ("--framegen", "--mvfg", "--no-framegen"):
+                    with self.assertRaises(SystemExit):
+                        t.main([*story[:-1], "--settle", other])
                 t.main([*story[:-1], "--framegen", "--fsr4", "off"])
+                self.assertNotIn("LARP_MACOS_SETTLE", run.call_args.kwargs["env"])
                 self.assertNotIn("LARP_MACOS_MVFG", run.call_args.kwargs["env"])
                 self.assertNotIn("VODKA_FSR4", run.call_args.kwargs["env"])
             with patch.object(t.setup, "fsr4_settings", side_effect=AssertionError("saved scaler override")), \
@@ -464,7 +477,7 @@ class Comparison(unittest.TestCase):
             env = run.call_args.kwargs["env"]
             self.assertEqual(env["LARP_MACOS_DRAW_HISTORY"], "Z:" + str(history.resolve()).replace("/", "\\"))
             self.assertNotIn("LARP_MACOS_DRAW_HISTORY", probed)
-            self.assertEqual(len(list(play.glob("play-*.log"))), 4)
+            self.assertEqual(len(list(play.glob("play-*.log"))), 5)
             self.assertFalse((play/"data").exists())
 
             run.reset_mock()
