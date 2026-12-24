@@ -1,8 +1,10 @@
 """Pinned, optional downloads for the Apple silicon launcher."""
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import NamedTuple
 
@@ -15,13 +17,14 @@ class Package(NamedTuple):
     sha256: str
     folder: str
     executable: str
+    version: str = ""
 
 
 WINE = Package(
-    "MetalSharp Wine 15.0 for ARM64 with GPTK (1.6 GB)",
-    "https://github.com/metalsharp/MetalSharp-Wine/releases/download/v15.0/MetalSharp-Wine-15.0-arm64.zip",
-    "c2b65452380dd50d2d62070a2a8423149a654b9fb319d5901d19bde6b846ae24",
-    "MetalSharp-Wine.app", "Contents/MacOS/wine",
+    "MetalSharp Wine 17.0 for ARM64 with GPTK (1.6 GB)",
+    "https://github.com/metalsharp/MetalSharp-Wine/releases/download/v17.0/MetalSharp-Wine-17.0-arm64.zip",
+    "58cf423adc02731d9ab285d2b47c30d16eb6826c834c2f0e4ba512dba08fe6a9",
+    "MetalSharp-Wine.app", "Contents/MacOS/wine", "17.0",
 )
 LLVM = Package(
     "LLVM-MinGW for ARM64EC (125 MB)",
@@ -35,9 +38,61 @@ def location(package):
     return setup.HOME / "tools" / package.folder
 
 
-def install(package):
+def older(package, app):
+    """The version of an installed app when it is older than the pinned one, otherwise None."""
+    try:
+        with (app / "Contents/Info.plist").open("rb") as f:
+            found = str(plistlib.load(f)["CFBundleShortVersionString"])
+        number = lambda version: [int(part) for part in version.split(".")]
+        return found if number(found) < number(package.version) else None
+    except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
+        return None
+
+
+def upgrade(package):
+    """Install the pinned version. An older download of ours stays beside it under its version."""
     dest = location(package)
-    if os.path.lexists(dest):
+    found = None if dest.is_symlink() else older(package, dest)
+    if not found:
+        return install(package)
+    kept = dest.with_name(f"{dest.stem}-{found}{dest.suffix}")
+    if os.path.lexists(kept):
+        raise ValueError(f"{kept} already exists. Move it aside and retry.")
+    if not subprocess.run(["/usr/bin/pgrep", "-f", str(dest)], stdout=subprocess.DEVNULL).returncode:
+        raise ValueError("Close the game before updating MetalSharp Wine, then retry.")
+    return install(package, replace=kept)
+
+
+def offer_newer(app, *, always=False):
+    """Ask to update an older Wine. Playing asks once for each version and never fails on it."""
+    found = older(WINE, app)
+    if not found:
+        return app
+    declined = setup.HOME / "tools" / f".wine-{WINE.version}-declined"
+    if not sys.stdin.isatty() or declined.is_file() and not always:
+        print(f"MetalSharp Wine {WINE.version} is available, {found} is installed. "
+              "Run ./start-macos.sh --setup-crossarch to update.", flush=True)
+        return app
+    print(f"MetalSharp Wine {found} is installed at {app}. Version {WINE.version} is available. "
+          "The old app is kept.", flush=True)
+    try:
+        dest = upgrade(WINE)
+        declined.unlink(missing_ok=True)
+        return dest
+    except SystemExit:  # answered no
+        declined.parent.mkdir(parents=True, exist_ok=True)
+        declined.touch()
+        print(f"Keeping MetalSharp Wine {found}. To update later, run ./start-macos.sh --setup-crossarch.", flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if always:
+            raise
+        print(f"The update did not work ({error}). Playing with MetalSharp Wine {found}.", flush=True)
+    return app
+
+
+def install(package, *, replace=None):
+    dest = location(package)
+    if os.path.lexists(dest) and not replace:
         if (dest / package.executable).is_file() and os.access(dest / package.executable, os.X_OK):
             return dest
         raise ValueError(f"Incomplete installation at {dest}. Move it aside and retry.")
@@ -60,7 +115,14 @@ def install(package):
         binary = stage / package.executable
         if stage.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError(f"Expected {package.executable} in {package.folder}. Nothing was installed.")
-        stage.rename(dest)
+        if replace:
+            dest.rename(replace)
+        try:
+            stage.rename(dest)
+        except OSError:
+            if replace:
+                replace.rename(dest)
+            raise
     return dest
 
 

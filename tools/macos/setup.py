@@ -572,7 +572,7 @@ def main():
         import translator
         ready = args.if_needed and translator.binary_ready(args.arm64ec)
         require_tools(False, build=not ready)
-        wine, lib, version = translator.resolve_runtime(translator.CROSS, saved, install=True)
+        wine, lib, version = translator.resolve_runtime(translator.CROSS, saved, install=True, upgrade=not args.if_needed)
         # Rosetta has separate loader and GPTK choices. Keep those intact.
         paths = dict(saved, game=exe)
         os.environ.update(VODKA_COMPARE_TRANSLATOR=translator.CROSS, VODKA_PROFILE=translator.PROFILE)

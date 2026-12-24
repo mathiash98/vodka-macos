@@ -1,19 +1,19 @@
-Wine CoreAudio for MetalSharp v15, fd68ac7c0611e34f83c2ede1614b05d448afbb12
+Wine CoreAudio for MetalSharp v17, dd674e68b19fa02d8c8fdc4d0da47112602b225c
 SPDX-License-Identifier: LGPL-2.1-or-later
 Inspired by the HAL output handoff in srt54558/macbox-gdk 79e1cb7.
 Apply to the private driver copy only, see tools/macos/audio_follow.py.
 
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
-@@ -49,4 +49,5 @@
+@@ -54,4 +54,5 @@
  #include <AudioUnit/AudioUnit.h>
  #include <os/lock.h>
 +#include <dispatch/dispatch.h>
-
+ 
  #undef LoadResource
-@@ -77,6 +78,16 @@
+@@ -82,6 +83,16 @@
  WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
-
+ 
 +struct render_context
 +{
 +    struct coreaudio_stream *stream;
@@ -28,9 +28,9 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    Float32 *gains;
      os_unfair_lock lock;
      AudioComponentInstance unit;
-@@ -200,4 +211,9 @@
+@@ -209,4 +220,9 @@
  }
-
+ 
 +/* Wine remembers the UID reported during enumeration. It can disappear
 + * before a shared WASAPI client opens, e.g. when AirPods disconnect. */
 +static os_unfair_lock endpoint_lock = OS_UNFAIR_LOCK_INIT;
@@ -38,9 +38,9 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +
  static NTSTATUS unix_get_endpoint_ids(void *args)
  {
-@@ -317,4 +333,12 @@
+@@ -326,4 +342,12 @@
              offset += (device_len + 1) & ~1;
-
+ 
 +            if (params->flow == eRender && info[i].id == default_id)
 +            {
 +                char *uid = strdup((char *)params->endpoints + endpoint->device);
@@ -51,43 +51,56 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +            }
              endpoint++;
          }
-@@ -373,5 +397,5 @@
+@@ -382,5 +406,5 @@
      UINT32 ch;
-
+ 
 -    if(stream->mixer_unit){
 +    if(stream->mixer_unit || stream->gains){
          for(ch = 0; ch < data->mNumberBuffers; ++ch)
              memset((float *)data->mBuffers[ch].mData + start_frame, 0, n_frames * sizeof(float));
-@@ -396,4 +420,12 @@
-         float *dst = (float *)data->mBuffers[ch].mData + dst_offset_frames;
-
+@@ -455,8 +479,21 @@
+                                  AudioBufferList *data, UINT32 src_frames, UINT32 dst_offset_frames)
+ {
+-    UINT32 ch;
++    UINT32 ch, i;
+ 
+-    for(ch = 0; ch < stream->fmt->nChannels; ++ch)
+-        read_channel(stream, src, ch, (float *)data->mBuffers[ch].mData + dst_offset_frames, src_frames);
++    for(ch = 0; ch < stream->fmt->nChannels; ++ch){
++        float *dst = (float *)data->mBuffers[ch].mData + dst_offset_frames;
 +        /* The gain belongs to the WASAPI stream, not the current device.
 +         * A mute must survive a route swap, including the first callback. */
 +        float gain = stream->gains ? stream->gains[ch] : 1.0f;
++
 +        if (!gain)
 +        {
 +            memset(dst, 0, src_frames * sizeof(*dst));
 +            continue;
 +        }
-         if(is_float){
-             if(bits == 32){
-@@ -435,4 +467,6 @@
-             }
-         }
++        read_channel(stream, src, ch, dst, src_frames);
 +        if (gain != 1.0f)
 +            for (i = 0; i < src_frames; ++i) dst[i] *= gain;
-     }
++    }
  }
-@@ -443,8 +477,22 @@
+ 
+@@ -576,5 +613,6 @@
+             const float *src = channel;
+ 
+-            if(stream->mixer_unit)
++            /* With gains the data is already canonical and has the volume. */
++            if(stream->mixer_unit || stream->gains)
+                 src = (const float *)data->mBuffers[ch].mData + done;
+             else if(!read_channel(stream, (const BYTE *)data->mBuffers[0].mData + done * stream->fmt->nBlockAlign,
+@@ -602,9 +640,23 @@
          AudioBufferList *data)
  {
 -    struct coreaudio_stream *stream = user;
 +    struct render_context *ctx = user;
 +    struct coreaudio_stream *stream = ctx->stream;
      UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
-
+ 
      os_unfair_lock_lock(&stream->lock);
-+
+ 
 +    /* Two output units can briefly be running. Only one can drain the
 +     * ring. An incoming mixer may have a different buffer layout. */
 +    if (stream->active != ctx)
@@ -100,21 +113,19 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        os_unfair_lock_unlock(&stream->lock);
 +        return noErr;
 +    }
-
++
      if(stream->playing){
-@@ -456,5 +504,5 @@
+         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+@@ -615,5 +667,5 @@
          chunk_bytes = chunk_frames * stream->fmt->nBlockAlign;
-
+ 
 -        if(stream->mixer_unit){
 +        if(stream->mixer_unit || stream->gains){
              if(to_copy_bytes > chunk_bytes){
                  convert_to_canonical(stream, stream->local_buffer + lcl_offs_bytes, data, chunk_frames, 0);
-@@ -689,4 +737,34 @@
-         WARN("Failed to get device ID for UID %s\n", device);
-
-+    return id;
-+}
-+
+@@ -853,4 +905,34 @@
+ }
+ 
 +static AudioDeviceID default_output(void)
 +{
 +    const AudioObjectPropertyAddress addr = { kAudioHardwarePropertyDefaultOutputDevice,
@@ -142,19 +153,21 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        if (follow) *follow = TRUE;
 +        if (current) return current;
 +    }
-     return id;
- }
-@@ -947,5 +1025,5 @@
++    return id;
++}
++
+ static UINT ca_channel_layout_to_channel_mask(const AudioChannelLayout *layout)
+ {
+@@ -1108,5 +1190,5 @@
                                    AudioComponentInstance unit, const WAVEFORMATEX *fmt,
                                    AudioStreamBasicDescription *dev_desc,
 -                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter)
 +                                  AudioComponentInstance *mixer_unit, AudioConverterRef *converter, BOOL follow)
  {
      AudioStreamBasicDescription desc;
-@@ -956,4 +1034,19 @@
-     if(FAILED(hr))
+@@ -1118,4 +1200,19 @@
          return hr;
-+
+ 
 +    /* Followed streams use the same planar Float32 callback on either
 +     * side of a stereo <-> surround switch, with or without a mixer.
 +     * Accept exactly the formats supported by convert_to_canonical(). */
@@ -169,18 +182,19 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        desc.mBytesPerPacket = desc.mBytesPerFrame = sizeof(float);
 +        desc.mBitsPerChannel = 32;
 +    }
-
++
      if(dataflow == eCapture){
-@@ -1021,5 +1114,5 @@
+         UInt32 size;
+@@ -1182,5 +1279,5 @@
              UInt32 algorithm;
-
+ 
 -            memset(&desc, 0, sizeof(comp_desc));
 +            memset(&comp_desc, 0, sizeof(comp_desc));
              comp_desc.componentType = kAudioUnitType_Mixer;
              comp_desc.componentSubType = kAudioUnitSubType_SpatialMixer;
-@@ -1240,7 +1333,105 @@
+@@ -1401,7 +1498,105 @@
  }
-
+ 
 +/* A device quantum is in hardware frames, while WASAPI exposes a buffer
 + * in stream frames. Round up when resampling (e.g. 44.1 to 48 kHz). */
 +static UINT64 stream_frames(UINT32 frames, UINT32 device_rate, UINT32 stream_rate)
@@ -284,28 +298,28 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    BOOL follow = FALSE;
      unsigned int min_period_frames, max_period_frames;
      struct coreaudio_stream *stream;
-@@ -1269,5 +1460,6 @@
+@@ -1433,5 +1628,6 @@
      }
-
+ 
 -    stream->dev_id = dev_id_from_device(params->device);
 +    stream->dev_id = params->share == AUDCLNT_SHAREMODE_SHARED ?
 +        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
      stream->flow = params->flow;
      stream->flags = params->flags;
-@@ -1281,5 +1473,5 @@
+@@ -1445,5 +1641,5 @@
      stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
      stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
 -    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
 +    if (!follow && FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
          goto end;
-
-@@ -1295,7 +1487,18 @@
+ 
+@@ -1459,7 +1655,18 @@
      params->result = ca_setup_audiounit(stream->dev_id, stream->flow, stream->share, stream->unit,
                                          stream->fmt, &stream->dev_desc, &stream->mixer_unit,
 -                                        &stream->converter);
 +                                        &stream->converter, follow);
      if(FAILED(params->result)) goto end;
-
+ 
 +    if (follow)
 +    {
 +        UINT32 ch;
@@ -319,17 +333,17 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      input.inputProcRefCon = stream;
      if(stream->flow == eCapture){
-@@ -1305,4 +1508,7 @@
+@@ -1469,4 +1676,7 @@
      }else{
          AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
 +        stream->callbacks[0].stream = stream->callbacks[1].stream = stream;
 +        stream->active = &stream->callbacks[0];
 +        input.inputProcRefCon = stream->active;
+         stream->headset_socket = headset_audio_open();
          input.inputProc = ca_render_cb;
-         sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
-@@ -1331,4 +1537,10 @@
+@@ -1496,4 +1706,10 @@
      }
-
+ 
 +    if (follow && !route_fits(stream, stream->dev_id, TRUE))
 +    {
 +        AudioOutputUnitStop(stream->unit);
@@ -338,19 +352,20 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      size = stream->bufsize_frames * stream->fmt->nBlockAlign;
      if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
-@@ -1350,7 +1562,9 @@
+@@ -1515,8 +1731,10 @@
          if(stream->unit) AudioComponentInstanceDispose(stream->unit);
          if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
 +        free(stream->gains);
+         if(stream->headset_socket != -1) close(stream->headset_socket);
          free(stream->fmt);
          free(stream);
      } else {
 +        if (follow) watch_route(stream);
          *params->channel_count = params->fmt->nChannels;
          *params->stream = (stream_handle)(UINT_PTR)stream;
-@@ -1366,4 +1580,11 @@
+@@ -1532,4 +1750,11 @@
      SIZE_T size;
-
+ 
 +    if (stream->watcher)
 +    {
 +        dispatch_source_cancel(stream->watcher);
@@ -360,15 +375,15 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    }
      if(stream->timer_thread){
          stream->please_quit = TRUE;
-@@ -1392,4 +1613,5 @@
+@@ -1559,4 +1784,5 @@
                              &size, MEM_RELEASE);
      }
 +    free(stream->gains);
      free(stream->fmt);
      free(stream);
-@@ -1398,8 +1620,35 @@
+@@ -1565,8 +1791,36 @@
  }
-
+ 
 +static NTSTATUS unix_set_volumes(void *args);
 +
 +/* Exercise the real render and gain paths during the silent probe, with
@@ -380,7 +395,8 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +    AudioBufferList data = { 1, {{ 1, sizeof(output), &output }} };
 +    AudioUnitRenderActionFlags flags = 0;
 +    struct coreaudio_stream stream = { .fmt = &fmt, .playing = TRUE, .gains = &gain,
-+        .local_buffer = (BYTE *)samples, .held_frames = 2, .bufsize_frames = 2 };
++        .local_buffer = (BYTE *)samples, .held_frames = 2, .bufsize_frames = 2,
++        .headset_socket = -1 };
 +    struct set_volumes_params volumes = { .stream = (stream_handle)(UINT_PTR)&stream,
 +        .master_volume = half, .session_volumes = &half, .volumes = &half };
 +    stream.callbacks[0].stream = stream.callbacks[1].stream = &stream;
@@ -401,42 +417,41 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 -    const AudioDeviceID dev_id = dev_id_from_device(params->device);
 +    BOOL follow = FALSE;
 +    const AudioDeviceID dev_id = resolve_output(params->device, params->flow, &follow);
-
+ 
      params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-@@ -1423,4 +1672,6 @@
+@@ -1590,4 +1844,6 @@
      params->fmt->Samples.wValidBitsPerSample = params->fmt->Format.wBitsPerSample;
      params->fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
 +    if (follow && getenv("VODKA_AUDIO_PROBE") && probe_follow_output())
 +        fprintf(stderr, "vodkaaudio: default render endpoint ready, gain and period verified\n");
      params->result = S_OK;
      return STATUS_SUCCESS;
-@@ -1433,5 +1684,7 @@
+@@ -1600,5 +1856,7 @@
      AudioConverterRef converter;
      AudioComponentInstance unit, mixer_unit = NULL;
 -    const AudioDeviceID dev_id = dev_id_from_device(params->device);
 +    BOOL follow = FALSE;
 +    const AudioDeviceID dev_id = params->share == AUDCLNT_SHAREMODE_SHARED ?
 +        resolve_output(params->device, params->flow, &follow) : dev_id_from_device(params->device);
-
+ 
      unit = get_audiounit(params->flow, dev_id);
-@@ -1439,5 +1692,5 @@
+@@ -1606,5 +1864,5 @@
      converter = NULL;
      params->result = ca_setup_audiounit(dev_id, params->flow, params->share, unit, params->fmt_in,
 -                                        &dev_desc, &mixer_unit, &converter);
 +                                        &dev_desc, &mixer_unit, &converter, follow);
      AudioComponentInstanceDispose(unit);
      if(mixer_unit) AudioComponentInstanceDispose(mixer_unit);
-@@ -1453,5 +1706,5 @@
+@@ -1620,5 +1878,5 @@
      AudioDeviceID dev_id;
-
+ 
 -    dev_id = dev_id_from_device(params->device);
 +    dev_id = resolve_output(params->device, params->flow, NULL);
      if (FAILED(params->result = get_device_sample_rate(dev_id, params->flow, &n_samples_per_sec)))
          return STATUS_SUCCESS;
-@@ -2147,4 +2400,13 @@
-         kAudioObjectPropertyElementMain
+@@ -2315,4 +2573,13 @@
      };
-+
+ 
 +    if (stream->gains)
 +    {
 +        os_unfair_lock_lock(&stream->lock);
@@ -445,5 +460,6 @@ Apply to the private driver copy only, see tools/macos/audio_follow.py.
 +        os_unfair_lock_unlock(&stream->lock);
 +        return STATUS_SUCCESS;
 +    }
-
++
      sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
+     if (sc == noErr)

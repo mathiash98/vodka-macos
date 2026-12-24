@@ -20,7 +20,7 @@ or CrossOver Preview for this path.
    VODKA checks the game files and remembers your selection.
 4. Read the prompts in Terminal. Type **y** and press **Return** for each
    missing component you want to install. These can include Rosetta for build
-   tools, Homebrew packages, Rust, [MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v15.0)
+   tools, Homebrew packages, Rust, [MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine/releases/tag/v17.0)
    (1.6 GB), the Microsoft shader compiler and
    [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202)
    (125 MB) for ARM64EC. If you don't have the Microsoft import libraries,
@@ -79,16 +79,25 @@ frames before interpolation. Use `--vsync` to sync to the display. See
 The benchmark keeps its own fixed settings.
 
 **Already have MetalSharp Wine?** Put the complete signed
-[ARM64 app](https://github.com/metalsharp/MetalSharp-Wine/releases/download/v15.0/MetalSharp-Wine-15.0-arm64.zip)
+[ARM64 app](https://github.com/metalsharp/MetalSharp-Wine/releases/download/v17.0/MetalSharp-Wine-17.0-arm64.zip)
 next to **Start VODKA.command**. Setup can also use
 `target/macos/MetalSharp-Wine.app` or [a custom location](#crossarch-on-apple-silicon).
 The launcher leaves your app and game files in place.
+
+**Updating from MetalSharp Wine 15.0?** Normal play checks the version and
+offers 17.0 before the game starts. Press **Return** to keep 15.0. It asks
+once, then only shows a reminder. To update later, close the game and run
+`./start-macos.sh --setup-crossarch`. The old app is kept. If you placed the
+app yourself, 17.0 is installed separately and used from then on. An app set
+with `VODKA_ARM_WINE` is always used as it is. Live audio switching needs 17.0. In a
+Rush Hour run on an M5 Pro, 17.0 measured the same speed as 15.0 (30.0 and
+30.1 FPS). Both include the same D3DMetal and CrossArch files.
 
 ### Switch to AirPods during a game
 
 CrossArch follows **Control Center → Sound** by default during play and
 benchmarks. Accept the Wine source download during setup to build the
-private MetalSharp Wine v15 audio driver. Choose AirPods or the Mac speakers
+private MetalSharp Wine v17 audio driver. Choose AirPods or the Mac speakers
 while playing and allow a moment for playback to switch.
 
 If you skipped setup, close the game and run `./start-macos.sh --setup-audio`
@@ -304,7 +313,7 @@ full preparation for one session and `--quick-start` returns to selective loadin
 | Component | What to install |
 | --- | --- |
 | Mac | Apple silicon with hardware ray tracing. Tested on M5 Pro with macOS 27.2.1. Other Macs are unverified. |
-| [ARM64 MetalSharp Wine](#crossarch-on-apple-silicon) | The launcher offers to install v15.0 with GPTK 4 beta 4 on macOS 27 or later. |
+| [ARM64 MetalSharp Wine](#crossarch-on-apple-silicon) | The launcher offers to install v17.0 with GPTK 4 beta 4 on macOS 27 or later. |
 | [Rosetta 2](https://support.apple.com/en-us/102527) | Used for setup and the standard x64 Wine path. The launcher offers Apple’s installer when missing. |
 | [Wine via CrossOver](https://www.codeweavers.com/crossover/download) | Rosetta fallback. Tested with CrossOver 26.3, Wine 11.0. Use a licensed install or trial. A suitable standalone Wine tree can also be selected with `--wine`. |
 | [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) | For x64 Wine without a suitable bundled toolkit. [Developer download](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) for D3DMetal 4.0 beta 3 or newer, including libdxcompiler.dylib and the Wine libraries. D3DMetal 3.0 is too old. |
@@ -562,7 +571,7 @@ requires a second run on the same route with the DLL disabled.
 
 ### Compare with Rosetta 2
 
-For a matched test, extract `MetalSharp-Wine-15.0-x86_64.zip` from the same
+For a matched test, extract `MetalSharp-Wine-17.0-x86_64.zip` from the same
 release into `target/macos/` as `MetalSharp-Wine-x86_64.app`. Use **copied
 saves** and quit the first session before launching the second. Both
 runtimes need the same x64 executable for this test.

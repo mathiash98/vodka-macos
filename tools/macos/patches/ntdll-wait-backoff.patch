@@ -1,7 +1,7 @@
 Wine ntdll: bound active spinning on contended address queues.
 SPDX-License-Identifier: LGPL-2.1-or-later
 Based on tovkal's WinMac PR #326 (https://github.com/sahib453/WinMac/pull/326).
-For MetalSharp Wine v15.0 src/wine or CrossOver 26.3 source.
+For MetalSharp Wine v17.0 src/wine or CrossOver 26.3 source.
 
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c

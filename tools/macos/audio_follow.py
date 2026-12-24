@@ -1,7 +1,7 @@
-"""Build or probe a private CoreAudio driver for MetalSharp Wine v15.
+"""Build or probe a private CoreAudio driver for MetalSharp Wine v17.
 
 Use trusted Wine source and generated headers. The original CoreAudio source
-is https://github.com/metalsharp/MetalSharp-Wine/blob/fd68ac7c0611e34f83c2ede1614b05d448afbb12/dlls/winecoreaudio.drv/coreaudio.c
+is https://github.com/metalsharp/MetalSharp-Wine/blob/dd674e68b19fa02d8c8fdc4d0da47112602b225c/dlls/winecoreaudio.drv/coreaudio.c
 Only the locally compiled driver is ad hoc signed. Wine, the host audio
 settings and the normal game prefix are never modified by this tool.
 """
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+import packages
 import setup
 
 ROOT = setup.ROOT
@@ -21,9 +22,9 @@ OUTPUT = ROOT / "target/macos/audio-follow"
 DRIVER = OUTPUT / "aarch64-unix/winevodkaaudio.so"
 PROBE = OUTPUT / "audio-probe.exe"
 PATCH = TOOLS / "patches/coreaudio-follow-default.patch"
-REVISION = "fd68ac7c0611e34f83c2ede1614b05d448afbb12"
+REVISION = "dd674e68b19fa02d8c8fdc4d0da47112602b225c"
 SOURCE = f"https://codeload.github.com/metalsharp/MetalSharp-Wine/tar.gz/{REVISION}"
-SOURCE_SHA256 = "a7002d3438c8dd309857c81f419ef37df53aca9056d701936cc650912fba72a8"
+SOURCE_SHA256 = "aceb9893d5fe565e87b0c803bf614a865641f48105d8663840b1f7e12a672697"
 # Header-only dependencies of mmdeviceapi and audioclient in this Wine revision.
 INTERFACES = ("objidlbase audioclient mmdeviceapi wtypesbase wtypes unknwn objidl oleidl oaidl "
               "servprov ocidl urlmon msxml propidl propsys structuredquerycondition shtypes").split()
@@ -32,13 +33,17 @@ READY = "vodkaaudio: default render endpoint ready, gain and period verified"
 
 def require(path, expected):
     if not path.is_file() or setup.digest(path) != expected:
-        raise ValueError(f"Missing or incompatible MetalSharp Wine v15 file: {path}")
+        raise ValueError(f"Missing or incompatible MetalSharp Wine v17 file: {path}")
 
 
 def runtime(wine):
     lib = wine.resolve().parent.parent / "lib/wine"
+    found = packages.older(packages.WINE, wine.resolve().parent.parent.parent)
+    if found:
+        raise ValueError(f"Live audio switching needs MetalSharp Wine {packages.WINE.version}, not {found}. "
+                         "Run ./start-macos.sh --setup-crossarch to update.")
     require(lib / "aarch64-windows/mmdevapi.dll",
-            "63c9d503c65f6d6db00676f66b1d59c2da61a22d7324356d97a65fb0a66d9b41")
+            "c81ecc29cc09ee30ed979873bc5be3130ec8552ae23ff43edbf39c9257f6eb02")
     return lib / "aarch64-unix"
 
 
@@ -52,7 +57,7 @@ def build(wine, source, headers, coreaudio):
     unix = runtime(wine)
     drv = source / "dlls/winecoreaudio.drv"
     original = coreaudio or drv / "coreaudio.c"
-    require(original, "fd62c276003d69653ed2581cfc9219a22c8cd92174869c09a88480c97cbc8645")
+    require(original, "71d49ab3368b8c209aec6f6c3e95cc8c46c08e3e2368064d3fb39ef9d6466237")
     require(drv / "coremidi.c", "4026bd3dfc38900f4e98d24b4834e21cf0abb9010198241c978c9ffe40073994")
     require(drv / "unixlib.h", "272231f2cef86b6255691e5d2e648e459eebbbd242dbb45e97bafd7508a7ab4d")
     require(source / "dlls/mmdevapi/unixlib.h",
@@ -88,13 +93,13 @@ def build_pinned(wine, archive=None):
     runtime(wine)
     widl = wine.resolve().with_name("widl")
     if not os.access(widl, os.X_OK) or not shutil.which("x86_64-w64-mingw32-gcc"):
-        raise ValueError("Run ./start-macos.sh --setup-crossarch first. Audio needs MetalSharp v15 and mingw-w64.")
+        raise ValueError("Run ./start-macos.sh --setup-crossarch first. Audio needs MetalSharp v17 and mingw-w64.")
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
         work = Path(tmp)
         if archive is None:
             print(f"Wine source: {SOURCE}", flush=True)
-            setup.approve("Download and verify 84 MB of MetalSharp Wine v15 source to build the audio driver")
+            setup.approve("Download and verify 84 MB of MetalSharp Wine v17 source to build the audio driver")
             archive = work / "source.tar.gz"
             subprocess.run(["/usr/bin/curl", "-fL", "--proto", "=https", "--proto-redir", "=https",
                             "--retry", "2", "--connect-timeout", "20", "-o", archive, SOURCE], check=True)
@@ -118,6 +123,14 @@ def signature():
     return " ".join(setup.digest(p) for p in (DRIVER, PROBE, PATCH))
 
 
+def current():
+    """Whether the enabled driver is the one built from this checkout's patch, for this Wine."""
+    try:
+        return (OUTPUT / "enabled").read_text().strip() == signature()
+    except OSError:
+        return False
+
+
 def install(wine, lib, archive=None):
     import translator
     build_pinned(wine, archive)
@@ -132,7 +145,7 @@ def setup_default(wine, lib):
     # Like the other CrossArch downloads, offer the pinned source once in
     # Terminal. Headless starts must never block on a prompt or record a refusal.
     mode = os.getenv("LARP_MACOS_AUDIO_FOLLOW_DEFAULT")
-    if mode == "0" or (OUTPUT / "enabled").is_file():
+    if mode == "0" or current():
         return
     if mode == "1" and DRIVER.is_file() and PROBE.is_file():
         return  # Explicit developer build, checked by enable() at launch.
@@ -212,12 +225,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--install", action="store_true", help="Build, check and enable for CrossArch play and benchmarks")
-    parser.add_argument("--archive", type=Path, help="Use a locally cached, checksum-verified v15 archive")
+    parser.add_argument("--archive", type=Path, help="Use a locally cached, checksum-verified v17 archive")
     mode.add_argument("--build", action="store_true", help="Build only the private driver and x64 WASAPI probe")
     mode.add_argument("--probe", action="store_true", help="Verify backend and default output without playing sound")
-    parser.add_argument("--source", type=Path, help="Wine v15 source tree with dlls/ and include/")
+    parser.add_argument("--source", type=Path, help="Wine v17 source tree with dlls/ and include/")
     parser.add_argument("--headers", type=Path, help="ARM64 Wine build tree containing generated include/")
-    parser.add_argument("--coreaudio", type=Path, help="Optional pristine MetalSharp v15 coreaudio.c")
+    parser.add_argument("--coreaudio", type=Path, help="Optional pristine MetalSharp v17 coreaudio.c")
     args = parser.parse_args()
     if args.build and not (args.source and args.headers):
         parser.error("--build requires --source and --headers")

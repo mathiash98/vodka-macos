@@ -109,7 +109,7 @@ def validate(translator, wine, lib):
     return version
 
 
-def resolve_runtime(translator, saved, wine_arg=None, toolkit=None, *, install=False):
+def resolve_runtime(translator, saved, wine_arg=None, toolkit=None, *, install=False, upgrade=False):
     """Use the same loader and graphics libraries for initial setup and play."""
     arm = translator == CROSS
     name = "MetalSharp-Wine.app" if arm else "MetalSharp-Wine-x86_64.app"
@@ -117,12 +117,16 @@ def resolve_runtime(translator, saved, wine_arg=None, toolkit=None, *, install=F
     wine_arg = wine_arg or (os.getenv("VODKA_ARM_WINE") if arm else None)
     if arm and not wine_arg:
         choices = (ROOT / name, local, packages.location(packages.WINE))
-        wine_arg = next((p for p in choices if (p / packages.WINE.executable).is_file()), None)
+        apps = [p for p in choices if (p / packages.WINE.executable).is_file()]
+        # An app placed by hand comes first unless a newer one has been installed since.
+        wine_arg = next((p for p in apps if not packages.older(packages.WINE, p)), apps[0] if apps else None)
         if not wine_arg and install:
             wine_arg = packages.install(packages.WINE)
         if not wine_arg:
             raise ValueError("Run ./start-macos.sh --setup-crossarch to download MetalSharp Wine, "
                              "or place MetalSharp-Wine.app next to Start VODKA.command. " + packages.WINE.url)
+        if install:
+            wine_arg = packages.offer_newer(wine_arg, always=upgrade)
     if not wine_arg and local.is_dir():
         wine_arg = local
     root = Path(wine_arg or saved.get("wine") or setup.default_wine()).expanduser()

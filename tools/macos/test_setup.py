@@ -207,7 +207,7 @@ class Paths(unittest.TestCase):
                  patch.object(setup, "pick", side_effect=AssertionError("unexpected picker")), \
                  patch.object(setup.os, "chdir"), patch.object(setup.subprocess, "run") as build, patch("builtins.print"):
                 setup.main()
-                resolve.assert_called_once_with("crossarch", saved, install=True)
+                resolve.assert_called_once_with("crossarch", saved, install=True, upgrade=True)
                 audio.assert_called_once_with(wine, lib)
                 native.assert_called_once_with()
                 host.assert_called_once_with()

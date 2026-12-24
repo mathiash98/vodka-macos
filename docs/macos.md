@@ -223,8 +223,8 @@ LARP_MACOS_FSR4_INLINE=1 ./start-macos.sh --play --fsr4 full-rg
 #### Switch audio outputs during play
 
 Live switching is the default for CrossArch play and benchmarks with
-MetalSharp Wine v15. The first interactive setup asks
-before downloading an 84 MB [pinned Wine source archive](https://github.com/metalsharp/MetalSharp-Wine/tree/fd68ac7c0611e34f83c2ede1614b05d448afbb12).
+MetalSharp Wine v17. The first interactive setup asks
+before downloading an 84 MB [pinned Wine source archive](https://github.com/metalsharp/MetalSharp-Wine/tree/dd674e68b19fa02d8c8fdc4d0da47112602b225c).
 It checks the archive digest, generates the audio headers with Wine’s
 own IDL compiler and builds a private ARM64 CoreAudio driver. The signed
 Wine app and the original prefix stay untouched. The launcher enables
@@ -489,7 +489,7 @@ Mac and cannot identify which process caused a stall.
 thread holding an address queue lock can be starved by higher-priority
 waiters. The optional [source patch](../tools/macos/patches/ntdll-wait-backoff.patch)
 limits active spinning, then lets waiting threads sleep. Use a separate
-[MetalSharp v15.0 source checkout](https://github.com/metalsharp/MetalSharp-Wine/blob/v15.0/docs/BUILDING.md)
+[MetalSharp v17.0 source checkout](https://github.com/metalsharp/MetalSharp-Wine/blob/v17.0/docs/BUILDING.md)
 with its pinned Wine submodule. Before building and signing that runtime,
 run these commands from VODKA with `WINE_SOURCE` set to its `src/wine`.
 
