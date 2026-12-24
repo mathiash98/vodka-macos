@@ -574,6 +574,10 @@ def main(argv=None):
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
+                "LARP_METALFX_FG_REPAIR", "LARP_DSTORAGE_STAGING_MB", "LARP_STREAM_WATCH",
+                "LARP_WATCH_HOT", "LARP_HOT_WINDOW_MS", "LARP_GUARD_HOT",
+                "LARP_TITLE_PRIORITY", "LARP_FRAME_PACING", "LARP_ASYNC_COMPUTE",
+                "LARP_SWAPCHAIN_BUFFERS", "LARP_OWNED",
             ):
                 env[key] = value
         if not args.benchmark:

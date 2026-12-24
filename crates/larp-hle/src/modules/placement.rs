@@ -1073,6 +1073,21 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     set_thread_priority(thread, priority, audio_mmcss(), register_pro_audio)
 }
 
+fn flat_title_priority() -> bool {
+    static FLAT: OnceLock<bool> = OnceLock::new();
+    *FLAT.get_or_init(|| {
+        let on = std::env::var("LARP_TITLE_PRIORITY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "flat" | "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "title thread priority: flattening non-audio title threads (-15..+2) to NORMAL (0) (LARP_TITLE_PRIORITY=flat)"
+            );
+        }
+        on
+    })
+}
+
 fn set_thread_priority(
     thread: *mut c_void,
     priority: i32,
@@ -1082,12 +1097,14 @@ fn set_thread_priority(
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
     // Wine maps IDLE to the throttled background class on macOS.
     static LIFT_IDLE: OnceLock<bool> = OnceLock::new();
-    let clamped = if priority == -15 && *LIFT_IDLE.get_or_init(|| {
+    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        priority
+    } else if flat_title_priority() {
+        0 // THREAD_PRIORITY_NORMAL: prevents +1/+2 workers from starving -1/-2/-15 streaming threads on macOS
+    } else if priority == -15 && *LIFT_IDLE.get_or_init(|| {
         larp_core::host::on_macos() && std::env::var("LARP_IDLE_THREADS").as_deref() != Ok("1")
     }) {
         -2 // THREAD_PRIORITY_LOWEST
-    } else if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
     } else {
         match title_priority_max() {
             Some(max_p) if priority > max_p => max_p,

@@ -174,6 +174,10 @@ class Comparison(unittest.TestCase):
                 LARP_MACOS_CACHED_DRAWS="1", LARP_METALFX_FG_OUTPUT_REAL="1",
                 LARP_THIN_PRIORITY="normal-unthrottled", LARP_THIN_TRACE_MS="1", LARP_THIN_COMMAND_MS="5",
                 LARP_MACOS_AUDIO_STEADY="1", LARP_MACOS_FG_COLOR_GUARD="1", LARP_METALFX_FG_GUARD="0",
+                LARP_METALFX_FG_REPAIR="1", LARP_DSTORAGE_STAGING_MB="256", LARP_STREAM_WATCH="0",
+                LARP_WATCH_HOT="1", LARP_HOT_WINDOW_MS="1000", LARP_GUARD_HOT="200",
+                LARP_TITLE_PRIORITY="flat", LARP_FRAME_PACING="0", LARP_ASYNC_COMPUTE="0",
+                LARP_SWAPCHAIN_BUFFERS="3", LARP_OWNED="TEST_ENTITLEMENT",
                 LARP_ANISOTROPY="16", LARP_PHOTO_DIR="/Volumes/Example/My Photos", LARP_RAIN_FIX="1",
             )
             with patch.dict(os.environ, overrides):
