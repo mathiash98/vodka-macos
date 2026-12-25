@@ -15,6 +15,7 @@ import time
 import benchmark_clocks
 import host_pressure
 import packages
+import prewarm_progress
 import setup
 
 ROOT = setup.ROOT
@@ -648,9 +649,10 @@ def main(argv=None):
             print("Prewarming shaders and pipelines before launch. This can take a long time.", flush=True)
             # The prewarm subcommand includes this prefix's captured shader containers.
             # Run it with the same executable, device, settings and cache as play.
-            subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent),
-                            "--console", "series-x" if args.series_x else "series-s"],
-                           env=env.copy(), cwd=ROOT, check=True)
+            with prewarm_progress.display() as stdout:
+                subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent),
+                                "--console", "series-x" if args.series_x else "series-s"],
+                               env=env.copy(), cwd=ROOT, stdout=stdout, check=True)
             env["LARP_LAZY_PIPELINES"] = "0"
             print("Shader preparation finished. Starting with full pipeline preloading.", flush=True)
         else:
