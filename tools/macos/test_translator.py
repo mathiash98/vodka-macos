@@ -298,7 +298,10 @@ class Comparison(unittest.TestCase):
                 changed = run.call_args.kwargs["env"]
                 self.assertEqual((changed["LARP_FRAME_RATE"], changed["LARP_DISPLAY_MODE"]), ("40", "borderless"))
                 series = ["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--1440p"]
-                with patch.dict(os.environ, LARP_THIN_THREADS="6", LARP_THIN_STEAL_SMALLEST="surplus", LARP_DSTORAGE_WORKERS="8", LARP_INFLATE="libdeflate",
+                forwarded = dict(LARP_THIN_THREADS="6", LARP_DSTORAGE_WORKERS="8", LARP_INFLATE="libdeflate", LARP_SUBMIT_AHEAD="1",
+                                 LARP_MACOS_EC_RECORDS="1", LARP_MACOS_LATE_SRV="1", LARP_HEAP_DIRECT="1",
+                                 LARP_INFLATE_CACHE_MB="512")
+                with patch.dict(os.environ, forwarded, LARP_THIN_STEAL_SMALLEST="surplus",
                                 LARP_MACOS_RT_VERTEX_COPY="1", LARP_MACOS_RT_SPECIALIZE="1", LARP_MACOS_BARRIER_LOOKAHEAD="1", LARP_CARRIERS="1",
                                 LARP_MACOS_NATIVE_F16="color"):
                     t.main(series)
@@ -307,10 +310,9 @@ class Comparison(unittest.TestCase):
                 self.assertNotIn("LARP_MACOS_RT_VERTEX_COPY", x)
                 self.assertNotIn("LARP_CARRIERS", x)
                 self.assertNotIn("LARP_MACOS_BARRIER_LOOKAHEAD", x)
-                self.assertNotIn("LARP_THIN_THREADS", x)
                 self.assertNotIn("LARP_THIN_STEAL_SMALLEST", x)
-                self.assertNotIn("LARP_DSTORAGE_WORKERS", x)
-                self.assertNotIn("LARP_INFLATE", x)
+                for key, value in forwarded.items():
+                    self.assertEqual(x[key], value)
                 self.assertEqual(x["LARP_RESOLUTION"], "2304x1440")
                 self.assertEqual(x["LARP_FRAME_GENERATION"], "off")
                 self.assertTrue(x["WINEPREFIX"].endswith("crossarch-x1080/prefix"))
