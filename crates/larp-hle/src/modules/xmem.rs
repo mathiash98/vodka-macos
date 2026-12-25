@@ -222,6 +222,31 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    virtual_alloc_inner(base, size, kind, flags, protect, true)
+}
+
+/// Like [`XMemVirtualAlloc`], but omits `MEM_WRITE_WATCH` on the reservation.
+/// Used by the streaming pager arena on macOS (`LARP_STREAM_WATCH=0`, inspired
+/// by larp-macos patch 0105), where Wine emulates write-watch via `mprotect` +
+/// 4 KiB SIGSEGV faults on every page written by DirectStorage.
+pub fn virtual_alloc_unwatched(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    virtual_alloc_inner(base, size, kind, flags, protect, false)
+}
+
+fn virtual_alloc_inner(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    write_watch: bool,
+) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
         2 * MIB
@@ -263,7 +288,7 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`larp_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        if write_watch && kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
     }
