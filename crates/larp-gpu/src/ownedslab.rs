@@ -436,6 +436,7 @@ struct SlotTag<H: 'static> {
     methods: &'static IUnknown_Vtbl,
     refs: AtomicU32,
     slot: Slot<H>,
+    link: crate::lastref::Link,
 }
 
 impl<H: Send + Sync> SlotTag<H> {
@@ -444,7 +445,9 @@ impl<H: Send + Sync> SlotTag<H> {
     };
 
     fn unknown(slot: Slot<H>) -> IUnknown {
-        let tag = Box::new(Self { methods: &Self::METHODS, refs: AtomicU32::new(1), slot });
+        let tag = Box::new(Self {
+            methods: &Self::METHODS, refs: AtomicU32::new(1), slot, link: crate::lastref::Link::new(),
+        });
         // SAFETY: repr(C) with the IUnknown vtable first, one owned reference.
         unsafe { IUnknown::from_raw(Box::into_raw(tag).cast()) }
     }
@@ -475,13 +478,18 @@ impl<H: Send + Sync> SlotTag<H> {
         // SAFETY: this call consumes one owned tag reference.
         let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
-            // SAFETY: last reference to the Box allocated by unknown.
-            let tag = unsafe { Box::from_raw(this.cast::<Self>()) };
-            // Slot owns both the range and the heap. A new copy-queue clear
-            // must wait for every submission that could still use these bytes.
-            crate::host::retire(tag.slot);
+            // SAFETY: the last reference.
+            unsafe { crate::lastref::end(this, &raw mut (*this.cast::<Self>()).link, Self::finish) };
         }
         left
+    }
+
+    unsafe extern "C" fn finish(this: *mut c_void) {
+        // SAFETY: no reference is left to the Box allocated by unknown.
+        let tag = unsafe { Box::from_raw(this.cast::<Self>()) };
+        // Slot owns both the range and the heap. A new copy-queue clear
+        // must wait for every submission that could still use these bytes.
+        crate::host::retire(tag.slot);
     }
 }
 
@@ -788,6 +796,8 @@ mod tests {
         assert_eq!(slabs.counts.live.load(Relaxed), ALIGN);
         assert!(slabs.allocate(PoolKind::Owned, 3 * ALIGN, 4 * ALIGN, true, |_| false, |_| unreachable!()).is_none());
         drop(list);
+        // At once, or here where another test's host puts last releases aside.
+        crate::lastref::drain();
         assert_eq!(slabs.counts.live.load(Relaxed), 0);
         let all = slot(slabs, PoolKind::Owned, 4 * ALIGN);
         assert_eq!((all.heap_id, all.offset, all.needs_zero), (id, 0, true));

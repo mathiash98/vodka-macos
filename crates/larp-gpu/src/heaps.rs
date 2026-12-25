@@ -1577,6 +1577,7 @@ struct Piece {
     heap: usize,
     at: u64,
     len: u64,
+    link: crate::lastref::Link,
 }
 
 #[repr(C)]
@@ -1617,12 +1618,17 @@ impl Piece {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer_with`.
-            let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind, piece.heap, piece.at, piece.len);
+            // SAFETY: the last reference.
+            unsafe { crate::lastref::end(this, &raw mut (*this.cast::<Piece>()).link, Piece::finish) };
         }
         left
+    }
+
+    unsafe extern "C" fn finish(this: *mut c_void) {
+        // SAFETY: no reference is left: made by `Box::into_raw` in `buffer_with`.
+        let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
+        crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+        give(piece.kind, piece.heap, piece.at, piece.len);
     }
 }
 
@@ -1722,6 +1728,7 @@ fn buffer_with(
         heap: number,
         at,
         len,
+        link: crate::lastref::Link::new(),
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.

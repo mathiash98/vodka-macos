@@ -2406,6 +2406,7 @@ struct Gone {
     /// The object, as [`LET_GO`] has it.
     #[cfg(feature = "diagnostics")]
     object: usize,
+    link: crate::lastref::Link,
 }
 
 #[repr(C)]
@@ -2439,6 +2440,7 @@ impl Gone {
             shape,
             #[cfg(feature = "diagnostics")]
             object: object.as_raw() as usize,
+            link: crate::lastref::Link::new(),
         }));
         // SAFETY: a COM object of ours, its first field its method table;
         // the `IUnknown` made here owns the reference it was made with.
@@ -2479,24 +2481,29 @@ impl Gone {
         // SAFETY: a live `Gone`.
         let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
-            let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
-            #[cfg(feature = "diagnostics")]
-            if gone.what == crate::shows::WHAT {
-                crate::shows::gone(gone.object, &gone.shape);
-                return left;
-            }
-            tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
-            #[cfg(feature = "diagnostics")]
-            if gone.what == LET_GO_WHAT {
-                let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(map) = let_go.as_mut() {
-                    map.remove(&gone.object);
-                    LET_GO_N.store(map.len(), Ordering::Relaxed);
-                }
-            }
+            // SAFETY: the last reference.
+            unsafe { crate::lastref::end(this, &raw mut (*this.cast::<Gone>()).link, Gone::finish) };
         }
         left
+    }
+
+    unsafe extern "C" fn finish(this: *mut std::ffi::c_void) {
+        // SAFETY: no reference is left: made by `Box::into_raw` in `attach`.
+        let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
+        #[cfg(feature = "diagnostics")]
+        if gone.what == crate::shows::WHAT {
+            crate::shows::gone(gone.object, &gone.shape);
+            return;
+        }
+        tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
+        #[cfg(feature = "diagnostics")]
+        if gone.what == LET_GO_WHAT {
+            let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = let_go.as_mut() {
+                map.remove(&gone.object);
+                LET_GO_N.store(map.len(), Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -4108,6 +4115,7 @@ impl DeviceFailure {
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
+        crate::lastref::start();
         ending::prepare();
         crate::stall::start_writer();
         let host = create(usage, select_device)?;
@@ -17483,6 +17491,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        crate::lastref::drain();
         tick();
         if crate::poolheap::reset_due() {
             // A frame count alone says nothing about GPU completion. Drain
