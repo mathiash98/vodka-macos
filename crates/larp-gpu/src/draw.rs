@@ -9133,7 +9133,10 @@ impl State {
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
                 && (!has_promoted_views || list_ctx.is_some());
-            let stage_cache_eligible = eligible_but_for_uavs && promoted_read_only && plan.inline.is_none();
+            let stage_cache_eligible = eligible_but_for_uavs
+                && promoted_read_only
+                && plan.inline.is_none()
+                && crate::pipeline::weather_particles(self.pipeline as This).is_none();
             if counting
                 && compute
                 && eligible_but_for_uavs
@@ -12525,8 +12528,9 @@ impl State {
                 return Ok(zeros(PromotedNull::Missed));
             }
         };
+        let weather = crate::pipeline::weather_particles(self.pipeline as This).is_some();
         // Fast path 1: fed graphics heap (`carried_bytes`, zero locks, zero staging).
-        if let Some((at, len)) = input.bytes {
+        if !weather && let Some((at, len)) = input.bytes {
             if len == 0 || !at.is_multiple_of(4) {
                 return Ok(zeros(PromotedNull::Described));
             }
@@ -12580,13 +12584,17 @@ impl State {
         }
         // Fast path 2: per-list cache keyed by immutable descriptor `(i, generation, max_bytes)`.
         let cache_key = (r.i, r.generation, max_bytes);
-        if let Some(cached) = self.cached_srv(cache_key) {
+        if !weather && let Some(cached) = self.cached_srv(cache_key) {
             inc_promoted_srv(2);
             return Ok(cached);
         }
         let Some(view) = crate::descriptor::view_of_record(&r) else {
             return Ok(zeros(PromotedNull::Missed));
         };
+        if weather && let Some(ans) = self.weather_srv_gpu(list, &view, need)? {
+            *steady_out = false;
+            return Ok(ans);
+        }
         if !self.upload_blocks.is_empty()
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
@@ -12900,7 +12908,8 @@ impl State {
         steady_out: &mut bool,
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
-        let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
+        let weather = crate::pipeline::weather_particles(self.pipeline as This).is_some();
+        let can_cache_records = !weather && kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
         let records: &[[u64; 4]] = if let Some(batch) = resolved.filter(|b| !b.partial) {
             let n = batch.uses.len();
             for (dst, view) in records_buf[..n].iter_mut().zip(batch.uses) {
@@ -13192,9 +13201,10 @@ impl State {
             }
         };
 
+        let weather = crate::pipeline::weather_particles(self.pipeline as This).is_some();
         // Fast path 1 (RawBuffer on fed graphics heap): zero copies, zero barriers,
         // exact hardware `NumElements` bounds checking on `copy.buffer()`.
-        if is_raw_srv && let Some((at, len)) = input.bytes {
+        if !weather && is_raw_srv && let Some((at, len)) = input.bytes {
             if len == 0 || !at.is_multiple_of(4) {
                 inc_promoted_table_srv(7);
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
@@ -13232,7 +13242,8 @@ impl State {
         let array_views = self.flags.array_views;
         let adapt = |actual| matches!((base_shape, actual), (7, 2) | (0x47, 0x42)) && array_views;
         let synced = *seen_synced;
-        if let Some(region) = staged_here
+        if !weather
+            && let Some(region) = staged_here
             && let Some((e, _)) = self.staged_memo.repeat(
                 &r, region, &mut self.seen, true, Some(base_shape),
                 |seen, n, texture| {
@@ -13264,6 +13275,9 @@ impl State {
                 &self.live,
                 |idx| host.slot_meta(idx),
                 |q| {
+                    if weather {
+                        return None;
+                    }
                     let n = stage::numbered_in(base, slots, q.index)?;
                     if !self.seen.named.test(n) {
                         return None;
@@ -13375,6 +13389,13 @@ impl State {
                 }
             };
             if let Some(fast) = staged {
+                if weather && is_raw_view && !fast.texture
+                    && let Some(slot) = self.weather_slot(list, host, heap_key, kind, fast.taken.view()).ok()?
+                {
+                    *steady_out = false;
+                    let bias = u32::from(host.slot_shift(slot));
+                    return Some((slot, bias));
+                }
                 let index = fast.index;
                 let n = stage::numbered_in(base, slots, index);
                 if let Some(n) = n {
@@ -13477,6 +13498,14 @@ impl State {
             inc_promoted_table_srv(7);
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
         };
+        if is_raw_view
+            && crate::pipeline::weather_particles(self.pipeline as This).is_some()
+            && let Some(slot) = self.weather_slot(list, host, heap_key, kind, &view).ok()?
+        {
+            *steady_out = false;
+            let bias = u32::from(host.slot_shift(slot));
+            return Some((slot, bias));
+        }
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
         if let Some(cached) = self.table_srv_slot_cache.get_mut(&slot_key) {
             let binding = cached

@@ -167,33 +167,60 @@ fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> 
 
 const S_NOP: u32 = 0xBF80_0000;
 
-// Weather particle visibility prepass (64974027a11daa59). D3DMetal's
-// image_atomic_umax at 0x0e8c can report no winner and kill every rain
-// fragment. Keep stencil, occlusion and alpha clipping. Let MAX blending
-// resolve visibility by skipping only the two post-atomic kill instructions.
-const RAIN_PREPASS: Code = Code {
-    len: 4416,
-    fnv: 0x13f0_69f6_805e_466c,
-    from: 0x0ea8,
-    to: 0x0eb0,
-    every_host: true,
-    words: &[S_NOP, S_NOP],
-};
+// Weather particle visibility prepass (64974027a11daa59). Apple's Metal IR
+// converter rejects 64-bit 2D texture atomics (`dx.op.atomicBinOp.i64`),
+// marking the entire prepass PSO as a no-op and starving the lit rain passes
+// (89e9ab1395b5d1c9, 175b7bea0cfc9a9c). `v11`/`v12` are already initialized by
+// `v_mov_b32` at 0x0e84..0x0e88, so NOP'ing both `image_atomic_umax`
+// (0x0e8c..0x0e94) and the two post-atomic kill instructions (0x0ea8..0x0eb0)
+// lets the prepass PSO compile on Metal while keeping stencil, occlusion, and
+// alpha clipping intact so MAX blending resolves visibility.
+const RAIN_PREPASS_LEN: usize = 4416;
+const RAIN_PREPASS_FNV: u64 = 0x13f0_69f6_805e_466c;
+const RAIN_PREPASS: [Code; 2] = [
+    Code {
+        len: RAIN_PREPASS_LEN,
+        fnv: RAIN_PREPASS_FNV,
+        from: 0x0e8c,
+        to: 0x0e94,
+        every_host: true,
+        words: &[S_NOP, S_NOP],
+    },
+    Code {
+        len: RAIN_PREPASS_LEN,
+        fnv: RAIN_PREPASS_FNV,
+        from: 0x0ea8,
+        to: 0x0eb0,
+        every_host: true,
+        words: &[S_NOP, S_NOP],
+    },
+];
 
-fn rain_rule(len: usize, fnv: u64, metal: bool) -> Option<&'static Code> {
-    (metal && len == RAIN_PREPASS.len && fnv == RAIN_PREPASS.fnv).then_some(&RAIN_PREPASS)
+fn rain_rules(len: usize, fnv: u64, metal: bool) -> &'static [Code] {
+    if metal && len == RAIN_PREPASS_LEN && fnv == RAIN_PREPASS_FNV {
+        &RAIN_PREPASS
+    } else {
+        &[]
+    }
 }
 
 #[test]
 fn rain_prepass_is_metal_only_and_keeps_occlusion() {
-    let (len, fnv) = (RAIN_PREPASS.len, RAIN_PREPASS.fnv);
-    assert!(rain_rule(len, fnv, false).is_none());
-    assert!(rain_rule(len, fnv ^ 1, true).is_none());
-    assert!(rain_rule(len - 4, fnv, true).is_none());
+    let (len, fnv) = (RAIN_PREPASS_LEN, RAIN_PREPASS_FNV);
+    assert!(rain_rules(len, fnv, false).is_empty());
+    assert!(rain_rules(len, fnv ^ 1, true).is_empty());
+    assert!(rain_rules(len - 4, fnv, true).is_empty());
     let mut code = vec![0u8; len];
-    apply_code_rules(&mut code, rain_rule(len, fnv, true));
+    apply_code_rules(&mut code, rain_rules(len, fnv, true).iter());
+    assert_eq!(code[0xe8c..0xe94], S_NOP.to_le_bytes().repeat(2));
     assert_eq!(code[0xea8..0xeb0], S_NOP.to_le_bytes().repeat(2));
-    assert!(code[..0xea8].iter().chain(&code[0xeb0..]).all(|&b| b == 0));
+    assert!(
+        code[..0xe8c]
+            .iter()
+            .chain(&code[0xe94..0xea8])
+            .chain(&code[0xeb0..])
+            .all(|&b| b == 0)
+    );
 }
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -205,7 +232,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
-        .chain(rain_rule(len, fnv, super::host_metal()))
+        .chain(rain_rules(len, fnv, super::host_metal()).iter())
         .chain(wide_tile_rules(len, fnv))
 }
 

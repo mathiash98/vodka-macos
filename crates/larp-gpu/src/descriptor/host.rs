@@ -4519,7 +4519,8 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
         Ok(len)
             if len > 0
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
-                && crate::heapfeed::holds(read, bytes) =>
+                && crate::heapfeed::holds(read, bytes)
+                && !crate::regions::in_taken(read as usize, len as usize) =>
         {
             Ok((read, len))
         }
