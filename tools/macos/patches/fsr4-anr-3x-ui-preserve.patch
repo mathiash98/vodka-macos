@@ -1,0 +1,634 @@
+diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
+index f4ee7b1..c791c98 100644
+--- a/hook/anr_metalfx.mm
++++ b/hook/anr_metalfx.mm
+@@ -138,8 +138,9 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+     id<MTL4ArgumentTable> argTable = nil;
+     id<MTLResidencySet> residency = nil;
+     MTL4RenderPassDescriptor *renderPassDesc = nil;
+-    std::array<uintptr_t, 2> residencyKey = {};
++    std::array<uintptr_t, 4> residencyKey = {};
+     id<MTLTexture> retainedSrc = nil;
++    id<MTLTexture> retainedInter = nil;
+     id<MTLTexture> retainedDst = nil;
+     uint64_t signalValue = 0;
+     uint64_t ticket = 0;
+@@ -149,7 +150,9 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+ struct PresentResources {
+     id<MTLLibrary> helperLib = nil;
+     std::map<MTLPixelFormat, id<MTLRenderPipelineState>> renderPSOs;
++    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> renderUIPSOs;
+     id<MTLSharedEvent> event = nil;
++    MTLSharedEventListener *eventListener = nil;
+     uint64_t nextSignal = 1;
+     Metal4PresentSlot m4Slots[kPresentSlots];
+     unsigned nextM4Slot = 0;
+@@ -162,7 +165,9 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+ // Metal 3: commandBuffer ptr -> pending extra frame to commit right after originalCommit
+ struct Metal3PendingCommit {
+     id drawable1 = nil;
++    id<MTLTexture> d1Tex = nil;
+     id<MTLTexture> extraTex = nil;
++    id<MTLTexture> interTex = nil;
+     double stepSec = 0.0;
+     uint64_t ticket = 0;
+ };
+@@ -177,9 +182,11 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+ static std::map<Class, IMP> g_origCB3PresentAfter;
+ static std::map<Class, IMP> g_origCB3Commit;
+ 
+-static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFormat fmt, PresentResources &res) {
+-    auto it = res.renderPSOs.find(fmt);
+-    if (it != res.renderPSOs.end()) return it->second;
++static id<MTLRenderPipelineState> getPresentPSOForFunc(id<MTLDevice> device, MTLPixelFormat fmt,
++                                                       PresentResources &res, NSString *fsName,
++                                                       std::map<MTLPixelFormat, id<MTLRenderPipelineState>> &cache) {
++    auto it = cache.find(fmt);
++    if (it != cache.end()) return it->second;
+     if (!res.helperLib) {
+         const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
+         if (!root || !*root) return nil;
+@@ -189,7 +196,7 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+         if (!res.helperLib) return nil;
+     }
+     id<MTLFunction> vs = [res.helperLib newFunctionWithName:@"anr_present_vs"];
+-    id<MTLFunction> fs = [res.helperLib newFunctionWithName:@"anr_present_fs"];
++    id<MTLFunction> fs = [res.helperLib newFunctionWithName:fsName];
+     if (!vs || !fs) return nil;
+     MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+     rpd.vertexFunction = vs;
+@@ -197,25 +204,37 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+     rpd.colorAttachments[0].pixelFormat = fmt;
+     NSError *err = nil;
+     id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+-    if (pso) res.renderPSOs[fmt] = pso;
++    if (pso) cache[fmt] = pso;
+     return pso;
+ }
+ 
++static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFormat fmt, PresentResources &res) {
++    return getPresentPSOForFunc(device, fmt, res, @"anr_present_fs", res.renderPSOs);
++}
++
++static id<MTLRenderPipelineState> getPresentUIPSO(id<MTLDevice> device, MTLPixelFormat fmt, PresentResources &res) {
++    return getPresentPSOForFunc(device, fmt, res, @"anr_present_ui_fs", res.renderUIPSOs);
++}
++
+ static bool initMetal4PresentResources(id<MTLDevice> device, PresentResources &res) {
+     if (!res.event) {
+         res.event = [device newSharedEvent];
+         if (!res.event) return false;
+     }
++    if (!res.eventListener) {
++        static dispatch_queue_t q = dispatch_queue_create("org.fsr4mac.anr-present-retire", DISPATCH_QUEUE_SERIAL);
++        res.eventListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
++    }
+     for (auto &s : res.m4Slots) {
+         if (s.allocator) continue;
+         NSError *err = nil;
+         s.allocator = [device newCommandAllocator];
+         s.command = [device newCommandBuffer];
+         MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
+-        td.maxTextureBindCount = 1;
++        td.maxTextureBindCount = 3;
+         s.argTable = [device newArgumentTableWithDescriptor:td error:&err];
+         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+-        rd.initialCapacity = 4;
++        rd.initialCapacity = 8;
+         s.residency = [device newResidencySetWithDescriptor:rd error:&err];
+         s.renderPassDesc = [MTL4RenderPassDescriptor new];
+         s.renderPassDesc.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+@@ -234,6 +253,7 @@ static void retireCompletedM4SlotsLocked(PresentResources &res, uint64_t *retire
+             s.inFlight = false;
+             s.ticket = 0;
+             s.retainedSrc = nil;
++            s.retainedInter = nil;
+             s.retainedDst = nil;
+         }
+     }
+@@ -251,12 +271,33 @@ static void retireCompletedM4SlotsForDevice(id<MTLDevice> device) {
+     for (unsigned i = 0; i < retiredCount; ++i) fsr4_anr_release_extra_ticket(retired[i], 1);
+ }
+ 
++static void ensureLayerReadable(id drawable) {
++    SEL layerSel = @selector(layer);
++    if (!drawable || ![drawable respondsToSelector:layerSel]) return;
++    id layer = ((id(*)(id, SEL))objc_msgSend)(drawable, layerSel);
++    if (!layer) return;
++    SEL fbSel = @selector(framebufferOnly);
++    SEL setFbSel = @selector(setFramebufferOnly:);
++    if ([layer respondsToSelector:fbSel] && [layer respondsToSelector:setFbSel]) {
++        if (((BOOL(*)(id, SEL))objc_msgSend)(layer, fbSel)) {
++            @try {
++                ((void(*)(id, SEL, BOOL))objc_msgSend)(layer, setFbSel, NO);
++                static std::atomic<bool> loggedFb{false};
++                if (!loggedFb.exchange(true, std::memory_order_relaxed)) {
++                    logHook("3x disabled framebufferOnly on CAMetalLayer for HUD preservation", object_getClass(layer));
++                }
++            } @catch (NSException *) {}
++        }
++    }
++}
++
+ static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, double *outWaitSec) {
+     if (outWaitSec) *outWaitSec = 0.0;
+     SEL layerSel = @selector(layer);
+     if (!drawable1 || ![drawable1 respondsToSelector:layerSel]) return nil;
+     id layer = ((id(*)(id, SEL))objc_msgSend)(drawable1, layerSel);
+     if (!layer) return nil;
++    ensureLayerReadable(drawable1);
+     SEL maxCountSel = @selector(maximumDrawableCount);
+     SEL setMaxCountSel = @selector(setMaximumDrawableCount:);
+     if ([layer respondsToSelector:maxCountSel] && [layer respondsToSelector:setMaxCountSel]) {
+@@ -294,8 +335,45 @@ static bool layerFramebufferOnly(id drawable) {
+     return true;
+ }
+ 
++static void logUIPreserveOnce(bool active, id<MTLTexture> extraTex, id<MTLTexture> interTex,
++                              id<MTLTexture> d1Tex, id<MTLTexture> dst) {
++    static std::atomic<int> loggedState{0}; // 0=none, 1=fallback, 2=active
++    const int want = active ? 2 : 1;
++    int cur = loggedState.load(std::memory_order_relaxed);
++    if (cur >= want) return;
++    if (!loggedState.compare_exchange_strong(cur, want, std::memory_order_relaxed)) return;
++    char msg[256];
++    snprintf(msg, sizeof msg,
++             "3x UI preservation %s (extra=%ux%u fmt=%lu, inter=%d, d1=%ux%u fmt=%lu usage=0x%lx, dst=%ux%u fmt=%lu)",
++             active ? "ACTIVE" : "fallback",
++             (unsigned)extraTex.width, (unsigned)extraTex.height, (unsigned long)extraTex.pixelFormat,
++             interTex != nil ? 1 : 0,
++             d1Tex ? (unsigned)d1Tex.width : 0u, d1Tex ? (unsigned)d1Tex.height : 0u,
++             d1Tex ? (unsigned long)d1Tex.pixelFormat : 0ul,
++             d1Tex ? (unsigned long)d1Tex.usage : 0ul,
++             (unsigned)dst.width, (unsigned)dst.height, (unsigned long)dst.pixelFormat);
++    logHook(msg, Nil);
++}
++
++static bool canPreserveUI(id<MTLDevice> device, id<MTLTexture> extraTex, id<MTLTexture> interTex,
++                          id<MTLTexture> d1Tex, id<MTLTexture> dst) {
++    return interTex != nil
++        && d1Tex != nil
++        && d1Tex != dst
++        && d1Tex.device == device
++        && (d1Tex.usage & MTLTextureUsageShaderRead) != 0
++        && (interTex.usage & MTLTextureUsageShaderRead) != 0
++        && (extraTex.usage & MTLTextureUsageShaderRead) != 0
++        && d1Tex.pixelFormat == dst.pixelFormat
++        && d1Tex.width == interTex.width
++        && d1Tex.height == interTex.height
++        && extraTex.width == interTex.width
++        && extraTex.height == interTex.height;
++}
++
+ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4, id drawable1,
+-                              id<MTLTexture> extraTex, double stepSec, uint64_t ticket) {
++                              id<MTLTexture> d1Tex, id<MTLTexture> extraTex, id<MTLTexture> interTex,
++                              double stepSec, uint64_t ticket) {
+     if (!device || !queue4 || !drawable1 || !extraTex) {
+         fsr4_anr_release_extra_ticket(ticket, 0);
+         return;
+@@ -315,8 +393,10 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+     unsigned retiredCount = 0;
+     id<MTL4CommandBuffer> cmd = nil;
+     id<MTLSharedEvent> ev = nil;
++    MTLSharedEventListener *evListener = nil;
+     uint64_t sigVal = 0;
+     bool ready = false;
++    bool usedUIPreserve = false;
+     {
+         std::lock_guard<std::mutex> lock(presentMutex);
+         auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
+@@ -333,20 +413,32 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+                 }
+             }
+             if (slot) {
++                const bool wantUI = canPreserveUI(device, extraTex, interTex, d1Tex, dst);
++                id<MTLRenderPipelineState> uiPSO = wantUI ? getPresentUIPSO(device, dst.pixelFormat, res) : nil;
++                const bool useUI = uiPSO != nil;
++                logUIPreserveOnce(useUI, extraTex, interTex, d1Tex, dst);
++
+                 const bool fbOnly = layerFramebufferOnly(d2);
+-                const bool exactCopy = !fbOnly && extraTex.pixelFormat == dst.pixelFormat
++                const bool exactCopy = !useUI && !fbOnly && extraTex.pixelFormat == dst.pixelFormat
+                     && extraTex.width == dst.width && extraTex.height == dst.height;
+ 
+-                id<MTLRenderPipelineState> pso = exactCopy ? nil : getPresentPSO(device, dst.pixelFormat, res);
++                id<MTLRenderPipelineState> pso = useUI ? uiPSO
++                    : (exactCopy ? nil : getPresentPSO(device, dst.pixelFormat, res));
+                 if (exactCopy || pso) {
+-                    const std::array<uintptr_t, 2> nextKey = {
++                    const std::array<uintptr_t, 4> nextKey = {
+                         (uintptr_t)(__bridge void *)extraTex,
+                         (uintptr_t)(__bridge void *)dst,
++                        useUI ? (uintptr_t)(__bridge void *)d1Tex : 0u,
++                        useUI ? (uintptr_t)(__bridge void *)interTex : 0u,
+                     };
+                     if (slot->residencyKey != nextKey) {
+                         [slot->residency removeAllAllocations];
+                         [slot->residency addAllocation:extraTex];
+                         [slot->residency addAllocation:dst];
++                        if (useUI) {
++                            [slot->residency addAllocation:d1Tex];
++                            [slot->residency addAllocation:interTex];
++                        }
+                         [slot->residency commit];
+                         slot->residencyKey = nextKey;
+                     }
+@@ -368,9 +460,15 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+                         slot->renderPassDesc.colorAttachments[0].texture = dst;
+                         id<MTL4RenderCommandEncoder> renc = [slot->command renderCommandEncoderWithDescriptor:slot->renderPassDesc];
+                         if (renc) {
+-                            [renc barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
++                            [renc barrierAfterQueueStages:(useUI ? MTLStageAll : MTLStageDispatch)
++                                             beforeStages:MTLStageFragment
++                                        visibilityOptions:MTL4VisibilityOptionDevice];
+                             [renc setRenderPipelineState:pso];
+                             [slot->argTable setTexture:extraTex.gpuResourceID atIndex:0];
++                            if (useUI) {
++                                [slot->argTable setTexture:d1Tex.gpuResourceID atIndex:1];
++                                [slot->argTable setTexture:interTex.gpuResourceID atIndex:2];
++                            }
+                             [renc setArgumentTable:slot->argTable atStages:MTLRenderStageFragment];
+                             [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                             [renc endEncoding];
+@@ -381,12 +479,15 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+                     if (encoded) {
+                         sigVal = res.nextSignal++;
+                         slot->retainedSrc = extraTex;
++                        slot->retainedInter = useUI ? interTex : nil;
+                         slot->retainedDst = dst;
+                         slot->signalValue = sigVal;
+                         slot->ticket = ticket;
+                         slot->inFlight = true;
+                         cmd = slot->command;
+                         ev = res.event;
++                        evListener = res.eventListener;
++                        usedUIPreserve = useUI;
+                         ready = true;
+                     }
+                 }
+@@ -401,6 +502,15 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+         return;
+     }
+ 
++    // Keep d1Tex alive until GPU finishes reading it, then release immediately so CAMetalLayer
++    // never stalls waiting to recycle drawable1.
++    if (usedUIPreserve && d1Tex && evListener) {
++        id<MTLTexture> keepD1 = d1Tex;
++        [ev notifyListener:evListener atValue:sigVal block:^(id<MTLSharedEvent>, uint64_t) {
++            (void)keepD1;
++        }];
++    }
++
+     [queue4 waitForDrawable:d2];
+     id<MTL4CommandBuffer> cbs[] = {cmd};
+     [queue4 commit:cbs count:1];
+@@ -413,8 +523,9 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
+     }
+ }
+ 
+-static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
+-                              id<MTLTexture> extraTex, double stepSec, uint64_t ticket) {
++static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1, id<MTLTexture> d1Tex,
++                              id<MTLTexture> extraTex, id<MTLTexture> interTex,
++                              double stepSec, uint64_t ticket) {
+     if (!queue3 || !drawable1 || !extraTex) {
+         fsr4_anr_release_extra_ticket(ticket, 0);
+         return;
+@@ -429,12 +540,23 @@ static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
+     }
+     if (waitSec > 0.012) stepSec = 0.0;
+     id<MTLTexture> dst = ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(d2, @selector(texture));
++
++    const bool wantUI = canPreserveUI(device, extraTex, interTex, d1Tex, dst);
++    id<MTLRenderPipelineState> uiPSO = nil;
++    if (wantUI) {
++        std::lock_guard<std::mutex> lock(presentMutex);
++        auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
++        uiPSO = getPresentUIPSO(device, dst.pixelFormat, res);
++    }
++    const bool useUI = uiPSO != nil;
++    logUIPreserveOnce(useUI, extraTex, interTex, d1Tex, dst);
++
+     const bool fbOnly = layerFramebufferOnly(d2);
+-    const bool exactCopy = !fbOnly && extraTex.pixelFormat == dst.pixelFormat
++    const bool exactCopy = !useUI && !fbOnly && extraTex.pixelFormat == dst.pixelFormat
+         && extraTex.width == dst.width && extraTex.height == dst.height;
+ 
+-    id<MTLRenderPipelineState> pso = nil;
+-    if (!exactCopy) {
++    id<MTLRenderPipelineState> pso = uiPSO;
++    if (!useUI && !exactCopy) {
+         std::lock_guard<std::mutex> lock(presentMutex);
+         auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
+         pso = getPresentPSO(device, dst.pixelFormat, res);
+@@ -466,6 +588,10 @@ static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
+         if (renc) {
+             [renc setRenderPipelineState:pso];
+             [renc setFragmentTexture:extraTex atIndex:0];
++            if (useUI) {
++                [renc setFragmentTexture:d1Tex atIndex:1];
++                [renc setFragmentTexture:interTex atIndex:2];
++            }
+             [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+             [renc endEncoding];
+             encoded = true;
+@@ -477,8 +603,12 @@ static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
+     }
+ 
+     id<MTLTexture> keepSrc = extraTex;
++    id<MTLTexture> keepInter = useUI ? interTex : nil;
++    id<MTLTexture> keepD1 = useUI ? d1Tex : nil;
+     [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+         (void)keepSrc;
++        (void)keepInter;
++        (void)keepD1;
+         fsr4_anr_release_extra_ticket(ticket, done.status == MTLCommandBufferStatusCompleted ? 1 : 0);
+     }];
+     if (stepSec > 0.0) {
+@@ -549,16 +679,19 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         return;
+     }
+ 
++    ensureLayerReadable(self);
+     void *extraRaw = nullptr;
++    void *interRaw = nullptr;
+     double stepSec = 0.0;
+     uint64_t ticket = 0;
+-    const int event = fsr4_anr_on_present_event((__bridge void *)dev, &extraRaw, &stepSec, &ticket);
++    const int event = fsr4_anr_on_present_event_ex((__bridge void *)dev, &extraRaw, &interRaw, &stepSec, &ticket);
+     if (event == 1 && extraRaw) {
+         id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
++        id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+         // Present I_{1/3} with 1/3 pacing, then immediately submit & present I_{2/3}.
+         const double pace = stepSec > 0.0 ? stepSec : duration;
+         callOriginal(pace > 0.0, pace);
+-        submitExtraMetal4(dev, q4, self, extraTex, stepSec, ticket);
++        submitExtraMetal4(dev, q4, self, tex, extraTex, interTex, stepSec, ticket);
+         return;
+     }
+     if (event == 2 && stepSec > 0.0) {
+@@ -606,18 +739,23 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
+         return;
+     }
+ 
++    ensureLayerReadable(drawable);
+     id<MTLCommandBuffer> cb = self;
+     id<MTLDevice> dev = cb.device;
++    id<MTLTexture> d1Tex = [drawable respondsToSelector:@selector(texture)]
++        ? ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(drawable, @selector(texture)) : nil;
+     void *extraRaw = nullptr;
++    void *interRaw = nullptr;
+     double stepSec = 0.0;
+     uint64_t ticket = 0;
+-    const int event = fsr4_anr_on_present_event((__bridge void *)dev, &extraRaw, &stepSec, &ticket);
++    const int event = fsr4_anr_on_present_event_ex((__bridge void *)dev, &extraRaw, &interRaw, &stepSec, &ticket);
+     if (event == 1 && extraRaw) {
+         id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
++        id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+         const double pace = stepSec > 0.0 ? stepSec : duration;
+         callOriginal(pace > 0.0, pace);
+         std::lock_guard<std::mutex> lock(presentMutex);
+-        g_m3PendingCommit[(uintptr_t)(__bridge void *)self] = {drawable, extraTex, stepSec, ticket};
++        g_m3PendingCommit[(uintptr_t)(__bridge void *)self] = {drawable, d1Tex, extraTex, interTex, stepSec, ticket};
+         return;
+     }
+     if (event == 2 && stepSec > 0.0) {
+@@ -652,7 +790,8 @@ static void hookedCB3Commit(id self, SEL sel) {
+     if (orig) ((void(*)(id, SEL))orig)(self, sel);
+     if (hasPending) {
+         id<MTLCommandBuffer> cb = self;
+-        submitExtraMetal3(cb.commandQueue, pending.drawable1, pending.extraTex, pending.stepSec, pending.ticket);
++        submitExtraMetal3(cb.commandQueue, pending.drawable1, pending.d1Tex, pending.extraTex, pending.interTex,
++                          pending.stepSec, pending.ticket);
+     }
+ }
+ 
+diff --git a/src/anr/anr_helpers.metal b/src/anr/anr_helpers.metal
+index ce19608..4dc1202 100644
+--- a/src/anr/anr_helpers.metal
++++ b/src/anr/anr_helpers.metal
+@@ -565,3 +565,41 @@ fragment float4 anr_present_fs(PresentVert in [[stage_in]],
+     float4 c = src.sample(s, in.uv);
+     return float4(c.rgb, 1.0f);
+ }
++
++// 3x UI-preserving presentation shader for apps/compositors (like VODKA) that composite HUD
++// and overlays onto the swapchain after MetalFX FG (passing ui=nil to MetalFX):
++//   extra      = t=2/3 HUDLESS neural frame
++//   presented1 = t=1/3 presented swapchain frame (HUD + overlays composited over inter)
++//   inter      = t=1/3 HUDLESS neural frame snapshot
++// Where presented1 == inter (pure 3D scene), output extra untouched. Where presented1 != inter
++// (GTA HUD, VODKA overlay, menus, text), preserve presented1 so UI never flickers on t=2/3.
++fragment float4 anr_present_ui_fs(PresentVert in [[stage_in]],
++                                  texture2d<float, access::sample> extra [[texture(0)]],
++                                  texture2d<float, access::sample> presented1 [[texture(1)]],
++                                  texture2d<float, access::sample> inter [[texture(2)]]) {
++    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
++    float3 e = extra.sample(s, in.uv).rgb;
++    float3 d = presented1.sample(s, in.uv).rgb;
++    float3 i = inter.sample(s, in.uv).rgb;
++    float3 delta = abs(d - i);
++    float diff = max3(delta.r, delta.g, delta.b);
++
++    // Opposite-neighbor interior fill: prevents single-pixel coincidence holes inside solid HUD
++    // regions (where a HUD pixel happens to match the t=1/3 background behind it) while keeping
++    // 0px halo outside any HUD edge (where at least one neighbor in each opposite pair is non-UI).
++    float2 texel = 1.0f / float2(presented1.get_width(), presented1.get_height());
++    float3 dL = abs(presented1.sample(s, in.uv + float2(-texel.x, 0.0f)).rgb
++                    - inter.sample(s, in.uv + float2(-texel.x, 0.0f)).rgb);
++    float3 dR = abs(presented1.sample(s, in.uv + float2( texel.x, 0.0f)).rgb
++                    - inter.sample(s, in.uv + float2( texel.x, 0.0f)).rgb);
++    float3 dU = abs(presented1.sample(s, in.uv + float2(0.0f, -texel.y)).rgb
++                    - inter.sample(s, in.uv + float2(0.0f, -texel.y)).rgb);
++    float3 dD = abs(presented1.sample(s, in.uv + float2(0.0f,  texel.y)).rgb
++                    - inter.sample(s, in.uv + float2(0.0f,  texel.y)).rgb);
++    float diffH = min(max3(dL.r, dL.g, dL.b), max3(dR.r, dR.g, dR.b));
++    float diffV = min(max3(dU.r, dU.g, dU.b), max3(dD.r, dD.g, dD.b));
++    float effectiveDiff = max(diff, max(diffH, diffV));
++
++    float mask = smoothstep(0.004f, 0.014f, effectiveDiff);
++    return float4(mix(e, d, mask), 1.0f);
++}
+diff --git a/src/anr/anr_live.h b/src/anr/anr_live.h
+index 1403c1e..0a94c13 100644
+--- a/src/anr/anr_live.h
++++ b/src/anr/anr_live.h
+@@ -78,6 +78,8 @@ void fsr4_anr_publish_passthrough(void);
+ //       with *outStepSeconds and calls fsr4_anr_release_extra_ticket(*outTicket, presented).
+ //   2 = real frame following an inserted t=2/3 frame; caller paces it with *outStepSeconds.
+ int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
++int fsr4_anr_on_present_event_ex(void *device, void **outExtraTexture, void **outInterTexture,
++                                 double *outStepSeconds, uint64_t *outTicket);
+ void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented);
+ void fsr4_anr_report_present_stall(void *device, double stallSeconds);
+ 
+diff --git a/src/anr/anr_live.mm b/src/anr/anr_live.mm
+index edcdd14..c1641c3 100644
+--- a/src/anr/anr_live.mm
++++ b/src/anr/anr_live.mm
+@@ -59,8 +59,9 @@
+     id<MTLBuffer> constants = nil, completion = nil;
+     id<MTL4ArgumentTable> args[kHelpers] = {};
+     id<MTLResidencySet> residency = nil;
+-    std::array<uintptr_t, 17> residencyKey = {};
++    std::array<uintptr_t, 18> residencyKey = {};
+     id<MTLTexture> extraOutput = nil;
++    id<MTLTexture> interOutput = nil;
+     NSArray *resources = nil;
+     id<MTLFence> fence = nil;
+     bool busy = false;
+@@ -135,6 +136,7 @@ bool gpu_failed() const {
+     uintptr_t device = 0;
+     uint64_t ticket = 0;
+     id<MTLTexture> texture = nil;
++    id<MTLTexture> interTexture = nil;
+     std::weak_ptr<View> view;
+     unsigned slotIndex = 0;
+     double stepSeconds = 1.0 / 180.0;
+@@ -813,7 +815,7 @@ bool render_export(View &v, id command, bool metal4, id<MTLTexture> color, id<MT
+ void update_slot_residency(FrameSlot &slot, id<MTLTexture> c, id<MTLTexture> d, id<MTLTexture> m,
+                            id<MTLTexture> o, id<MTLTexture> ui, View &v) {
+     id objs[] = {c, d, m, o, v.color, v.depth, v.motion, v.generated, slot.constants, slot.completion,
+-                 ui, slot.extraOutput, v.fits, v.uiHistory, v.slopes, v.luma, v.cutCells};
++                 ui, slot.extraOutput, slot.interOutput, v.fits, v.uiHistory, v.slopes, v.luma, v.cutCells};
+     decltype(slot.residencyKey) next = {};
+     static_assert(sizeof(objs) / sizeof(objs[0]) == std::tuple_size<decltype(next)>::value);
+     for (size_t i = 0; i < next.size(); ++i) next[i] = (uintptr_t)(__bridge void *)objs[i];
+@@ -1015,13 +1017,21 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
+             v.swapPending = false;
+         }
+ 
+-        // Lazy-allocate per-slot extraOutput texture when 3x mode is active.
++        // Lazy-allocate per-slot extraOutput (t=2/3) and, when the caller composites HUD after
++        // MetalFX (ui == nil), a per-slot interOutput snapshot (t=1/3 HUDLESS) for UI preservation.
++        const bool wantInterSnapshot = want3x && !ui;
+         if (want3x && !slot.extraOutput) {
+             slot.extraOutput = tex(v.device, output.pixelFormat, f.uw, f.uh, MTLTextureUsageRenderTarget);
+             if (!slot.extraOutput) {
+                 return reject("ANR: 3x extra output texture allocation failed");
+             }
+         }
++        if (wantInterSnapshot && !slot.interOutput) {
++            slot.interOutput = tex(v.device, output.pixelFormat, f.uw, f.uh);
++            if (!slot.interOutput) {
++                return reject("ANR: 3x inter snapshot texture allocation failed");
++            }
++        }
+ 
+         const bool uiStats = !priming && status.uiMode == FSR4_ANR_UI_PRECOMPOSITED && now >= v.nextUIStats;
+         if (uiStats) v.nextUIStats = now + std::chrono::milliseconds(500);
+@@ -1164,7 +1174,37 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
+             };
+         }
+         if (metal4) {
+-            extras.retire = ^(id enc) { encode_helper(v, enc, true, Helper::Retire, nil, nil, nil, nil); };
++            id<MTLTexture> snapSrc = (phaseCount == 2 && wantInterSnapshot) ? output : nil;
++            id<MTLTexture> snapDst = (phaseCount == 2 && wantInterSnapshot) ? slot.interOutput : nil;
++            const MTLOrigin snapOrigin = MTLOriginMake(f.outputOffsetX, f.outputOffsetY, 0);
++            const MTLSize snapSize = MTLSizeMake(f.uw, f.uh, 1);
++            const bool needQueueBarrier = renderOutput;
++            extras.retire = ^(id enc) {
++                if (snapSrc && snapDst) {
++                    auto m4enc = (id<MTL4ComputeCommandEncoder>)enc;
++                    [m4enc barrierAfterEncoderStages:MTLStageDispatch
++                                 beforeEncoderStages:MTLStageBlit
++                                   visibilityOptions:MTL4VisibilityOptionDevice];
++                    if (needQueueBarrier) {
++                        [m4enc barrierAfterQueueStages:MTLStageAll
++                                          beforeStages:MTLStageBlit
++                                     visibilityOptions:MTL4VisibilityOptionDevice];
++                    }
++                    [m4enc copyFromTexture:snapSrc
++                               sourceSlice:0
++                               sourceLevel:0
++                              sourceOrigin:snapOrigin
++                                sourceSize:snapSize
++                                 toTexture:snapDst
++                          destinationSlice:0
++                          destinationLevel:0
++                         destinationOrigin:MTLOriginMake(0, 0, 0)];
++                    [m4enc barrierAfterEncoderStages:MTLStageBlit
++                                 beforeEncoderStages:MTLStageDispatch
++                                   visibilityOptions:MTL4VisibilityOptionDevice];
++                }
++                encode_helper(v, enc, true, Helper::Retire, nil, nil, nil, nil);
++            };
+         }
+         if (ok) {
+             id<MTLTexture> pairColor = directColor ? color : v.color;
+@@ -1177,6 +1217,21 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
+                                                   phases, targets, phaseCount, error, extras);
+         }
+         const bool encodedExtra = ok && phaseCount == 2;
++        if (encodedExtra && wantInterSnapshot && !metal4 && slot.interOutput) {
++            id<MTLBlitCommandEncoder> benc = [(id<MTLCommandBuffer>)command blitCommandEncoder];
++            if (benc) {
++                [benc copyFromTexture:output
++                          sourceSlice:0
++                          sourceLevel:0
++                         sourceOrigin:MTLOriginMake(f.outputOffsetX, f.outputOffsetY, 0)
++                           sourceSize:MTLSizeMake(f.uw, f.uh, 1)
++                            toTexture:slot.interOutput
++                     destinationSlice:0
++                     destinationLevel:0
++                    destinationOrigin:MTLOriginMake(0, 0, 0)];
++                [benc endEncoding];
++            }
++        }
+         if (metal4 && !ok) {
+             // A partial frame still owns its slot until any submitted work retires.
+             auto enc = [(id<MTL4CommandBuffer>)command computeCommandEncoder];
+@@ -1224,8 +1279,9 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
+                 release_slot_ticket_locked(state, dropped);
+             }
+             state.pendingExtras.push_back({
+-                (uintptr_t)f.device, ticket, slot.extraOutput, view, v.activeSlot,
+-                stepSec, PresentPhase::WaitingInterp, now
++                (uintptr_t)f.device, ticket, slot.extraOutput,
++                wantInterSnapshot ? slot.interOutput : nil,
++                view, v.activeSlot, stepSec, PresentPhase::WaitingInterp, now
+             });
+         }
+ 
+@@ -1253,8 +1309,10 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
+     }
+ }
+ 
+-int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket) {
++int fsr4_anr_on_present_event_ex(void *device, void **outExtraTexture, void **outInterTexture,
++                                 double *outStepSeconds, uint64_t *outTicket) {
+     if (outExtraTexture) *outExtraTexture = nullptr;
++    if (outInterTexture) *outInterTexture = nullptr;
+     if (outStepSeconds) *outStepSeconds = 0.0;
+     if (outTicket) *outTicket = 0;
+     if (fsr4_anr_selected_mode() != 2) return 0;
+@@ -1269,11 +1327,16 @@ int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outS
+         if (devKey && it->device != devKey) continue;
+         if (it->phase == PresentPhase::WaitingInterp) {
+             // First present after encode_frame: OutputInterpolated (t = 1/3).
+-            // Hand over t = 2/3 texture to insert immediately after, then wait for OutputReal.
++            // Hand over t = 2/3 texture (and optional t = 1/3 HUDLESS snapshot) to insert
++            // immediately after, then wait for OutputReal.
+             if (outExtraTexture) *outExtraTexture = (__bridge_retained void *)it->texture;
++            if (outInterTexture && it->interTexture) {
++                *outInterTexture = (__bridge_retained void *)it->interTexture;
++            }
+             if (outStepSeconds) *outStepSeconds = it->stepSeconds;
+             if (outTicket) *outTicket = it->ticket;
+             it->texture = nil;
++            it->interTexture = nil;
+             it->phase = PresentPhase::WaitingReal;
+             return 1;
+         }
+@@ -1285,6 +1348,10 @@ int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outS
+     return 0;
+ }
+ 
++int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket) {
++    return fsr4_anr_on_present_event_ex(device, outExtraTexture, nullptr, outStepSeconds, outTicket);
++}
++
+ void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented) {
+     if (!ticket) return;
+     auto &state = live_state();

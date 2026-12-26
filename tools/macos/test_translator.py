@@ -714,6 +714,42 @@ class Comparison(unittest.TestCase):
         with patch("sys.stderr"), self.assertRaises(SystemExit):
             t.main(["crossarch", "--run", "../ordinary"])
 
+    def test_anr_fg_env_forwarding_is_opt_in(self):
+        binary = self.root/"vodka.exe"
+        binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR")
+        binary.chmod(0o755)
+        game = self.root/"game"
+        self.config.write_text(json.dumps({"game": str(game), "wine": "wine", "gptk": "lib"}))
+        (self.root/"data").mkdir()
+        ec_host = self.root/"native.exe"
+        with patch.multiple(t, BINARY=binary, EC_HOST=ec_host), patch("builtins.print"), \
+                patch.object(t.setup, "wine_path", return_value=self.wine), \
+                patch.object(t.setup, "resolve_game", return_value=game), \
+                patch.object(t.setup, "gptk_path", return_value=self.lib), \
+                patch.object(t.setup, "digest", return_value="digest"), \
+                patch.object(t.setup, "compiler", return_value=self.root/"fxc"), \
+                patch.object(t.setup, "fsr4_settings", return_value={}), \
+                patch.object(t, "validate", return_value="4.0b4"), \
+                patch.object(t, "probe", return_value="passed"), \
+                patch.object(t.subprocess, "run") as run:
+            cmd = ["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--framegen"]
+            with patch.dict(os.environ, {"FSR4_FG": "anr3x", "FSR4_ANR_RUNTIME": "/opt/anr_runtime_v20", "D3DM_MTL4": "1"}):
+                t.main(cmd)
+            anr_env = run.call_args.kwargs["env"]
+            self.assertEqual(anr_env["FSR4_FG"], "anr3x")
+            self.assertEqual(anr_env["FSR4_ANR_RUNTIME"], "/opt/anr_runtime_v20")
+            self.assertEqual(anr_env["FSR4_GLOBAL_MODE"], "fullRG")
+            self.assertEqual(anr_env["FSR4_FG_SETTINGS"], "none")
+            self.assertEqual(anr_env["D3DM_MTL4"], "1")
+
+            with patch.dict(os.environ, {}, clear=False):
+                for key in ("FSR4_FG", "FSR4_ANR_RUNTIME", "FSR4_GLOBAL_MODE", "FSR4_FG_SETTINGS"):
+                    os.environ.pop(key, None)
+                t.main(cmd)
+            plain_env = run.call_args.kwargs["env"]
+            for key in ("FSR4_FG", "FSR4_ANR_RUNTIME", "FSR4_GLOBAL_MODE", "FSR4_FG_SETTINGS"):
+                self.assertNotIn(key, plain_env)
+
 
 if __name__ == "__main__":
     unittest.main()

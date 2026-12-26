@@ -575,8 +575,13 @@ def main(argv=None):
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
+                "FSR4_FG", "FSR4_ANR_RUNTIME", "FSR4_ANR_MPP", "FSR4_ANR_COLOR",
+                "FSR4_FG_SETTINGS", "FSR4_GLOBAL_MODE",
             ):
                 env[key] = value
+        if env.get("FSR4_FG") in ("anr", "anr2x", "anr3x"):
+            env.setdefault("FSR4_GLOBAL_MODE", "fullRG")
+            env.setdefault("FSR4_FG_SETTINGS", "none")
         if not args.benchmark:
             # Decoder diagnostics for #3. Keep timing comparisons isolated.
             for key in ("LARP_XMA_SIMD", "LARP_DSP_SIMD", "LARP_AUDIO_ASYNC"):
