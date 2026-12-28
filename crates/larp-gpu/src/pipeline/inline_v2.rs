@@ -504,6 +504,11 @@ pub(super) fn specialize(bytes: &[u8], hash: &str, base: &HostShader) -> Option<
     if !compute() || base.stage != HwStage::Cs {
         return None;
     }
+    if crate::rrraw::requested()
+        && u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::rr_raw)
+    {
+        return None;
+    }
     let mut c = Census::default();
     let result = (|| {
         exclude(bytes, hash, "compute", base, &mut c)?;

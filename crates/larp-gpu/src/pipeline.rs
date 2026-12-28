@@ -1714,6 +1714,10 @@ impl Translated {
 }
 
 impl Shader {
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -2417,6 +2421,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Opt-in full-res sun shadow twin tag (`1..=6` for checkerboard shadow pipelines, `0` otherwise).
+    half_sun: u8,
     order_histogram: bool,
     weather: Option<WeatherParticles>,
 }
@@ -2749,12 +2755,17 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let (half_sun, sun_hash) = match &shaders[..] {
+        [s] if s.stage == "compute" => (crate::sun_shadows::half(&s.hash), Some(s.hash.clone())),
+        _ => (0, None),
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
         builder,
+        half_sun,
         weather: if larp_shader::emit::host_metal() {
             shaders.iter().find_map(|s| {
                 WEATHER_PARTICLES.iter().find(|(h, _)| *h == s.hash.as_str()).map(|(_, w)| *w)
@@ -2767,7 +2778,27 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    if let (Some(hash), true) = (sun_hash, result >= 0 && !out.is_null()) {
+        // SAFETY: `object::hand_out` just initialized `*out` with a valid COM pointer.
+        let made = unsafe { *out };
+        crate::sun_shadows::note(&hash, made as usize, || {
+            object::add_ref(made);
+        });
+    }
+    result
+}
+
+/// Returns `this`, or its full-resolution per-pixel sun-shadow twin when
+/// `LARP_FULL_SUN_SHADOWS=1` and the twin's host pipeline is ready.
+pub(crate) fn whole_sun(this: This) -> This {
+    if this.is_null() {
+        return this;
+    }
+    match crate::sun_shadows::instead(pipeline(this).half_sun) {
+        Some(p) if host_pipeline(p as This).is_some() => p as This,
+        _ => this,
+    }
 }
 
 /// Device method.
@@ -2900,6 +2931,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at += size;
     }
+    depth16_bias::apply(&mut graphics);
     hand_out(shaders, Some(record.finish_graphics(graphics)), record, iid, out)
 }
 
@@ -2924,7 +2956,9 @@ mod blobs;
 pub(crate) mod evidence;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
+mod depth16_bias;
 pub(crate) mod host;
+mod light_vs;
 pub(crate) mod samplers;
 pub(crate) mod headroom;
 mod make;

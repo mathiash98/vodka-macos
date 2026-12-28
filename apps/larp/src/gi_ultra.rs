@@ -22,6 +22,9 @@ const SHIPPED: [[f32; 4]; 4] = [
 
 /// Validate all twelve entries before changing the prepared copy. Use the
 /// console's Medium ranges without touching Ultra's resolution or ray count.
+/// When `LARP_WATER_REFLECT_FIX=1`, also keep Ultra's 3rd reflection switch
+/// (water) at the title's intended half-grid so water reflections remain
+/// intact on Apple Silicon (WinMac 812f4a9).
 pub(super) fn repair(table: &mut [u8]) -> bool {
     if table.len() != SIZE {
         return false;
@@ -40,20 +43,42 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
         let start = ROW + range;
         table.copy_within(start..start + 16, 3 * ROW + range);
     }
+    if water_reflect_fix_enabled() && ultra_water(table) {
+        tracing::info!("reflections: Ultra water reflections kept at title half-grid (LARP_WATER_REFLECT_FIX=1)");
+    }
     true
 }
 
-/// A level's three switches for the half grid, one for each kind of surface.
+/// A level's three switches for the half grid, one for each kind of surface
+/// (opaque, translucent/glass, water).
 const HALF_GRID: usize = 0x20;
 const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const FULL: [u8; 12] = [0; 12];
+/// Full-grid reflections for opaque and glass, keeping water at half-grid so
+/// water reflections do not disappear on Apple M5 / family 10 (WinMac 0fce871).
+const FULL_BUT_WATER: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
 
-/// The places in `table` to write [`FULL`] over [`HALF`]: every level below Ultra. None if a
-/// level is not as shipped.
+fn water_reflect_fix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_REFLECT_FIX").ok().as_deref() == Some("1"))
+}
+
+fn ultra_water(table: &mut [u8]) -> bool {
+    let at = 3 * ROW + HALF_GRID;
+    let known = table.len() == SIZE && table[at..at + FULL.len()] == FULL;
+    if known {
+        table[at..at + FULL.len()].copy_from_slice(&FULL_BUT_WATER);
+    }
+    known
+}
+
+/// The places in `table` to write full-grid switches over [`HALF`]: every level
+/// below Ultra. None if a level is not as shipped.
 fn half_grids(table: &[u8]) -> Option<[usize; 3]> {
     let at = |row: usize| row * ROW + HALF_GRID;
     let is = |row: usize, grid: [u8; 12]| table.get(at(row)..at(row) + grid.len()) == Some(&grid[..]);
-    ((0..3).all(|row| is(row, HALF)) && is(3, FULL)).then_some([at(0), at(1), at(2)])
+    ((0..3).all(|row| is(row, HALF)) && (is(3, FULL) || is(3, FULL_BUT_WATER)))
+        .then_some([at(0), at(1), at(2)])
 }
 
 /// Has reflections traced on the full grid at every level, if the option asks
@@ -77,12 +102,71 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
         tracing::warn!("reflections: unrecognized quality table, left as it is");
         return;
     };
+    let target = if water_reflect_fix_enabled() { &FULL_BUT_WATER } else { &FULL };
     // One level alone may change: each is whole by itself.
     // SAFETY: as above.
-    match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, &FULL) }) {
+    match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, target) }) {
+        Ok(()) if water_reflect_fix_enabled() => {
+            tracing::info!("reflections: full detail at every quality level, water kept at title half-grid (LARP_WATER_REFLECT_FIX=1)")
+        }
         Ok(()) => tracing::info!("reflections: full detail at every quality level"),
         Err(e) => tracing::warn!("reflections: full detail not set at every level: {e}"),
     }
+}
+
+/// Quarter-rate reflection rays (ported from `sethwololo/tempo` `rtrays.rs`,
+/// opt-in via `LARP_TEMPO_REFLECT_RAYS=1`): lifts the 0.2 glass ray ceiling and
+/// grazing-angle ray skipping so glass and grazing surfaces trace 1 ray per 4
+/// render pixels instead of 1 per 16.
+///
+/// # Safety
+/// `base` is the mapped retail image with hash `hash`; no title thread runs yet.
+pub(super) unsafe fn quarter_reflection_rays(hash: &str, base: usize) {
+    if std::env::var("LARP_TEMPO_REFLECT_RAYS").ok().as_deref() != Some("1") {
+        return;
+    }
+    if hash != BUILD {
+        return;
+    }
+    // Three `vminss xmm0, xmm0, [ceiling]` loads redirected to the budget xmm0
+    // already holds (opaque, see-through/glass, water).
+    const CEILINGS: [(usize, [u8; 8], [u8; 8]); 3] = [
+        (0x358_EDBE, [0xC5, 0xFA, 0x5D, 0x05, 0xBA, 0xB7, 0x5B, 0x07], [0xC5, 0xFA, 0x5D, 0x05, 0x32, 0xF2, 0x5B, 0x03]),
+        (0x358_EE59, [0xC5, 0xFA, 0x5D, 0x05, 0x23, 0xB7, 0x5B, 0x07], [0xC5, 0xFA, 0x5D, 0x05, 0x9B, 0xF1, 0x5B, 0x03]),
+        (0x358_EEE8, [0xC5, 0xFA, 0x5D, 0x05, 0x98, 0xB6, 0x5B, 0x07], [0xC5, 0xFA, 0x5D, 0x05, 0x10, 0xF1, 0x5B, 0x03]),
+    ];
+    let mut lifted = 0usize;
+    for (rva, old, new) in CEILINGS {
+        // SAFETY: exact byte-checked patch before any title thread starts.
+        match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+            Ok(()) => lifted += 1,
+            Err(e) => tracing::warn!(rva = format_args!("{rva:#x}"), "reflections: quarter ceiling patch skipped: {e}"),
+        }
+    }
+    // Remap range `[-1.0, -0.5, -1.0, -1.0]` gives every viewing angle its ray.
+    const EVERY_ANGLE: [f32; 4] = [-1.0, -0.5, -1.0, -1.0];
+    let mut every_bytes = [0u8; 16];
+    for (i, v) in EVERY_ANGLE.iter().enumerate() {
+        every_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let start = base + TABLE as usize;
+    let mut remapped = 0usize;
+    for row in 0..4 {
+        for range in RANGES {
+            let at = start + row * ROW + range;
+            // SAFETY: inside the 4-row table in the mapped image before title threads start.
+            let mut cur = [0u8; 16];
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, cur.as_mut_ptr(), 16) };
+            if unsafe { larp_loader::patch(at, &cur, &every_bytes) }.is_ok() {
+                remapped += 1;
+            }
+        }
+    }
+    tracing::info!(
+        ceilings_lifted = lifted,
+        angle_remaps = remapped,
+        "reflections: quarter-rate reflection rays active (LARP_TEMPO_REFLECT_RAYS=1)"
+    );
 }
 
 #[cfg(test)]

@@ -53,6 +53,13 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_MACOS_VIEW_SCAN",
     "LARP_MACOS_SPLIT_UNORM",
     "LARP_MACOS_MESH_PACK",
+    "LARP_MACOS_AGX_FAST_VALU",
+    "LARP_MACOS_DEAD_BARRIERS",
+    "LARP_RAY_BIN_OPT",
+    "LARP_GUARDED_SELECTS",
+    "LARP_LDS_WAITS",
+    "LARP_HALVES_LOCAL_FOR",
+    "LARP_LIGHT_LIMITS",
     // A raw RGB32 view needs matching byte loads, even in a warmed cache.
     "LARP_RGB32_RAW",
     "LARP_PLACE_VALUES",

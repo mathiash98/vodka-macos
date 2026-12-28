@@ -1762,5 +1762,24 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // Weather particle visibility prepass (64974027a11daa59): Apple's Metal IR
+    // converter rejects 64-bit 2D texture atomics (`dx.op.atomicBinOp.i64`),
+    // marking the entire prepass PSO as a no-op and starving the lit rain
+    // passes (89e9ab1395b5d1c9, 175b7bea0cfc9a9c). `v11`/`v12` are already
+    // initialized by `v_mov_b32` at 0x0e84..0x0e88, so replacing only
+    // `image_atomic_umax` at 0x0e8c..0x0e94 with NOPs eliminates the
+    // unsupported i64 texture atomic while preserving stencil, occlusion, and
+    // alpha cutout alongside `RAIN_PREPASS` (0x0ea8..0x0eb0).
+    Code {
+        len: 4416,
+        fnv: 0x13f0_69f6_805e_466c,
+        from: 0x0e8c,
+        to: 0x0e94,
+        every_host: true,
+        words: &[
+            0xBF80_0000, // s_nop 0 (drop unsupported image_atomic_umax i64)
+            0xBF80_0000, // s_nop 0
+        ],
+    },
 ]
 }

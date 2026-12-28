@@ -503,9 +503,12 @@ fn translate_uncached(c: &[u8], variant: Variant, strips: Strips) -> Result<Host
         Variant::Base | Variant::BaseUnpromoted => emit::translate(c),
         Variant::Quad | Variant::QuadUnpromoted => emit::translate_quad_masked(c),
     };
-    emit::with_postfx_strips(strips, || match variant {
-        Variant::BaseUnpromoted | Variant::QuadUnpromoted => emit::with_promote_cbvs_disabled(translate),
-        _ => translate(),
+    let strict_light = crate::light_limits::strict_for(c);
+    emit::with_light_limits_strict(strict_light, || {
+        emit::with_postfx_strips(strips, || match variant {
+            Variant::BaseUnpromoted | Variant::QuadUnpromoted => emit::with_promote_cbvs_disabled(translate),
+            _ => translate(),
+        })
     })
     .map_err(|e| e.to_string())
 }
@@ -559,7 +562,7 @@ fn basis(state: &BuildState, table: Option<&Manifest>, container: &[u8], variant
     let Some(profile) = state.profile else {
         return KeyBasis::Source;
     };
-    if !state.ready || strips.any() {
+    if !state.ready || strips.any() || crate::light_limits::strict_for(container) {
         return KeyBasis::Source;
     }
     let covered = match variant {
@@ -603,7 +606,8 @@ fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strip
     let id = variant_id(variant);
     let wave32 = state.settings.wave32;
     let diagnostics = emit::differs_by_diagnostics(container);
-    let rules = postfx_key(emit::rules_for(container), strips);
+    let strict_light = crate::light_limits::strict_for(container);
+    let rules = light_limits_key(postfx_key(emit::rules_for(container), strips), strict_light);
     let source = cache_key(id, &state.source, wave32, diagnostics, &rules, container);
     let mut lookup = Lookup {
         key: source,
@@ -792,6 +796,16 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
         u8::from(strips.dof),
         u8::from(strips.heat_haze),
     ]);
+    *hasher.finalize().as_bytes()
+}
+
+fn light_limits_key(rules: [u8; 32], strict_light: bool) -> [u8; 32] {
+    if !strict_light {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"light limits strict");
     *hasher.finalize().as_bytes()
 }
 

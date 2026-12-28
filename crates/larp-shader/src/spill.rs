@@ -30,7 +30,7 @@ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let _zone = larp_tracy::zone!("shader: build IR");
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
-    Ok(p)
+    Ok(crate::emit::hit_cells::apply(p))
 }
 
 /// Whether `native` is a compute program that keeps its root parameters in

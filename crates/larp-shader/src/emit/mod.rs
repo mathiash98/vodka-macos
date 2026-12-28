@@ -112,6 +112,8 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
+pub(crate) mod hit_cells;
+mod young_light;
 pub use by_hash::{classifier_uint, code_key, rgb32_raw, rules_for};
 // rr-raw:begin
 pub use by_hash::{RR_RAW, RrRaw, rr_raw};
@@ -153,7 +155,7 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
-pub use rect::rect_list_gs;
+pub use rect::{Culled, conservative_gs, rect_list_gs};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
     PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
@@ -265,6 +267,25 @@ pub fn host_rx_9000() -> bool {
     RX_9000.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    static LIGHT_LIMITS_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with fast floating-point passes (`FAST_FP`, `FAST_MUL_LEGACY`,
+/// `CLASS_CONE_MUL`) masked off on this thread so temporal indirect-light
+/// accumulation programs keep console float limits (`LARP_LIGHT_LIMITS=1`).
+pub fn with_light_limits_strict<R>(strict: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIGHT_LIMITS_STRICT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LIGHT_LIMITS_STRICT.with(|c| c.replace(strict));
+    let _guard = Restore(prev);
+    f()
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass except fast floating-point math on AMD devices
@@ -302,12 +323,17 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
-    if !host_is_amd() {
+    let base = if !host_is_amd() {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
         passes.rx_9000
     } else {
         passes.radeon
+    };
+    if LIGHT_LIMITS_STRICT.with(|c| c.get()) {
+        base & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
+    } else {
+        base
     }
 }
 
@@ -443,6 +469,88 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 /// (`container::hash`). For containers made elsewhere (shader replacement).
 pub fn container_digest(container: &[u8]) -> [u8; 16] {
     container::hash(container.get(20..).unwrap_or_default())
+}
+
+/// Opt-in Pass 30 (`LARP_RAY_BIN_OPT=1`, default off, ported from Nerr/larp-nerr a93be125):
+/// rewrites Wave32 ray-binning waterfall histogram loops into O(1) `dx.op.waveMatch.i32` +
+/// `FirstbitLo` / `Countbits` representative `InterlockedAdd`.
+pub fn ray_bin_opt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_RAY_BIN_OPT")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// Opt-in exact guarded-select elimination (`LARP_GUARDED_SELECTS=1`, default off, ported from
+/// EMU-XBOX / neon-tequila `opt/guards.rs`): removes selects whose every reader demands one side.
+pub fn guarded_selects_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_GUARDED_SELECTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// Opt-in LDS barrier elision for commutative no-return atomics (`LARP_LDS_WAITS=1`, default off,
+/// ported from WinMac #750): removes redundant split-wave group barriers between consecutive
+/// commutative LDS atomics (`ds_add_u32`, `ds_or_b32`, etc.) when no UAV writes rely on them.
+pub fn lds_waits_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_LDS_WAITS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// The 27 M5-verified Wave64 compute shaders from WinMac `98853f5` (`WINMAC_HALVES_LOCAL_FOR=known`)
+/// that run cleanly with each 32-lane half as an independent SIMD32 wave (measured 3.4 -> 2.0 ms
+/// GPU/frame on Apple M5; excludes the 2 shaders that flickered tree shadows).
+const HALVES_LOCAL_KNOWN: [&str; 27] = [
+    "0a5d4f9047b3dce4", "0c028454b58543f0", "11eeb27c2d15980d", "136986812880cead", "17af15c4015cb4b6",
+    "191ecaed66eea3b1", "2809db6c31de483d", "2cc4c197ee29e291", "2cfa4a6ad9ef005a", "2da4beb386509b77",
+    "2f03a2df10503cef", "31d703207b51549a", "51e19585b4753814", "55679a0547649d0b", "5c6224a6bc3a4066",
+    "65de113e23fa4fdd", "7168dd781ca7efb9", "71883e40620a567a", "7b2c3c1db2298f44", "804b342cb4b9d1e9",
+    "a53a7977fe762268", "ab5455fc6abb804f", "b7953a05b189dfc1", "bad01f53f53248e5", "c4183d3cbee28e8e",
+    "d3e5b737ea7cc150", "fdd56d97a806bcca",
+];
+
+/// Opt-in per-shader local Wave32 lowering (`LARP_HALVES_LOCAL_FOR=known|1|<hash,...>`, default off,
+/// ported from WinMac `98853f5`).
+pub fn halves_local_for(c: &Container) -> bool {
+    static RULE: std::sync::OnceLock<(bool, Vec<String>)> = std::sync::OnceLock::new();
+    let (all, only) = RULE.get_or_init(|| {
+        let raw = std::env::var("LARP_HALVES_LOCAL_FOR").unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || matches!(trimmed, "0" | "off" | "false" | "no") {
+            return (false, Vec::new());
+        }
+        if matches!(trimmed, "1" | "all" | "true" | "on") {
+            return (true, Vec::new());
+        }
+        let expanded = if trimmed.eq_ignore_ascii_case("known") {
+            HALVES_LOCAL_KNOWN.join(",")
+        } else {
+            trimmed.to_owned()
+        };
+        let hashes: Vec<String> = expanded
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        (false, hashes)
+    });
+    if *all {
+        return true;
+    }
+    if only.is_empty() {
+        return false;
+    }
+    let hex = format!("{:016x}", key::program_id(&c.raw));
+    only.iter().any(|h| h == &hex)
 }
 
 /// A translated shader and what the host binds for it.
@@ -1414,6 +1522,19 @@ fn choose_form(
         && native.wave64
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            return local.map(|(shader, _)| shader);
+        }
+    }
+    // Opt-in WinMac M5 wave-halves local lowering (`LARP_HALVES_LOCAL_FOR=known|1|<hashes>`):
+    // runs the selected console wave64 compute shaders as independent 32-lane waves without
+    // cross-half LDS exchange handovers.
+    if halves_local_for(c)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {

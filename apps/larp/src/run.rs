@@ -416,10 +416,21 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { gi_ultra::quarter_reflection_rays(&hash, image.base()) };
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
+    if larp_game::identify(&hash).is_some() {
+        // Opt-in visual tweaks (zero shader-cache cost).
+        // SAFETY: retail image mapped at base, no title threads started yet.
+        unsafe {
+            crate::sun_reach::install(image.base());
+            crate::sun_shadow::install(image.base());
+            crate::finer::install(image.base());
+        }
+    }
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     if !stand_in {

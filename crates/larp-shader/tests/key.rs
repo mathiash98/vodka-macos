@@ -663,7 +663,9 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "SET",
         EnvCache("LARP_F16_NATIVE"),
     ),
+    ("emit/lower/agx_valu.rs", "agx_fast_valu", "ON", EnvCache("LARP_MACOS_AGX_FAST_VALU")),
     ("emit/lower/native16.rs", "enabled", "REQUESTED", EnvCache("LARP_MACOS_NATIVE_F16")),
+    ("emit/young_light.rs", "entries", "ENTRIES", Memo),
     ("emit/by_hash/rr_raw.rs", "tls", "RR_RAW_SCOPE", ThreadScope),
     ("emit/f16native.rs", "tls", "ATTEMPTS", ThreadScope),
     ("emit/f16native.rs", "module", "TALLY", Diagnostics),
@@ -772,6 +774,12 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "MODE",
         EnvCache("LARP_PROMOTE_CBVS"),
     ),
+    (
+        "emit/lower.rs",
+        "dead_barriers_enabled",
+        "ON",
+        EnvCache("LARP_MACOS_DEAD_BARRIERS"),
+    ),
     ("emit/lower.rs", "valu_op", "LOCAL", EnvCache("LARP_LOCAL_LANE_READS")),
     (
         "emit/meshexact.rs",
@@ -796,6 +804,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),
     ("emit/mod.rs", "tls", "FELL_BACK", ThreadScope),
+    ("emit/mod.rs", "tls", "LIGHT_LIMITS_STRICT", ThreadScope),
     ("emit/mod.rs", "tls", "PLACEMENT_SKIP", Diagnostics),
     ("emit/mod.rs", "tls", "PLACEMENT_AUDIT", Diagnostics),
     ("emit/mod.rs", "kept_text", "KEPT", Memo),
@@ -804,6 +813,84 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "corner_index_mask",
         "ON",
         EnvCache("LARP_MESH_EDGE_FLAGS"),
+    ),
+    (
+        "emit/mod.rs",
+        "ray_bin_opt_enabled",
+        "ENABLED",
+        EnvCache("LARP_RAY_BIN_OPT"),
+    ),
+    (
+        "emit/mod.rs",
+        "guarded_selects_enabled",
+        "ENABLED",
+        EnvCache("LARP_GUARDED_SELECTS"),
+    ),
+    (
+        "emit/mod.rs",
+        "lds_waits_enabled",
+        "ENABLED",
+        EnvCache("LARP_LDS_WAITS"),
+    ),
+    (
+        "emit/mod.rs",
+        "halves_local_for",
+        "RULE",
+        EnvCache("LARP_HALVES_LOCAL_FOR"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "fidelity_rt_enabled",
+        "ON",
+        EnvCache("LARP_FIDELITY_RT"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_pack_enabled",
+        "ON",
+        EnvCache("LARP_TEMPO_PACK"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_rt_enabled",
+        "ON",
+        EnvCache("LARP_TEMPO_RT"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_corner_history",
+        "ON",
+        EnvCache("LARP_RT_LIGHT_HISTORY"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_long_light_history",
+        "ON",
+        EnvCache("LARP_RT_LIGHT_HISTORY"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_few_rays",
+        "ON",
+        EnvCache("LARP_RT_REFLECTION_HISTORY"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_long_cache_cells",
+        "ON",
+        EnvCache("LARP_RT_CACHE_CELLS"),
+    ),
+    (
+        "emit/by_hash.rs",
+        "tempo_young_light",
+        "ON",
+        EnvCache("LARP_RT_YOUNG_LIGHT"),
+    ),
+    (
+        "emit/hit_cells.rs",
+        "asked",
+        "ON",
+        EnvCache("LARP_RT_HIT_LIGHT"),
     ),
     ("emit/postfx.rs", "tls", "STRIPS", ThreadScope),
     (
@@ -863,6 +950,11 @@ fn classified(path: &str, name: &str) -> bool {
             ("emit/host.rs", "LARP_D3D12_DEBUG" | "LARP_WARP")
                 // Selects per-pair relinking after both base translations.
                 | ("emit/mesh_link.rs", "LARP_MESH_DECLARED_PRUNE")
+                // Per-shader keyed inside `by_hash::rules_for`.
+                | ("emit/by_hash.rs", "LARP_FIDELITY_RT" | "LARP_TEMPO_PACK" | "LARP_TEMPO_RT"
+                    | "LARP_RT_LIGHT_HISTORY" | "LARP_RT_REFLECTION_HISTORY"
+                    | "LARP_RT_CACHE_CELLS" | "LARP_RT_YOUNG_LIGHT")
+                | ("emit/hit_cells.rs", "LARP_TEMPO_RT" | "LARP_RT_HIT_LIGHT")
                 | ("emit/validator.rs" | "emit/buffer_tests.rs", "LARP_DXIL")
         )
         || (path == "emit/key.rs" && EMULATION.contains(&name))
