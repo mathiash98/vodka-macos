@@ -174,6 +174,7 @@ class Comparison(unittest.TestCase):
                 LARP_MACOS_CACHED_DRAWS="1", LARP_METALFX_FG_OUTPUT_REAL="1",
                 LARP_THIN_PRIORITY="normal-unthrottled", LARP_THIN_TRACE_MS="1", LARP_THIN_COMMAND_MS="5",
                 LARP_MACOS_AUDIO_STEADY="1", LARP_MACOS_FG_COLOR_GUARD="1", LARP_METALFX_FG_GUARD="0",
+                LARP_ANTI_LAG="1", LARP_INPUT_FRESH="1",
                 LARP_ANISOTROPY="16", LARP_PHOTO_DIR="/Volumes/Example/My Photos", LARP_RAIN_FIX="1",
             )
             with patch.dict(os.environ, overrides):

@@ -1414,6 +1414,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    let anti_lag_came = crate::anti_lag::on().then(std::time::Instant::now);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     let order = guest_order(this);
@@ -1448,6 +1449,13 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(came) = anti_lag_came
+        && planes > 0
+        && !plane_parameters.is_null()
+    {
+        // SAFETY: the title passes `planes` plane descriptions.
+        crate::anti_lag::presents(frame, unsafe { (*plane_parameters).token }, came);
+    }
     let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
