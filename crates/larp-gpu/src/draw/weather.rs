@@ -27,24 +27,43 @@ static LATEST: Mutex<Option<Count>> = Mutex::new(None);
 
 impl Count {
     fn copy(&self, list: &HostList, draw: Option<&Arc<Shadow>>) {
-        let (Some(from), Some(to)) = (self.from.upgrade(), self.to.upgrade()) else { return };
-        // A 4-byte prefix can resolve to a different registered shadow
-        // than the full descriptor. Recheck the exact ranges bound above.
-        if draw.is_some_and(|actual| !Arc::ptr_eq(actual, &to))
-            || !shadow::find(self.count, self.count_len).is_some_and(|now| Arc::ptr_eq(&now, &from))
-            || !shadow::find(self.args, self.args_len).is_some_and(|now| Arc::ptr_eq(&now, &to))
-        {
+        let Some(from) = self.from.upgrade().or_else(|| shadow::find(self.count, self.count_len)) else {
+            return;
+        };
+        let Some(to) = draw
+            .cloned()
+            .or_else(|| self.to.upgrade())
+            .or_else(|| shadow::find(self.args, self.args_len))
+        else {
+            return;
+        };
+        if !shadow::find(self.count, self.count_len).is_some_and(|now| Arc::ptr_eq(&now, &from)) {
+            return;
+        }
+        if draw.is_none() && !shadow::find(self.args, self.args_len).is_some_and(|now| Arc::ptr_eq(&now, &to)) {
+            return;
+        }
+        if from.left(self.count) < 4 || to.left(self.args) < 8 {
             return;
         }
         let src = from.offset(self.count);
         let dst = to.offset(self.args) + 4;
-        // A single resource needs an intermediate buffer. Keep the original
-        // arguments instead of issuing an illegal self-copy.
-        if from.buffer == to.buffer {
+        let same_buffer = from.buffer == to.buffer;
+        // D3D12/Metal allow CopyBufferRegion within one buffer as long as the
+        // 4-byte source and destination ranges do not overlap.
+        if same_buffer && src.abs_diff(dst) < 4 {
             return;
         }
-        from.refresh(list, self.count, 4, Ask::sized(Who::CopySource, 4));
-        to.refresh(list, self.args + 4, 4, Ask::sized(Who::CopyDest, 4));
+        if from.only_held() {
+            from.owned_use(list, self.count, 4, Ask::sized(Who::CopySource, 4));
+        } else {
+            from.refresh(list, self.count, 4, Ask::sized(Who::CopySource, 4));
+        }
+        if to.only_held() {
+            to.owned_use(list, self.args + 4, 4, Ask::sized(Who::CopyDest, 4));
+        } else {
+            to.refresh(list, self.args + 4, 4, Ask::sized(Who::CopyDest, 4));
+        }
         to.gpu_writes(list, self.args + 4, 4);
         wait_for_copy(list, Wait::CopyBefore, &from.buffer, Some(&to.buffer));
         list.note_gpu_work();
@@ -52,6 +71,19 @@ impl Count {
         // count and the second dword of the arguments, without overlap.
         unsafe { list.list.CopyBufferRegion(&to.buffer, dst, &from.buffer, src, 4) };
         wait_for_copy(list, Wait::CopyAfter, &from.buffer, Some(&to.buffer));
+        if draw.is_some() {
+            static LOGGED_DRAW_COPY: std::sync::Once = std::sync::Once::new();
+            LOGGED_DRAW_COPY.call_once(|| {
+                tracing::debug!(
+                    count = format_args!("{:#x}", self.count),
+                    args = format_args!("{:#x}", self.args),
+                    same_buffer,
+                    src,
+                    dst,
+                    "weather particles: executed CopyBufferRegion into indirect draw args"
+                );
+            });
+        }
     }
 }
 
@@ -59,7 +91,7 @@ impl State {
     fn weather_count(&self, p: &HostPipeline) -> Option<Count> {
         let (mut count, mut args) = (None, None);
         for stage in &p.stages {
-            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table) {
+            for u in stage.translated().used.iter().filter(|u| matches!(u.root, RootType::Table | RootType::Other(_))) {
                 if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
                     continue;
                 }
@@ -106,9 +138,6 @@ impl State {
             }
             Some(WeatherParticles::Update) => {
                 self.weather_pending = None;
-                if let Ok(mut pair) = LATEST.lock() {
-                    *pair = None;
-                }
             }
             _ => {}
         }
@@ -124,9 +153,47 @@ impl State {
         }
     }
 
-    /// Bind the innermost live shadow for the actual read range. The staged
-    /// descriptor may refer to an enclosing buffer that never saw the UAV
-    /// writes. Keep the original descriptor for unrelated shaders and views.
+    /// Resolve a promoted root SRV (`promoted_srvs`, e.g. the 4-byte live
+    /// particle count read by `Sort`, `EndUpdate`, and `Update`) against the
+    /// innermost live shadow copy rather than a fed-heap or enclosing buffer.
+    pub(super) fn weather_srv_gpu(
+        &mut self,
+        list: &HostList,
+        view: &View,
+        need: u64,
+    ) -> Lookup<(u64, u32)> {
+        let Some((addr, len, typed)) = crate::descriptor::host::weather_buffer(view, false) else {
+            return Ok(None);
+        };
+        if !typed && !crate::regions::in_taken(addr as usize, len as usize) {
+            return Ok(None);
+        }
+        let Some(live) = shadow::try_find(addr, len.min(16))? else { return Ok(None) };
+        let avail = len.min(live.left(addr));
+        if avail == 0 {
+            return Ok(None);
+        }
+        if live.only_held() {
+            live.owned_use(list, addr, avail, Ask::sized(Who::TableSrv, avail));
+        } else {
+            live.refresh(list, addr, avail, Ask::sized(Who::TableSrv, avail));
+        }
+        let offset = live.offset(addr);
+        let gpu = live.gpu(addr);
+        let bias = (offset & 15) as u32;
+        if avail >= need && offset >= u64::from(bias) && gpu >= u64::from(bias) {
+            return Ok(Some((gpu - u64::from(bias), bias)));
+        }
+        let copy_len = avail.min(need);
+        let Some(va) = list.card_srv_padded(&live, addr, copy_len, need).filter(|&va| va != 0) else {
+            return Ok(None);
+        };
+        Ok(Some((va, 0)))
+    }
+
+    /// Bind the innermost live shadow for the actual read/write range. The
+    /// staged descriptor may refer to an enclosing buffer that never saw the
+    /// UAV writes. Keep the original descriptor for unrelated shaders and views.
     pub(super) fn weather_slot(
         &mut self,
         list: &HostList,
@@ -142,27 +209,35 @@ impl State {
         let Some((addr, len, typed)) = crate::descriptor::host::weather_buffer(view, uav) else {
             return Ok(None);
         };
-        if uav && !typed {
-            // Raw and structured UAVs already have a suitable host descriptor.
-            return Ok(None);
-        }
         if (uav || !typed) && !crate::regions::in_taken(addr as usize, len as usize) {
             return Ok(None);
         }
-        let Some(live) = shadow::try_find(addr, len)? else { return Ok(None) };
+        let Some(live) = shadow::try_find(addr, len.min(16))? else { return Ok(None) };
+        if uav
+            && (live.host_shape().1.0
+                & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0)
+                == 0
+        {
+            return Ok(None);
+        }
         let offset = live.offset(addr);
         let bias = offset & 15;
-        if live.left(addr) < len || !bias.is_multiple_of(4) || (uav && bias != 0) {
+        let avail = len.min(live.left(addr));
+        if avail == 0 || !bias.is_multiple_of(4) || (uav && bias != 0) {
             return Ok(None);
         }
         let slot = self.single(heap_key, host).ok_or(UploadUnavailable)?;
         let who = if uav { Who::TableUav } else { Who::TableSrv };
-        live.refresh(list, addr, len, Ask::sized(who, len));
-        if uav {
-            live.gpu_writes(list, addr, len);
-            host.raw_uav_at(slot, &live.buffer, offset, len);
+        if live.only_held() {
+            live.owned_use(list, addr, avail, Ask::sized(who, avail));
         } else {
-            host.raw_at(slot, &live.buffer, offset - bias, len + bias);
+            live.refresh(list, addr, avail, Ask::sized(who, avail));
+        }
+        if uav {
+            live.gpu_writes(list, addr, avail);
+            host.raw_uav_at(slot, &live.buffer, offset, avail);
+        } else {
+            host.raw_at(slot, &live.buffer, offset - bias, avail + bias);
             host.set_shift(slot, bias as u32);
         }
         Ok(Some(slot))

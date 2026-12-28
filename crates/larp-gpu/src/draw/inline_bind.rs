@@ -230,6 +230,7 @@ impl State {
                 return semantic_null(view, |shape, kind| self.null_view_of_shape(key, host, shape, kind));
             };
             if view.fed
+                && crate::pipeline::weather_particles(self.pipeline as This).is_none()
                 && let Some((at, len)) = input.bytes
                 && len != 0
                 && at.checked_add(u64::from(len)).is_some()
