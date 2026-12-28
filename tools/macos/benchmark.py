@@ -129,8 +129,12 @@ def interpolation_counts(lines, start, end):
                 generated_fps=round(generated / elapsed, 3), present_fps=round((real + generated) / elapsed, 3))
 
 
+def scaled_size(output, scale):
+    return "x".join(str(round(int(side) * scale)) for side in output.split("x"))
+
+
 def inspect(lines, route, seconds, reference, playback=None, *, frame_rows=None,
-            resolution="1920x1080", frame_generation="off", series_s=False, draw_distance=None):
+            resolution="1920x1080", frame_generation="off", series_s=False, draw_distance=None, render_scale=1.0):
     lines = [rates.plain_line(line) for line in lines]
     # Metal may recover at load and keep presenting. Report the fault even
     # if the route controller later stops before there is a score to reject.
@@ -171,7 +175,7 @@ def inspect(lines, route, seconds, reference, playback=None, *, frame_rows=None,
     rates_in_run = [line for line in lines if "macOS frame rates " in line
                     and start + skip <= rates.timestamp(line.split()[0]).timestamp() < start + seconds]
     console = "Series S" if series_s else "Series X"
-    render = "1280x720" if series_s else resolution
+    render = "1280x720" if series_s else scaled_size(resolution, render_scale)
     result["preset"] = dict(console=console, render=render, output=resolution,
                             upscaler="MetalFX", fps_cap=0 if series_s else 30, ray_tracing="hardware",
                             frame_generation=frame_generation)
@@ -221,9 +225,13 @@ def inspect(lines, route, seconds, reference, playback=None, *, frame_rows=None,
         if kinds & {"route", "system pause"}:
             result["comparable"] = False
     evaluated = [line for line in lines if "MetalFX: first frame evaluated " in line]
-    rendered = (len(evaluated) == 1
-                and re.search(rf"\binput={render} output={resolution}\b", evaluated[0])
+    sizes = re.search(rf"\binput=(\d+)x(\d+) output={resolution}\b", evaluated[0]) if len(evaluated) == 1 else None
+    # The title rounds a scaled render size itself, so allow a few pixels. Native has to be exact.
+    slack = 0 if series_s or render_scale == 1 else 8
+    rendered = (sizes and all(abs(int(got) - int(want)) <= slack for got, want in zip(sizes.groups(), render.split("x")))
                 and rates.timestamp(evaluated[0].split()[0]).timestamp() <= start - 3)
+    if rendered:
+        result["preset"]["render"] = f"{sizes[1]}x{sizes[2]}"
     if not (any(line.startswith("console ") and f"Xbox {console}" in line for line in lines)
             and rendered
             and any("host ray tracing: on" in line for line in lines)
@@ -240,10 +248,10 @@ def inspect(lines, route, seconds, reference, playback=None, *, frame_rows=None,
                 or (draw_distance is not None and scales != [draw_distance])):
             reject("Series S draw distance did not match the requested preset")
         swaps = [line for line in lines if "swap chain: presenting to a window" in line]
-        if (route != RUSH_HOUR or resolution != "1920x1080" or frame_generation != "off"
+        if (route != RUSH_HOUR or resolution != "1920x1080"
                 or not applied or not all(re.search(r"\bframe_rate 0\b", line) for line in applied)
                 or not swaps or not all(re.search(r"\bvsync=false sync_interval=0\b", line) for line in swaps)):
-            reject("Series S requires uncapped Rush Hour with VSync and frame generation off")
+            reject("Series S requires uncapped Rush Hour with VSync off")
     if frame_generation == "2x":
         counts = interpolation_counts(lines, start + skip, start + seconds)
         if counts is None:
@@ -392,10 +400,14 @@ class Session:
         self.series_s = series_s
         self.resolution = env.get("LARP_RESOLUTION", "1920x1080")
         self.frame_generation = env.get("LARP_FRAME_GENERATION", "off")
-        if (self.resolution not in ("1920x1080", "2304x1440")
+        self.render_scale = 1.0 if series_s else float(env.get("LARP_UPSCALER_SCALE", "1.0"))
+        if (not re.fullmatch(r"[1-9]\d*x[1-9]\d*", self.resolution)
+                or series_s and self.resolution != "1920x1080"
+                or not 0.33 <= self.render_scale <= 1
                 or self.frame_generation not in ("2x", "off")
-                or self.route != RUSH_HOUR and (self.resolution != "1920x1080" or self.frame_generation != "off")):
-            raise ValueError("Only Rush Hour supports 2304x1440 or MetalFX 2x")
+                or self.route != RUSH_HOUR and (self.resolution != "1920x1080" or self.render_scale != 1
+                                                or self.frame_generation != "off")):
+            raise ValueError("Only Series X Rush Hour supports another output size, render scale or MetalFX 2x")
         self.experiments = {k: env[k] for k in EXPERIMENTS if env.get(k) in ("0", "1")}
         if env.get("LARP_MACOS_NATIVE_F16") in ("extended", "widen", "color"):
             self.experiments["LARP_MACOS_NATIVE_F16"] = env["LARP_MACOS_NATIVE_F16"]
@@ -405,7 +417,7 @@ class Session:
                     "LARP_HEAP_COALESCE", "LARP_HEAP_GAP", "LARP_RT_FAST_TRACE",
                     "LARP_MACOS_FAST_WAIT", "VODKA_PROFILE",
                     "LARP_MACOS_PACING", "LARP_MACOS_INLINE_FG", "LARP_MACOS_COMPOSITE", "LARP_VSYNC",
-                    "LARP_MACOS_HITCH_REPLAY", "LARP_MACOS_TRACE_REPLAY", "VODKA_FSR4"):
+                    "LARP_MACOS_HITCH_REPLAY", "LARP_MACOS_TRACE_REPLAY", "VODKA_FSR4", "FSR4_FG"):
             if key in env:
                 self.experiments[key] = env[key]
         self.cooldown_warning = None
@@ -443,9 +455,10 @@ class Session:
             if motion:
                 self.experiments["VODKA_BENCHMARK_MOTION"] = "1"
                 env["LARP_CAPTURE_FRAMES"] = "24"
-        display = "Series S 1280x720 to 1920x1080 uncapped" if series_s else f"Series X {self.resolution} native"
+        display = "Series S 1280x720 to 1920x1080 uncapped" if series_s else (
+            f"Series X {scaled_size(self.resolution, self.render_scale)} to {self.resolution}" if self.render_scale < 1 else f"Series X {self.resolution} native")
         print(f"{action} • {self.route} • {self.seconds} seconds • {display} • "
-              f"MetalFX frame generation {self.frame_generation} • separate save copy", flush=True)
+              f"{'AMD Redstone' if env.get('FSR4_FG') else 'MetalFX'} frame generation {self.frame_generation} • separate save copy", flush=True)
 
     def finish(self, log, binary):
         with log.open(errors="replace") as stream:
@@ -454,7 +467,8 @@ class Session:
         frames = []
         result, events = inspect(lines, self.route, self.seconds, self.reference, playback, frame_rows=frames,
                                  resolution=self.resolution, frame_generation=self.frame_generation,
-                                 series_s=self.series_s, draw_distance=self.draw_distance)
+                                 series_s=self.series_s, draw_distance=self.draw_distance,
+                                 render_scale=self.render_scale)
         if self.memory is not None:
             result["preset"]["memory"] = self.memory
         if self.cooldown_warning:

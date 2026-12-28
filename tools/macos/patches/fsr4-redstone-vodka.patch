@@ -1,0 +1,56 @@
+diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
+index 9bd975b..dc820c4 100644
+--- a/hook/anr_metalfx.mm
++++ b/hook/anr_metalfx.mm
+@@ -190,7 +190,8 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+     auto it = cache.find(fmt);
+     if (it != cache.end()) return it->second;
+     if (!res.helperLib) {
+-        const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
++        // VODKA: Redstone is installed apart from FSR 4, and can be there without it.
++        const char *root = getenv("FSR4_REDSTONE_HELPERS") ?: getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
+         if (!root || !*root) return nil;
+         NSString *path = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
+         NSError *err = nil;
+@@ -1237,7 +1238,9 @@ static id newFG4(id self, SEL selector, id device, id compiler) {
+         // independently even when temporal upscaling is set to passthrough.
+ #ifdef FSR4_NATIVE_OVERRIDE
+         if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
+-        if (!getenv("FSR4_GLOBAL_MODE")) return;
++        // VODKA: FSR4_FG alone turns the frame generator on. FSR4_GLOBAL_MODE also moves the
++        // choice of upscaler to the CrossOver manager's file, which VODKA does not use.
++        if (!getenv("FSR4_GLOBAL_MODE") && !getenv("FSR4_FG")) return;
+         if (!getenv("FSR4_BOTTLE_ASSETS")) setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
+ #endif
+         if (getenv("FSR4_GLOBAL_MODE")) {
+diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
+index 03c7948..cb5714b 100644
+--- a/src/redstone/redstone_live.mm
++++ b/src/redstone/redstone_live.mm
+@@ -764,8 +764,10 @@ void log_redstone(const char *fmt, ...) {
+ }
+ 
+ bool supported_size(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh) {
+-    const bool shown = (w == 1920 && h == 1080) || (w == 2560 && h == 1440) || (w == 3840 && h == 2160);
+-    return shown && rw >= w / 3 && rh >= h / 3 && rw <= w && rh <= h;
++    // VODKA: the network runs at half the picture's size, on multiples of eight, and its plan
++    // names each size it was laid out for. RSNet refuses a size the plan does not have.
++    if (w < 1280 || h < 720 || w > 3840 || h > 2234) return false;
++    return rw >= w / 3 && rh >= h / 3 && rw <= w && rh <= h;
+ }
+ 
+ float white_nits_for(int encoding) {
+@@ -1041,11 +1043,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+         if (!supported_size(f->uw, f->uh, f->rw, f->rh)) {
+             static std::atomic<bool> warnedSize{false};
+             if (!warnedSize.exchange(true)) {
+-                fprintf(stderr, "fsr4-redstone: unsupported size %ux%u -> %ux%u (needs 1080p/1440p/4K output)\n",
++                fprintf(stderr, "fsr4-redstone: unsupported size %ux%u -> %ux%u (needs 1280x720 to 3840x2234 output, drawn at a third or more)\n",
+                         f->rw, f->rh, f->uw, f->uh);
+             }
+             if (want3x) g_redstone3xActive.store(0, std::memory_order_release);
+-            fsr4_anr_set_inactive("Redstone: output must be 1080p, 1440p or 4K");
++            fsr4_anr_set_inactive("Redstone: output size not supported");
+             return 0;
+         }
+ 

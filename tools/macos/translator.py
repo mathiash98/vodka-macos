@@ -16,6 +16,7 @@ import benchmark_clocks
 import host_pressure
 import packages
 import prewarm_progress
+import redstone_setup
 import setup
 
 ROOT = setup.ROOT
@@ -243,6 +244,10 @@ def main(argv=None):
                         help="use motion-vector frame generation at 2x for Series X play")
     parser.add_argument("--settle", action="store_true",
                         help="use WinMac's settle frame generation at 2x for Series S or Series X play")
+    parser.add_argument("--redstone", dest="redstone", action="store_const", const="2x",
+                        help="use AMD Redstone frame generation at 2x for Series S or Series X play")
+    parser.add_argument("--redstone3x", dest="redstone", action="store_const", const="3x",
+                        help="use AMD Redstone at 3x (experimental)")
     parser.add_argument("--vsync", action="store_true",
                         help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--no-vsync", action="store_true",
@@ -288,9 +293,16 @@ def main(argv=None):
                 or args.low_memory or args.no_framegen):
             parser.error("Use --settle with CrossArch --play, alone or with --series-x, instead of --framegen or --mvfg")
         args.framegen = args.series_x
+    if args.redstone:
+        rush_hour = args.benchmark and args.rush_hour
+        if (not (interactive or rush_hour) or args.translator != CROSS or args.framegen or args.settle
+                or args.series_s and not rush_hour or args.low_memory or args.no_framegen):
+            parser.error("Use --redstone with CrossArch --play or the Rush Hour benchmark, instead of another frame generator")
+        args.framegen = args.series_x
     custom_output = args.output not in (*setup.OUTPUT_SIZES, "qhd")
-    if (custom_output or args.render_scale) and not interactive:
-        parser.error("--output auto, --output WIDTHxHEIGHT and --render-scale require normal --play")
+    sized_benchmark = args.benchmark and args.rush_hour and args.series_x
+    if (custom_output or args.render_scale) and not (interactive or sized_benchmark):
+        parser.error("--output auto, --output WIDTHxHEIGHT and --render-scale require normal --play or a Series X Rush Hour benchmark")
     if args.output == "qhd" and (not args.play or args.benchmark):
         parser.error("QHD requires normal play")
     if args.low_memory or args.no_framegen:
@@ -332,10 +344,13 @@ def main(argv=None):
     binary = EC_HOST if native_host else BINARY
     variant = "crossarch-ec" if args.arm64ec else args.translator
     if args.series_x:
-        if not (args.play or args.run) or (args.output != "1080p" and not interactive):
-            parser.error("--series-x requires --play or --run. Benchmarks and comparisons require --output 1080p.")
-        if not interactive and ((args.fsr4 or os.getenv("VODKA_FSR4", "off")) not in ("", "off") or args.fsr4_src):
-            parser.error("Use --fsr4 off for the native Series X measurement")
+        if not (args.play or args.run) or (args.output != "1080p" and not (interactive or sized_benchmark)):
+            parser.error("--series-x requires --play or --run. Comparisons and recorded routes require --output 1080p.")
+        # A Rush Hour run may name FSR 4 when it also draws below the output size.
+        scaled = sized_benchmark and args.fsr4 and args.render_scale
+        if not interactive and not scaled and (
+                (args.fsr4 or os.getenv("VODKA_FSR4", "off")) not in ("", "off") or args.fsr4_src):
+            parser.error("Use --fsr4 off for the native Series X measurement, or add --render-scale")
         # Keep the existing Series X prefix and cache. The pipeline manifest
         # still checks compatibility, including the selected resolution.
         variant += "-x1080"
@@ -345,8 +360,10 @@ def main(argv=None):
     # player last selected and use MetalFX unless --fsr4 names a mode.
     fsr4_env = {}
     if (interactive and (args.fsr4 or os.getenv("VODKA_FSR4")) != "off"
-            or args.series_s and args.benchmark and args.fsr4 not in (None, "off")):
+            or args.benchmark and args.fsr4 not in (None, "off")):
         fsr4_env = setup.fsr4_settings(args.fsr4, args.fsr4_src)
+    if args.redstone:
+        fsr4_env = {**fsr4_env, "VODKA_REDSTONE_HOME": str(HOME)}
     if args.prewarm and not args.play:
         parser.error("--prewarm requires --play")
     history = None
@@ -464,7 +481,7 @@ def main(argv=None):
                          LARP_FRAME_RATE="0", LARP_RT="hardware")
         memory = series_s_memory(args.ram_profile or "full")
         picture = "720p → 1080p • hardware RT • uncapped" if args.benchmark else "hardware RT"
-        print(f"Series S • {picture} • frame generation off • RAM profile {memory['profile']}", flush=True)
+        print(f"Series S • {picture} • frame generation {'Redstone' if args.redstone else 'off'} • RAM profile {memory['profile']}", flush=True)
         if args.draw_distance:
             # This is a visual tradeoff, independent of the Mac's memory size.
             overrides["LARP_DRAW_SCALE"] = f"{args.draw_distance}%"
@@ -477,6 +494,15 @@ def main(argv=None):
                   "texture and geometry detail may drop", flush=True)
     if args.settle:
         overrides["LARP_MACOS_SETTLE"] = "1"
+    if args.redstone:
+        # The game asks for MetalFX. The hook in D3DMetal answers with Redstone.
+        if os.environ.get("LARP_MACOS_MVFG") == "1":
+            raise ValueError("Unset LARP_MACOS_MVFG to use Redstone.")
+        overrides["LARP_MACOS_SETTLE"] = "0"
+        if args.series_s:
+            overrides.update(LARP_FRAME_GENERATOR="dlss", LARP_FRAME_GENERATION="2x", LARP_MVFG_FALLBACK="0")
+        overrides.update(redstone_setup.settings(HOME, os.environ, overrides.get("LARP_RESOLUTION", SETTINGS["LARP_RESOLUTION"]),
+                                                 args.redstone))
     if args.low_memory or args.no_framegen:
         overrides["LARP_FRAME_GENERATION"] = "off"
     if args.low_memory:
@@ -558,6 +584,9 @@ def main(argv=None):
             env["D3DM_MTL4"] = metal4
         elif os.environ.get("LARP_MACOS_FSR4_INLINE") == "1":
             env["D3DM_MTL4"] = "1"
+        # On Metal 3 the MetalFX interpolator fails with 0xbad00000 without a real output.
+        if env.get("D3DM_MTL4") == "0":
+            env["LARP_METALFX_FG_OUTPUT_REAL"] = "1"
         # Forward play controls to both prewarm and the title. Keep probes
         # and paired comparisons isolated from these overrides.
         for key, value in os.environ.items():
@@ -575,6 +604,7 @@ def main(argv=None):
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
+                "FSR4_MODEL", "FSR4_RCAS", "FSR4_HOOK_LOG",
                 "FSR4_FG", "FSR4_REDSTONE_ROOT", "FSR4_REDSTONE_WAY",
                 "FSR4_ANR_PACING", "FSR4_REDSTONE3X_HAIR_GUARD",
                 "FSR4_ANR_WHITE_NITS", "FSR4_ANR_RUNTIME",

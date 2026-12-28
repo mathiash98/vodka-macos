@@ -174,6 +174,7 @@ class Comparison(unittest.TestCase):
                 LARP_MACOS_CACHED_DRAWS="1", LARP_METALFX_FG_OUTPUT_REAL="1",
                 LARP_THIN_PRIORITY="normal-unthrottled", LARP_THIN_TRACE_MS="1", LARP_THIN_COMMAND_MS="5",
                 LARP_MACOS_AUDIO_STEADY="1", LARP_MACOS_FG_COLOR_GUARD="1", LARP_METALFX_FG_GUARD="0",
+                FSR4_MODEL="i8mpp", FSR4_RCAS="1", FSR4_HOOK_LOG="/tmp/hook.log",
                 FSR4_FG="redstone3x", FSR4_ANR_PACING="120", FSR4_REDSTONE3X_HAIR_GUARD="1",
                 FSR4_REDSTONE_ROOT="/tmp/redstone-402",
                 LARP_TEMPO_RT="1", LARP_TEMPO_PACK="1", LARP_RAY_BIN_OPT="1",
@@ -278,6 +279,18 @@ class Comparison(unittest.TestCase):
                 for other in ("--framegen", "--mvfg", "--no-framegen"):
                     with self.assertRaises(SystemExit):
                         t.main([*story[:-1], "--settle", other])
+                redstone = {"VODKA_REDSTONE_HOME": "/rs", "FSR4_FG": "redstone3x"}
+                with patch.object(t.redstone_setup, "settings", return_value=redstone) as ready:
+                    for series in (["--series-x"], []):
+                        t.main(["crossarch", "--wine", "arm", "--output", "2520x1080", *series, "--play", "--redstone3x"])
+                        x = run.call_args.kwargs["env"]
+                        self.assertEqual(ready.call_args.args[2:], ("2520x1080", "3x"))
+                        self.assertEqual((x["VODKA_REDSTONE_HOME"], x["FSR4_FG"]), (str(self.root), "redstone3x"))
+                        self.assertEqual((x["LARP_FRAME_GENERATION"], x["LARP_FRAME_GENERATOR"]), ("2x", "dlss"))
+                        self.assertEqual((x["LARP_MACOS_SETTLE"], x["VODKA_FSR4"]), ("0", "full-rg"))
+                    for other in ("--framegen", "--settle", "--no-framegen", "--low-memory"):
+                        with self.assertRaises(SystemExit):
+                            t.main([*story[:-1], "--redstone", other])
                 t.main([*story[:-1], "--framegen", "--fsr4", "off"])
                 self.assertNotIn("LARP_MACOS_SETTLE", run.call_args.kwargs["env"])
                 self.assertNotIn("LARP_MACOS_MVFG", run.call_args.kwargs["env"])
@@ -388,6 +401,8 @@ class Comparison(unittest.TestCase):
                         with self.subTest(chosen=chosen), patch.dict(os.environ, chosen):
                             t.main(bench)
                             self.assertEqual(run.call_args.kwargs["env"]["D3DM_MTL4"], metal4)
+                            self.assertEqual(run.call_args.kwargs["env"].get("LARP_METALFX_FG_OUTPUT_REAL"),
+                                             "1" if metal4 == "0" else None)
                     with patch.dict(os.environ, LARP_HEAP_DIRECT="parallel"):
                         with self.assertRaisesRegex(ValueError, "Rebuild for LARP_HEAP_DIRECT=parallel"):
                             t.main(bench)
@@ -485,7 +500,7 @@ class Comparison(unittest.TestCase):
             env = run.call_args.kwargs["env"]
             self.assertEqual(env["LARP_MACOS_DRAW_HISTORY"], "Z:" + str(history.resolve()).replace("/", "\\"))
             self.assertNotIn("LARP_MACOS_DRAW_HISTORY", probed)
-            self.assertEqual(len(list(play.glob("play-*.log"))), 5)
+            self.assertEqual(len(list(play.glob("play-*.log"))), 6)
             self.assertFalse((play/"data").exists())
 
             run.reset_mock()
@@ -612,13 +627,24 @@ class Comparison(unittest.TestCase):
     def test_custom_display_switches_stay_out_of_measurements_and_probes(self):
         benchmark = ["--play", "--benchmark", "--thread-qos", "--arm64ec"]
         with patch("sys.stderr"), patch.object(t, "resolve_runtime") as resolve:
-            for mode in ([*benchmark, "--series-x", "--vsync"], [*benchmark, "--rush-hour", "--series-x", "--vsync"],
-                         [*benchmark, "--rush-hour", "--series-s"], ["--run", "pair"], ["--check"], ["--probe"]):
+            for mode in ([*benchmark, "--series-x", "--vsync"], [*benchmark, "--rush-hour", "--series-s"], ["--run", "pair"], ["--check"], ["--probe"]):
                 for flags in (["--output", "3440x1440"], ["--output", "1920x1080"], ["--output", "auto"],
                               ["--render-scale", "native"], ["--fps", "uncapped"], ["--fps", "144"]):
                     with self.subTest(mode=mode, flags=flags), self.assertRaises(SystemExit):
                         t.main(["crossarch", "--output", "1080p", *mode, *flags])
+            for fps in ("uncapped", "144"):
+                with self.assertRaises(SystemExit):
+                    t.main(["crossarch", *benchmark, "--rush-hour", "--series-x", "--vsync", "--fps", fps])
             resolve.assert_not_called()
+
+    def test_series_x_rush_hour_takes_any_output_size(self):
+        class Reached(Exception):
+            pass
+        with patch.object(t, "KERNELS", Path(__file__)), patch.object(t, "resolve_runtime", side_effect=Reached):
+            for flags in (["--output", "3440x1440"], ["--output", "4k", "--render-scale", "0.5"], ["--output", "5120x1440", "--framegen"]):
+                with self.subTest(flags=flags), self.assertRaises(Reached):
+                    t.main(["crossarch", "--output", "1080p", "--play", "--benchmark", "--thread-qos", "--arm64ec",
+                            "--rush-hour", "--series-x", "--vsync", *flags])
 
     def test_prewarm_requires_play(self):
         with patch("sys.stderr"), patch.object(t, "probe") as probe:

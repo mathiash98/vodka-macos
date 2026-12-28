@@ -321,6 +321,12 @@ This uses the ARM64EC decoder when available. The default is `zlib`
 game log to confirm decoder selection. Cached assets can skip decoding.
 The benchmark records overrides in `result.json` under `experiments`.
 
+The Series X Rush Hour benchmark takes any output size that normal play does,
+for example `--output 3440x1440` (21:9) or `--output 5120x1440` (32:9). It
+renders at that size unless you add `--render-scale`. For 1080p upscaled to 4K:
+`./start-macos.sh --benchmark --rush-hour --output 4k --render-scale 0.5`.
+Only compare runs with the same output size and render scale.
+
 For a 16:10 comparison, run `./start-macos.sh --benchmark --rush-hour --1440p`
 twice with the same starting save. Let the first pass warm the cache.
 Add `--framegen` for a separate MetalFX 2× test. The `fps` field measures
@@ -565,6 +571,12 @@ Rendering errors and hangs have been reported. Check the private play
 directory's `fsr4-hook.log` for actual replacement or fallback. The
 standard `--probe` only checks the base runtime.
 
+#### Experimental AMD Redstone frame generation
+
+Run `./start-macos.sh --setup-redstone` once, then add `--redstone` or
+`--redstone3x` to `--play`. It works alone or with `--fsr4 full-rg`, at 16:9,
+16:10 and ultrawide sizes. See [the guide](macos-redstone-framegen.md).
+
 ### Switch Pro controller
 
 The USB Switch Pro appeared in Apple's GameController framework even
@@ -692,8 +704,9 @@ If the interpolator is created but evaluation repeatedly fails with
 `0xbad00000`, try `LARP_METALFX_FG_OUTPUT_REAL=1 ./start-macos.sh --play`.
 [PR #26](https://github.com/mathiash98/vodka-macos/pull/26) found that
 some Metal 3 configurations require a separate real output texture. It
-costs one additional full-resolution surface and is off by default.
-Leave it off if interpolation already works. Check the first accepted
+costs one additional full-resolution surface. CrossArch play turns it on
+with the default Metal 3 path and leaves it off with `D3DM_MTL4=1`. Set it
+to `0` to turn it off. Check the first accepted
 evaluation and the generated present count. A later GPU timeout requires
 separate investigation.
 

@@ -207,13 +207,13 @@ if [ "${1:-}" = run ] && [ "${VODKA_TEST_STAND_IN:-0}" != 1 ]; then
     done
 fi
 unset VODKA_FSR4_ACTIVE
-if [ "${1:-}" = run ] && [ -n "${VODKA_FSR4:-}" ] && [ "$VODKA_FSR4" != off ]; then
+if [ "${1:-}" = run ] && { [ "${VODKA_FSR4:-off}" != off ] || [ -n "${VODKA_REDSTONE_HOME:-}" ]; }; then
     if [ "$D3DM_ENABLE_METALFX" != 1 ]; then
-        echo "VODKA --fsr4 requires D3DM_ENABLE_METALFX=1." >&2
+        echo "VODKA --fsr4 and --redstone require D3DM_ENABLE_METALFX=1." >&2
         exit 1
     fi
     exec /usr/bin/python3 -B "$ROOT/tools/macos/fsr4.py" \
-        --mode "$VODKA_FSR4" --gptk "$WINE_LIB" --home "$LARP_MACOS_HOME" \
+        --mode "${VODKA_FSR4:-off}" --redstone-home "${VODKA_REDSTONE_HOME:-}" --gptk "$WINE_LIB" --home "$LARP_MACOS_HOME" \
         --resolution "$LARP_RESOLUTION" --cx-root "${CX_ROOT:-}" \
         --installed-home "${VODKA_FSR4_INSTALLED_HOME:-}" \
         --source "${VODKA_FSR4_SRC:-}" -- "$WINE" "$bin/vodka.exe" "$@"

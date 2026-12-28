@@ -123,7 +123,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
-        "a61cead34937611c6e0add3858b606c11a4c9c51e64596b9dbfb572c42df1fc1",
+        "b3c4eaa93f81453d31e9d89c1231ede2d91ff60224770ba54879c28e95cf53cb",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -141,7 +141,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "fbc3383ad6fc57e501d392e65c1e5a362e6fa370d3b5471ddd136c21f1d30cf1",
+        "84556d8ab7cea97da537d8011b41d3ecacea8975c8914b524d618be97fea975a",
     );
 }
 
@@ -207,7 +207,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "af5fcceef029044f59021e131e7c59e7b0fa7ac7c6bdeceb595fa774f55a797f",
+        "69e1480a434e540e0a601e9205a2db9ad74a3e4143437981cab61e10a09d5d64",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.

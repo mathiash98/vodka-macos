@@ -47,11 +47,14 @@ CrossArch play options
   --play --series-x [--1440p] [--framegen | --mvfg]
       --mvfg uses motion-vector frame generation at 2x during story play.
   --play [--series-x] --settle             WinMac's settle frame generation at 2x (experimental)
+  ./start-macos.sh --setup-redstone        Set up AMD Redstone frame generation once (downloads 47 MB)
+  --play [--series-x] --redstone           AMD Redstone frame generation at 2x (experimental)
+  --play [--series-x] --redstone3x         The same at 3x, two generated frames for each real one
   --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see README.md
   --play --check | --play --probe
 Benchmark options
   --benchmark [--name NAME] [--record drive|run [--seconds 10-600]]
-  --benchmark --rush-hour [--name NAME] [--1440p] [--framegen]
+  --benchmark --rush-hour [--name NAME] [--1440p | --output SIZE] [--render-scale SCALE] [--framegen | --redstone] [--fsr4 MODE]
   --benchmark --rush-hour --series-s [--ram-profile auto|16|24|full] [--draw-distance 70|80|90|100] [--name NAME]
       Series S, 720p to 1080p, hardware RT, uncapped, no generated frames
   Benchmarks default to Series X, native 1080p, hardware RT and a private save.
@@ -119,10 +122,16 @@ if [ "${1:-}" = --benchmark ]; then
         echo "The CrossArch benchmark requires macOS 27 or later." >&2
         exit 1
     fi
+    sized=
+    case " $* " in *" --series-s "*) ;; *" --rush-hour "*) sized=1 ;; esac
     for arg in "$@"; do
         case "$arg" in
-            --output|--output=*|--render-scale|--render-scale=*|--fps|--fps=*)
-                echo "Benchmarks use a fixed size, render scale and cap. Omit ${arg%%=*}." >&2
+            --output|--output=*|--render-scale|--render-scale=*)
+                if [ -n "$sized" ]; then continue; fi
+                echo "Only the Series X Rush Hour benchmark takes ${arg%%=*}." >&2
+                exit 2 ;;
+            --fps|--fps=*)
+                echo "Benchmarks use a fixed cap. Omit ${arg%%=*}." >&2
                 exit 2 ;;
         esac
     done
@@ -133,6 +142,10 @@ if [ "${1:-}" = --benchmark ]; then
         fi
     done
     exec /usr/bin/python3 -B tools/macos/play.py crossarch --thread-qos --output 1080p --vsync --play --arm64ec --series-x --benchmark "$@"
+fi
+if [ "${1:-}" = --setup-redstone ]; then
+    shift
+    exec /usr/bin/python3 -B tools/macos/redstone_setup.py "$@"
 fi
 if [ "${1:-}" = --play ]; then
     shift
@@ -223,9 +236,9 @@ if [ "${1:-}" = --play ]; then
                 shift 2
                 continue ;;
             --1440p) wide=--1440p; shift; continue ;;
-            --framegen|--mvfg|--settle)
+            --framegen|--mvfg|--settle|--redstone|--redstone3x)
                 if [ -n "$framegen" ] && [ "$framegen" != "$1" ]; then
-                    echo "Choose one of --framegen, --mvfg or --settle." >&2
+                    echo "Choose one of --framegen, --mvfg, --settle, --redstone or --redstone3x." >&2
                     exit 2
                 fi
                 framegen=$1; shift; continue ;;
@@ -296,9 +309,9 @@ if [ "${1:-}" = --play ]; then
         echo "Choose one of --output, --4k, --qhd or --1440p." >&2
         exit 2
     fi
-    if [ "$framegen" = --settle ]; then
+    if [ "$framegen" = --settle ] || [ "${framegen#--redstone}" != "$framegen" ]; then
         if [ "$mode" != --play ] || [ -n "$series_s$low_memory$no_framegen" ]; then
-            echo "Use --settle with --play or --play --series-x. The other Series S options turn frame generation off." >&2
+            echo "Use $framegen with --play or --play --series-x. The other Series S options turn frame generation off." >&2
             exit 2
         fi
     elif [ -n "$framegen" ] && [ -z "$series" ]; then
@@ -343,6 +356,8 @@ if [ "${1:-}" = --play ]; then
             if [ "$framegen" = --framegen ]; then frames="MetalFX 2x requested"; fi
             if [ "$framegen" = --mvfg ]; then frames="MVFG 2x requested"; fi
             if [ "$framegen" = --settle ]; then frames="settle 2x requested"; fi
+            if [ "$framegen" = --redstone ]; then frames="AMD Redstone 2x requested"; fi
+            if [ "$framegen" = --redstone3x ]; then frames="AMD Redstone 3x requested"; fi
             echo "Series X • CrossArch${native:+ + ARM64EC} • output $size • $render • hardware RT • $rate • $frames"
         else
             if [ -n "$series_s" ]; then

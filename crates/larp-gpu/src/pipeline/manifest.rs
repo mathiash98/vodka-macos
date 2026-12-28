@@ -356,6 +356,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_WINDOW_FENCE",
     "LARP_HIT_RECORD_ENDS",
+    // When input is read and how long the title waits for it. No shader sees either.
+    "LARP_ANTI_LAG",
+    "LARP_INPUT_FRESH",
     "LARP_SUN_SHADOW_DISTANCE",
     "LARP_SUN_SHADOW_SHARPNESS",
     "LARP_SHARPER_TEXTURES",

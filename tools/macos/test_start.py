@@ -186,6 +186,9 @@ class Start(unittest.TestCase):
         for mode in ([], ["--rush-hour"], ["--rush-hour", "--series-s"]):
             for flags in (["--output", "3440x1440"], ["--output=auto"], ["--render-scale", "native"],
                           ["--fps", "uncapped"], ["--fps=60"]):
+                # Only the Series X Rush Hour run can choose its size.
+                if mode == ["--rush-hour"] and not flags[0].startswith("--fps"):
+                    continue
                 with self.subTest(mode=mode, flags=flags):
                     result = self.invoke("--benchmark", *mode, *flags)
                     self.assertEqual(result.returncode, 2)

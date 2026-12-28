@@ -1592,7 +1592,7 @@ mod tests {
                 "shader/emit/mod.rs",
                 "RX_9000.load(std::sync::atomic::Ordering::Relaxed)",
             ),
-            ("shader/emit/mod.rs", "if !host_is_amd() {"),
+            ("shader/emit/mod.rs", "let base = if !host_is_amd() {"),
             (
                 "shader/emit/mod.rs",
                 "} else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {",

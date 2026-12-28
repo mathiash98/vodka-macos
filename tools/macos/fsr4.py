@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import redstone_setup
+
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGICS = (0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA)
 LC_LOAD_DYLIB = 0x0C
@@ -464,16 +466,23 @@ def stage_private_cx_root(cx_root: Path, staged_gptk: Path, home: Path) -> Path:
     return dest
 
 
-def env_for_mode(mode: str, runtime_dir: Path, staged_gptk: Path, home: Path,
+def env_for_mode(mode: str, runtime_dir: Path | None, staged_gptk: Path, home: Path,
                  cx_root: Path | None = None,
                  current_env: dict[str, str] | None = None) -> dict[str, str]:
-    spec = MODES[mode]
     env = current_env if current_env is not None else os.environ
     log_path = env.get("FSR4_HOOK_LOG") or str(home / "fsr4-hook.log")
     exports = {
         "CX_APPLEGPTK_LIBD3DSHARED_PATH": str(staged_gptk / "external/libd3dshared.dylib"),
         "D3DMETAL_RUNTIME_DIR": str(staged_gptk),
         "WINEDLLPATH": os.pathsep.join(filter(None, [str(staged_gptk / "wine"), env.get("WINEDLLPATH")])),
+        "FSR4_HOOK_LOG": log_path,
+    }
+    if cx_root is not None:
+        exports["CX_ROOT"] = str(cx_root)
+    if mode == "off":  # Redstone alone. MetalFX keeps the upscaling.
+        return exports
+    spec = MODES[mode]
+    exports.update({
         "VODKA_FSR4_ACTIVE": "1",
         "FSR4_ROOT": str(runtime_dir),
         "FSR4_VERSION": spec["version"],
@@ -483,10 +492,7 @@ def env_for_mode(mode: str, runtime_dir: Path, staged_gptk: Path, home: Path,
         "FSR4_SETTINGS": "none",
         "FSR4_PANEL": "0",
         "FSR4_RCAS": env.get("FSR4_RCAS") or "0",
-        "FSR4_HOOK_LOG": log_path,
-    }
-    if cx_root is not None:
-        exports["CX_ROOT"] = str(cx_root)
+    })
     return exports
 
 
@@ -501,7 +507,8 @@ def main() -> None:
         install(home, find_source_dir(args.source), args.inline_metal4)
         return
     parser.add_argument("--installed-home", default="")
-    parser.add_argument("--mode", required=True, choices=tuple(MODES))
+    parser.add_argument("--mode", required=True, choices=("off", *MODES))
+    parser.add_argument("--redstone-home", default="", help="where redstone_setup.py installed AMD Redstone")
     parser.add_argument("--gptk", required=True, type=Path)
     parser.add_argument("--home", required=True, type=Path)
     parser.add_argument("--cx-root", default="", help="optional CrossOver CX_ROOT to mirror privately")
@@ -518,25 +525,37 @@ def main() -> None:
     inline = os.getenv("LARP_MACOS_FSR4_INLINE") == "1"
     if inline and (not args.installed_home or os.getenv("D3DM_MTL4") != "1"):
         raise ValueError("Inline FSR 4 needs Metal 4 and a preinstalled --inline-metal4 runtime")
-    if args.installed_home:
+    redstone = redstone_setup.installed(Path(args.redstone_home)) if args.redstone_home else None
+    if args.redstone_home and redstone is None:
+        raise ValueError("Redstone installation is invalid or changed since launch")
+    runtime_dir = None
+    if args.mode == "off":
+        if redstone is None:
+            raise ValueError("Nothing to add to D3DMetal")
+    elif args.installed_home:
         runtime_dir = installed_runtime(Path(args.installed_home), inline)
         if runtime_dir is None or args.mode != "full-rg":
             raise ValueError("FSR 4 installation is invalid or changed since launch")
     else:
         runtime_dir = ensure_runtime(find_source_dir(args.source), home, tiers, args.mode)
-    staged_gptk = stage_patched_gptk(gptk, runtime_dir / "libfsr4hook.dylib", home)
+    # Redstone's hook is the same FSR 4 hook with Redstone added, so it can serve both.
+    staged_gptk = stage_patched_gptk(gptk, (redstone or runtime_dir) / "libfsr4hook.dylib", home)
     private_cx = stage_private_cx_root(Path(args.cx_root), staged_gptk, home) if args.cx_root else None
     exports = env_for_mode(args.mode, runtime_dir, staged_gptk, home, cx_root=private_cx)
 
-    spec = MODES[args.mode]
+    if redstone is not None:
+        exports.update(redstone_setup.launch_env(redstone, os.environ, upscaler=args.mode != "off"))
+    label = MODES[args.mode]["label"] if args.mode != "off" else "MetalFX upscaling"
+    if redstone is not None:
+        label += f" + AMD Redstone ({exports['FSR4_FG']})"
     log_file = Path(exports["FSR4_HOOK_LOG"])
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with log_file.open("a", encoding="utf-8") as f:
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        f.write(f"\n=== VODKA FSR4 launch {stamp} mode={args.mode} ({spec['label']}) ===\n")
+        f.write(f"\n=== VODKA FSR4 launch {stamp} mode={args.mode} ({label}) ===\n")
     print(
-        f"VODKA {spec['label']} staged (model={exports['FSR4_MODEL']}, "
-        f"rcas={exports['FSR4_RCAS']}, log={exports['FSR4_HOOK_LOG']})",
+        f"VODKA {label} staged (model={exports.get('FSR4_MODEL', 'none')}, "
+        f"rcas={exports.get('FSR4_RCAS', '0')}, log={exports['FSR4_HOOK_LOG']})",
         file=sys.stderr, flush=True,
     )
     # Never evaluate build output as shell input.

@@ -200,6 +200,29 @@ class Route(unittest.TestCase):
                 result, _ = b.inspect(changed, "rush-hour", 150, None, resolution="2304x1440", frame_generation="2x")
                 self.assertFalse(result["valid"])
 
+    def test_rush_hour_takes_any_output_size_and_checks_the_render_scale(self):
+        for output, scale, seen, valid in [("3840x2160", "0.5", "1920x1080", True), ("3440x1440", "1.0", "3440x1440", True),
+                                           ("3440x1440", "0.66666667", "2292x960", True), ("5120x1440", "1.0", "5120x1440", True),
+                                           ("3840x2160", "0.5", "1280x720", False), ("3440x1440", "1.0", "3438x1440", False)]:
+            with self.subTest(output=output, scale=scale, seen=seen):
+                session = b.Session(self.home, None, None, None, rush_hour=True)
+                session.configure({"LARP_RESOLUTION": output, "LARP_UPSCALER_SCALE": scale})
+                lines = [line.replace("input=1920x1080", f"input={seen}").replace("output=1920x1080", f"output={output}")
+                         for line in list(take())[:6]]
+                start = dt.datetime(2027, 1, 15, 8, tzinfo=dt.timezone.utc)
+                lines += [f"{(start + dt.timedelta(milliseconds=i * 100)).isoformat()} WARN hitch: frame interval exceeded threshold "
+                          "dt_ms=100 draws=4000" for i in range(1, 1501)]
+                lines.append("2027-01-15T08:01:00Z INFO macOS frame rates real=10 generated=0 frames=10 seconds=1 dxr_builds_recorded=10")
+                lines.append("2027-01-15T08:02:32Z INFO benchmark end complete")
+                result, _ = b.inspect(lines, "rush-hour", 150, None, resolution=session.resolution, render_scale=session.render_scale)
+                missing = [r for r in result["reasons"] if r.startswith("Missing Series X")]
+                self.assertEqual(not missing, valid, result["reasons"])
+                if valid:
+                    self.assertEqual((result["preset"]["render"], result["preset"]["output"]), (seen, output))
+        for env in ({"LARP_RESOLUTION": "wide"}, {"LARP_UPSCALER_SCALE": "0.2"}):
+            with self.assertRaisesRegex(ValueError, "Only Series X Rush Hour"):
+                b.Session(self.home, None, None, None, rush_hour=True).configure(env)
+
     def test_incomplete_run_keeps_gpu_fault_and_route_reason(self):
         lines = ["[ERROR] ExecuteCL MTL4 completion error", "kIOGPUCommandBufferCallbackErrorPageFault",
                  "2027-01-15T08:00:00Z INFO benchmark begin 999",

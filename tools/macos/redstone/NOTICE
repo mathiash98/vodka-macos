@@ -1,0 +1,20 @@
+Contains parts of HybridMac by bobaknabe,
+https://github.com/TheHandsomeShr3k/HybridMac
+
+The converter, the network text and smoke.sh in this folder come from HybridMac
+fd14518 (GPL-3.0-or-later, with the additional terms under section 7 in
+HybridMac's own NOTICE). They were changed for vodka-macos on 28 December 2026:
+more output sizes in layout.py, other names for the settings, and headers that
+lie beside smoke.sh. The names above say where the parts come from. They do not
+mean that their author supports or endorses this program.
+
+The hook that runs the network in the game is built from
+../patches/fsr4-redstone-fg.patch. Its redstone_net.h and redstone_camera.h also
+come from HybridMac by bobaknabe. Locket (tyomechka on GitHub) changed them in
+December 2026 for Metal 4 and 3x, and wrote the rest of that patch.
+../patches/fsr4-redstone-vodka.patch adds this port's own changes. Both apply to
+fsr4-native-macos by pikandchute (MIT licence).
+
+Nothing of AMD's is in this folder. Setup reads the network from
+amd_fidelityfx_framegeneration_vk.dll of AMD's FidelityFX SDK 2.4.0 (MIT
+licence) and keeps the result on the player's Mac.

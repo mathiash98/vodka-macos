@@ -12,6 +12,7 @@ static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
 struct Session {
     rush: bool,
     output: [u32; 2],
+    scale: f64,
     series_s: bool,
     framegen: bool,
     exit_at: Option<u64>,
@@ -148,15 +149,26 @@ pub(super) fn arm() {
         }
         Some(track)
     };
-    let output = match (rush, std::env::var("LARP_RESOLUTION").as_deref()) {
-        (true, Ok("2304x1440")) => [2304, 1440],
-        (_, Ok("1920x1080") | Err(_)) => [1920, 1080],
+    // Rush Hour takes every size the title can be patched to. Recorded routes stay at 1080p.
+    let output = match std::env::var("LARP_RESOLUTION").as_deref() {
+        Ok("1920x1080") | Err(_) => [1920, 1080],
+        Ok(text) if rush => match crate::settings::requested_output(text) {
+            Ok(Some((w, h))) => [w, h],
+            _ => return finish("invalid benchmark resolution"),
+        },
         _ => return finish("invalid benchmark resolution"),
+    };
+    let scale = match std::env::var("LARP_UPSCALER_SCALE").as_deref() {
+        Err(_) => 1.0,
+        Ok(text) => match text.trim().parse::<f64>() {
+            Ok(v) if (0.33..=1.0).contains(&v) => v,
+            _ => return finish("invalid benchmark render scale"),
+        },
     };
     let framegen = rush && std::env::var("LARP_FRAME_GENERATION").as_deref() == Ok("2x");
     let series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
     if series_s
-        && (!rush || framegen || output != [1920, 1080]
+        && (!rush || output != [1920, 1080]
             || std::env::var("LARP_FRAME_RATE").as_deref() != Ok("0"))
     {
         return finish("invalid Series S benchmark preset");
@@ -165,6 +177,7 @@ pub(super) fn arm() {
         series_s,
         rush,
         output,
+        scale,
         framegen,
         exit_at: None,
         drive,
@@ -210,6 +223,8 @@ pub(super) fn picker() -> bool {
     };
     let (console, size) = if state.series_s {
         ("Series S", format!("1280x720 → {w}x{h}"))
+    } else if state.scale < 1.0 {
+        ("Series X", format!("{:.0}% → {w}x{h}", state.scale * 100.0))
     } else {
         ("Series X", format!("{w}x{h} native"))
     };
@@ -223,6 +238,13 @@ pub(super) fn picker() -> bool {
 
 pub(crate) fn active() -> bool {
     SESSION.get().is_some()
+}
+
+/// Whether the title rendered at the requested part of the output. It rounds
+/// scaled sizes itself, so those may differ by a few pixels. Native may not.
+fn render_fits(input: [u32; 2], output: [u32; 2], scale: f64) -> bool {
+    let slack = if scale == 1.0 { 0.0 } else { 8.0 };
+    (0..2).all(|i| (f64::from(input[i]) - f64::from(output[i]) * scale).abs() <= slack)
 }
 
 // The title unlocks a temporary camera before it has rendered the street.
@@ -257,15 +279,20 @@ pub(super) fn apply(
     if state.start.is_none() {
         let [w, h] = state.output;
         let sizes = larp_gpu::dlss::evaluated_sizes();
-        let [iw, ih] = if state.series_s { [1280, 720] } else { [w, h] };
-        let rendered = sizes == Some([iw, ih, w, h]);
+        let rendered = sizes.is_some_and(|[iw, ih, ow, oh]| {
+            [ow, oh] == [w, h]
+                && if state.series_s {
+                    [iw, ih] == [1280, 720]
+                } else {
+                    render_fits([iw, ih], [w, h], state.scale)
+                }
+        });
         if state.rush && sizes.is_some() && !rendered {
             tracing::error!(
                 ?sizes,
                 w,
                 h,
-                iw,
-                ih,
+                scale = state.scale,
                 "Rush Hour render or output size does not match the preset"
             );
             state.finished = true;
@@ -440,6 +467,15 @@ fn rush_buttons(foot: crate::native_actions::PadLayout, buttons: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rush_hour_accepts_the_requested_render_size_at_any_aspect() {
+        assert!(render_fits([1920, 1080], [3840, 2160], 0.5));
+        assert!(render_fits([2293, 960], [3440, 1440], 0.66666667));
+        assert!(render_fits([2304, 1440], [2304, 1440], 1.0));
+        assert!(!render_fits([2300, 1440], [2304, 1440], 1.0));
+        assert!(!render_fits([1280, 720], [3840, 2160], 0.5));
+    }
 
     #[test]
     fn rush_hour_vault_and_place_follow_foot_layout() {

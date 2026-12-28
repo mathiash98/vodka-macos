@@ -489,6 +489,8 @@ def fsr4_settings(mode, source):
         if mode != "full-rg" or source or os.getenv("VODKA_FSR4_SRC") or not fsr4.installed_runtime(HOME, True):
             raise ValueError("Install FSR 4 with --inline-metal4 first, then use --fsr4 full-rg without --fsr4-src")
         return {"VODKA_FSR4": mode, "VODKA_FSR4_INSTALLED_HOME": str(HOME)}
+    if mode == "full-rg" and not (source or os.getenv("VODKA_FSR4_SRC")) and fsr4.installed_runtime(HOME):
+        return {"VODKA_FSR4": mode, "VODKA_FSR4_INSTALLED_HOME": str(HOME)}
     src = fsr4.find_source_dir(source or os.getenv("VODKA_FSR4_SRC"))
     return {"VODKA_FSR4": mode, "VODKA_FSR4_SRC": str(src)}
 
