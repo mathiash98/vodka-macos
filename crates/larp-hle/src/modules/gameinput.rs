@@ -2252,6 +2252,10 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// Opt-in `LARP_INPUT_FRESH`: wakes the poll thread right before `current_reading()`.
+    wanted: Mutex<[u64; 2]>,
+    want: Condvar,
+    read: Condvar,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2292,6 +2296,9 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            wanted: Mutex::new([0; 2]),
+            want: Condvar::new(),
+            read: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -2320,8 +2327,10 @@ impl Hub {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                let wanted = hub.until_wanted();
                 hub.poll(&mut auto, &mut reports);
+                lock(&hub.wanted)[1] = wanted;
+                hub.read.notify_all();
             }
         });
         std::thread::spawn(move || {
@@ -2361,6 +2370,26 @@ impl Hub {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Wait up to `POLL` (8 ms), or wake immediately when `current_reading()` requests a fresh poll.
+    fn until_wanted(&self) -> u64 {
+        let wanted = lock(&self.wanted);
+        self.want
+            .wait_timeout_while(wanted, POLL, |w| w[0] == w[1])
+            .unwrap_or_else(PoisonError::into_inner)
+            .0[0]
+    }
+
+    /// Wake the poll thread and wait up to 2 ms for a fresh controller/keyboard sample.
+    fn freshen(&self) {
+        let mut wanted = lock(&self.wanted);
+        wanted[0] = wanted[0].wrapping_add(1);
+        let mine = wanted[0];
+        self.want.notify_one();
+        let _ = self
+            .read
+            .wait_timeout_while(wanted, Duration::from_millis(2), |w| w[1] < mine);
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
@@ -2720,6 +2749,9 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    // Opt-in `LARP_ANTI_LAG` / `LARP_INPUT_FRESH`: hold just-in-time before input sampling
+    // and wake the poll thread for a fresh reading on the first call of each frame.
+    larp_gpu::anti_lag::looks(larp_gpu::anti_lag::input_fresh().then_some(|| hub.freshen()));
     stats::call(stats::Call::Current, hub.index(device));
     let mut state = hub.state();
     let newest = |i: usize| {

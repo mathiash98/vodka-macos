@@ -181,6 +181,7 @@ class Comparison(unittest.TestCase):
                 LARP_WATER_REFLECT_FIX="1", LARP_FIDELITY_RT="1", LARP_LIGHT_LIMITS="1",
                 LARP_DEPTH16_BIAS="1", LARP_CONSERVATIVE_GRID="hybrid", LARP_WIRE_FIX="1",
                 LARP_FULL_SUN_SHADOWS="1", LARP_SHARPER_TEXTURES="1",
+                LARP_ANTI_LAG="1", LARP_INPUT_FRESH="1",
                 LARP_ANISOTROPY="16", LARP_PHOTO_DIR="/Volumes/Example/My Photos", LARP_RAIN_FIX="1",
             )
             with patch.dict(os.environ, overrides):

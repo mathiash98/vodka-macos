@@ -588,6 +588,7 @@ def main(argv=None):
                 "LARP_MACOS_AGX_FAST_VALU", "LARP_TWIN_STRIPS", "LARP_CLAMP_HOIST", "LARP_JOIN_EDGES",
                 "LARP_SHARPER_TEXTURES", "LARP_SUN_SHADOW_DISTANCE", "LARP_SUN_SHADOW_SHARPNESS",
                 "LARP_HIT_RECORD_ENDS", "LARP_SHADER_REPLACE", "LARP_TEQUILA_SHADERS", "LARP_FIDELITY_SHADERS",
+                "LARP_ANTI_LAG", "LARP_INPUT_FRESH",
             ):
                 env[key] = value
         if not args.benchmark:

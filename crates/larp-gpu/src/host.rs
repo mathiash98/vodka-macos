@@ -2877,6 +2877,8 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// Watch existing submission signals, including the private fences for
 /// readbacks and frame generation. Helper uploads share the next mark.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Monotonic cumulative GPU-queues-empty microseconds (never swapped/reset) for `anti_lag`.
+static TOTAL_QUEUES_EMPTY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -2979,7 +2981,9 @@ impl ClockState {
         self.sent[queue] = mark;
         if self.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = self.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let empty_us = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(empty_us, Ordering::Relaxed);
+                TOTAL_QUEUES_EMPTY_US.fetch_add(empty_us, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(self);
@@ -3249,6 +3253,7 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
+    crate::anti_lag::landed(last, TOTAL_QUEUES_EMPTY_US.load(Ordering::Relaxed));
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
     while let Some(&(flown, since)) = p.flying.front() {
@@ -3295,6 +3300,7 @@ fn card_clock_enabled() -> bool {
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
+        || crate::anti_lag::on()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -23584,6 +23590,7 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    crate::anti_lag::submitted(frame, flown, called);
                 }
             }
             p.meter.frame(p.hwnd);

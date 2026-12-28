@@ -833,6 +833,14 @@ pub(crate) extern "system" fn wait(
         clock().publish_holding(owner, sample.holding());
     }
     let Plan { poll, mut hr, target, planned, .. } = plan;
+    if kind == FLIP
+        && !poll
+        && hr == S_OK
+        && crate::anti_lag::on()
+        && let Some(deadline) = start.checked_add(target)
+    {
+        crate::anti_lag::waits(deadline, interval);
+    }
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -879,6 +887,7 @@ pub(crate) extern "system" fn wait(
         mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
+        crate::anti_lag::begins(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
