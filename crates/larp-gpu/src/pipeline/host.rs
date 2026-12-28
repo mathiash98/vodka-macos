@@ -33,9 +33,12 @@ pub(super) mod shared_pso;
 pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
-    rasterizer: D3D12_RASTERIZER_DESC,
-    depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(super) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
+    /// True when the title requested console 16-bit depth+stencil (format 118),
+    /// which `pc_format` maps to `D24_UNORM_S8_UINT` (`super::depth16_bias`).
+    pub(super) d16_stencil: bool,
     /// Input elements, their names pointing into `names`.
     inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     names: Vec<CString>,
@@ -89,6 +92,7 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
+            d16_stencil: false,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -304,12 +308,17 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16_stencil = f == 118;
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
             }
         }
         true
+    }
+
+    pub(super) fn invalidate_description(&mut self) {
+        self.described = OnceLock::new();
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
@@ -728,7 +737,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -820,8 +830,45 @@ impl InlinePlan {
     }
 }
 
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `LARP_HIT_RECORD_ENDS=0` (or another off word).
+///
+/// Adapted from LarpCity `#1150` (`gamingwithhomie`, idea: `ZakME (clubsandwich)`,
+/// `GPL-3.0-or-later`).
+fn parse_hit_record_ends(raw: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: &[&str] = &["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        larp_core::switch::word_in("LARP_HIT_RECORD_ENDS", raw, WORDS),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn hit_record_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hit_record_ends(std::env::var_os("LARP_HIT_RECORD_ENDS").as_deref()))
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. They are the 64-byte records of the programs
+/// that look up what a ray hit, known by the two scene record lists of 68 and 116 bytes.
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used
+            .iter()
+            .filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::of_with(t, hit_record_ends())
+    }
+
+    fn of_with(t: &Translated, end_hit_records: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -838,6 +885,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if end_hit_records { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -885,7 +933,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -1146,6 +1200,16 @@ pub(crate) struct BuiltPipeline {
     /// none: its draws are repeated at sub-pixel viewport offsets
     /// (`crate::draw::State::conservative_repeat`).
     pub(crate) conservative: bool,
+    /// Opaque scene wire pipeline (`LARP_WIRE_FIX=1`): ConservativeRaster +
+    /// >=3 RTs + depth + no blending + replay-safe stencil.
+    pub(crate) wire: bool,
+    /// True when `LARP_CONSERVATIVE_GRID=hybrid|msaa|msaa-lights` promoted this
+    /// render-target-less conservative grid pipeline to hardware 4x MSAA corner-sampling (zero-GS).
+    pub(crate) corner_samples: bool,
+    /// Opt-in 8-layer (or 2..64 power-of-two) lamp-grid spreading via `LARP_CONSERVATIVE_GRID_LAYERS`
+    /// (WinMac PR #643): `> 1` binds a zero-color-write `Texture2DArray` dummy RTV so Apple TBDR
+    /// spreads the tiny ~40x23 light grid across `grid_layers` tile layers in parallel.
+    pub(crate) grid_layers: u32,
 }
 
 impl BuiltPipeline {
@@ -2322,6 +2386,9 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 conservative: false,
+                wire: false,
+                corner_samples: false,
+                grid_layers: 0,
             });
         }
         let Some(g) = g else {
@@ -2354,6 +2421,33 @@ impl HostPipeline {
             && !host.conservative_raster();
         if conservative {
             crate::draw::note_conservative_pipeline();
+        }
+        // Opt-in opaque scene wire fix (`LARP_WIRE_FIX=1`): matches WinMac's
+        // `scene_wire` filter (ConservativeRaster + >=3 RTs + depth + no blend
+        // + replay-safe stencil) so overhead power lines stay continuous under D3DMetal.
+        let wire = {
+            let replay_safe = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                let ok = |op: D3D12_STENCIL_OP| {
+                    op == D3D12_STENCIL_OP_KEEP || op == D3D12_STENCIL_OP_ZERO || op == D3D12_STENCIL_OP_REPLACE
+                };
+                ok(f.StencilFailOp) && ok(f.StencilDepthFailOp) && ok(f.StencilPassOp)
+            };
+            let independent = g.blend.IndependentBlendEnable.as_bool();
+            let no_blend = (0..(g.targets.NumRenderTargets as usize).min(8))
+                .all(|i| !g.blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool());
+            let stencil_ok = !g.depth.StencilEnable.as_bool()
+                || (replay_safe(&g.depth.FrontFace) && replay_safe(&g.depth.BackFace));
+            crate::draw::wire_fix()
+                && !host.conservative_raster()
+                && g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+                && g.targets.NumRenderTargets >= 3
+                && g.depth_format != DXGI_FORMAT_UNKNOWN
+                && find("pixel").is_some()
+                && no_blend
+                && stencil_ok
+        };
+        if wire {
+            crate::draw::note_wire_pipeline();
         }
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
@@ -2461,6 +2555,9 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 conservative,
+                wire,
+                corner_samples: false,
+                grid_layers: 0,
             });
         }
 
@@ -2470,6 +2567,39 @@ impl HostPipeline {
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
+        let mut conservative_msaa = false;
+        let mut inflated_vs: Option<Vec<u8>> = None;
+        let mut grid_layers = 0u32;
+        let cgrid_mode = if larp_core::host::on_macos() {
+            std::env::var("LARP_CONSERVATIVE_GRID").ok()
+        } else {
+            None
+        };
+        let requested_grid_layers = if larp_core::host::on_macos() {
+            static LAYERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *LAYERS.get_or_init(|| {
+                let n = std::env::var("LARP_CONSERVATIVE_GRID_LAYERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|n| *n > 1 && n.is_power_of_two() && *n <= 64)
+                    .unwrap_or(1);
+                if n > 1 {
+                    tracing::info!(
+                        layers = n,
+                        "LARP_CONSERVATIVE_GRID_LAYERS={n}: 8-core/16-core TBDR layered conservative grid enabled"
+                    );
+                }
+                n
+            })
+        } else {
+            1
+        };
+        let cgrid_eligible = g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && g.rasterizer.ConservativeRaster.0 != 0
+            && g.rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME
+            && g.inputs.is_empty()
+            && g.targets.NumRenderTargets == 0
+            && g.depth_format == DXGI_FORMAT_UNKNOWN;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let vs = dxils[0].as_deref()?;
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
@@ -2478,11 +2608,81 @@ impl HostPipeline {
             }
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
+        } else if cgrid_eligible && requested_grid_layers > 1 {
+            let vs = dxils[0].as_deref()?;
+            let culled = match g.rasterizer.CullMode.0 {
+                2 => larp_shader::emit::Culled::Front,
+                3 => larp_shader::emit::Culled::Back,
+                _ => larp_shader::emit::Culled::None,
+            };
+            let ccw = g.rasterizer.FrontCounterClockwise.as_bool();
+            match larp_shader::emit::conservative_gs(vs, culled, ccw, requested_grid_layers) {
+                Ok(gs) => {
+                    rect_gs = Some(gs);
+                    grid_layers = requested_grid_layers;
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "LARP_CONSERVATIVE_GRID_LAYERS: layered conservative GS failed; falling back"
+                ),
+            }
+        } else if cgrid_eligible && matches!(cgrid_mode.as_deref(), Some("vs" | "hybrid")) {
+            let is_hybrid = cgrid_mode.as_deref() == Some("hybrid");
+            let k = if is_hybrid { 0.035f32 } else { 0.050f32 };
+            if let Some(vs_shader) = find("vertex")
+                && crate::pipeline::light_vs::is_light_vs(&vs_shader.hash)
+            {
+                match crate::pipeline::light_vs::inflate_light_vs(&vs_shader.hash, vs_shader.container(), k) {
+                    Ok(dxil) => {
+                        inflated_vs = Some(dxil);
+                        conservative_msaa = is_hybrid;
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "LARP_CONSERVATIVE_GRID: VS inflation failed; falling back"
+                    ),
+                }
+            }
+        } else if cgrid_eligible && matches!(cgrid_mode.as_deref(), Some("msaa" | "msaa-lights")) {
+            let is_fog = find("pixel").is_some_and(|s| s.hash == "c3f65a5eb6b8cbb3");
+            if cgrid_mode.as_deref() == Some("msaa") || !is_fog {
+                conservative_msaa = true;
+            }
         }
+        let mut rasterizer_state = g.rasterizer;
+        if conservative_msaa {
+            rasterizer_state.MultisampleEnable = windows::core::BOOL(1);
+        }
+        if grid_layers > 1 {
+            rasterizer_state.CullMode = D3D12_CULL_MODE_NONE;
+            rasterizer_state.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        }
+        let mut blend_state = host_blend(&g.blend, &g.targets);
+        let mut num_rts = g.targets.NumRenderTargets;
+        let mut rtv_formats = g.targets.RTFormats;
+        if grid_layers > 1 {
+            num_rts = 1;
+            rtv_formats[0] = DXGI_FORMAT_R8_UNORM;
+            blend_state.RenderTarget[0].BlendEnable = windows::core::BOOL(0);
+            blend_state.RenderTarget[0].RenderTargetWriteMask = 0;
+        }
+        let mut depth_state = g.depth;
+        if g.depth_format == DXGI_FORMAT_UNKNOWN
+            && (depth_state.DepthEnable.as_bool() || depth_state.StencilEnable.as_bool())
+        {
+            depth_state.DepthEnable = windows::core::BOOL(0);
+            depth_state.StencilEnable = windows::core::BOOL(0);
+        }
+        let vs_code = inflated_vs.as_ref().map_or_else(
+            || code(0),
+            |v| D3D12_SHADER_BYTECODE { pShaderBytecode: v.as_ptr().cast(), BytecodeLength: v.len() },
+        );
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
+            VS: vs_code,
             PS: code(1),
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
@@ -2490,10 +2690,10 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: host_blend(&g.blend, &g.targets),
-            SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
-            DepthStencilState: g.depth,
+            BlendState: blend_state,
+            SampleMask: if conservative_msaa { u32::MAX } else { sample_mask },
+            RasterizerState: rasterizer_state,
+            DepthStencilState: depth_state,
             InputLayout: if zero_gs_rect {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {
@@ -2509,15 +2709,19 @@ impl HostPipeline {
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
-            NumRenderTargets: g.targets.NumRenderTargets,
-            RTVFormats: g.targets.RTFormats,
+            NumRenderTargets: num_rts,
+            RTVFormats: rtv_formats,
             DSVFormat: g.depth_format,
-            SampleDesc: g.samples,
+            SampleDesc: if conservative_msaa {
+                windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }
+            } else {
+                g.samples
+            },
             ..Default::default()
         };
-        // A pipeline with the geometry stage or zero-GS rectangle expansion
-        // has a name of its own on disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        // A pipeline with the geometry stage, zero-GS rectangle expansion, or
+        // conservative VS/MSAA has a name of its own on disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>, msaa: bool, vs_inf: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
@@ -2526,6 +2730,18 @@ impl HostPipeline {
             ),
             None if zero_gs_rect => super::blobs::name(
                 "graphics rectangles zero-gs",
+                &root_blob,
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
+                &state,
+            ),
+            None if vs_inf.is_some() => super::blobs::name(
+                if msaa { "graphics conservative hybrid" } else { "graphics conservative vs" },
+                &root_blob,
+                &[vs_inf.unwrap().as_slice(), code_bytes(&code(1))],
+                &state,
+            ),
+            None if msaa => super::blobs::name(
+                "graphics conservative msaa4",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
@@ -2566,7 +2782,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut blob = name(rect_gs.as_ref());
+        let mut blob = name(rect_gs.as_ref(), conservative_msaa, inflated_vs.as_ref());
         let mut made = make(&desc, &blob);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -2574,11 +2790,18 @@ impl HostPipeline {
         }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+            tracing::warn!(?shaders, "host pipeline: refused with the geometry stage, made again without it");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
+            if grid_layers > 1 {
+                grid_layers = 0;
+                desc.RasterizerState = g.rasterizer;
+                desc.BlendState = host_blend(&g.blend, &g.targets);
+                desc.NumRenderTargets = g.targets.NumRenderTargets;
+                desc.RTVFormats = g.targets.RTFormats;
+            }
             rect_gs = None;
-            blob = name(None);
+            blob = name(None, conservative_msaa, inflated_vs.as_ref());
             made = make(&desc, &blob);
         }
         let (pso, owner) = match made {
@@ -2626,6 +2849,9 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             conservative,
+            wire,
+            corner_samples: conservative_msaa,
+            grid_layers,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -4188,5 +4414,80 @@ pub(super) mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    /// Only the programs that read the scene's records of 68 and of 116 bytes get a view of their
+    /// own for each list of 64-byte records.
+    #[test]
+    fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
+        use larp_shader::ResourceType::{Srv, Uav};
+        let list = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: entry,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let bits = |used: &[larp_shader::UsedResource], slot_views: &[(u8, u32)], end_hit_records: bool| {
+            let mut host = binding_stage(false).translated().host.clone();
+            host.stage = larp_shader::HwStage::Cs;
+            host.slot_views = slot_views.to_vec();
+            let translated = Translated {
+                host,
+                used: used.to_vec(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: Default::default(),
+                plan: OnceLock::new(),
+            };
+            let plan = Plan::of_with(&translated, end_hit_records);
+            let mut entries: Vec<(u8, usize)> = Vec::new();
+            for table in &plan.tables {
+                assert!(!table.every_slot);
+                for (at, word) in table.slot_bits.iter().enumerate() {
+                    entries.extend((0..64).filter(|k| word & (1 << k) != 0).map(|k| (table.slot, at * 64 + k)));
+                }
+            }
+            entries
+        };
+        let lookup = [
+            list(Srv, 2, 7, 64),
+            list(Srv, 2, 13, 4),
+            list(Srv, 2, 28, 116),
+            list(Srv, 2, 29, 68),
+            list(Srv, 2, 70, 64),
+            list(Uav, 2, 31, 64),
+            list(Srv, 3, 5, 64),
+        ];
+        assert_eq!(bits(&lookup, &[], true), [(2, 7), (2, 70), (3, 5)]);
+        assert_eq!(bits(&lookup, &[(2, 13), (2, 7)], true), [(2, 7), (2, 13), (2, 70), (3, 5)]);
+        assert_eq!(bits(&lookup, &[], false), []);
+        assert_eq!(bits(&lookup, &[(2, 13)], false), [(2, 13)]);
+        for left_out in [2, 3] {
+            let mut draw = lookup.to_vec();
+            draw.remove(left_out);
+            assert_eq!(bits(&draw, &[], true), []);
+            assert_eq!(bits(&draw, &[(2, 13)], true), [(2, 13)]);
+        }
+        let mut written = lookup;
+        written[2].kind = Uav;
+        assert_eq!(bits(&written, &[], true), []);
+    }
+
+    #[test]
+    fn hit_record_ends_switch_is_on_by_default_and_turns_off_on_off_words() {
+        use std::ffi::OsStr;
+        for raw in [None, Some(""), Some("  "), Some("1"), Some("on"), Some("TRUE"), Some(" yes "), Some("garbage")] {
+            assert!(parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
+        for raw in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("No"), Some("0\r")] {
+            assert!(!parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
     }
 }

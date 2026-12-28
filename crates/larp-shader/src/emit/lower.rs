@@ -36,6 +36,7 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+mod agx_valu;
 mod native16;
 
 pub(super) fn metal_color16() -> bool {
@@ -1607,6 +1608,16 @@ struct Lower<'a> {
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
     exchange_sites: Vec<super::bitcode::ExchangeSite>,
+    /// Dedicated `addrspace(3)` exchange global for `LARP_MACOS_DEAD_BARRIERS=1`
+    /// (`opt::meet`), separate from `self.s.lds()`, and its wave count.
+    dead_barriers: bool,
+    exch_waves: u32,
+    exch_lds: Option<V>,
+    exch_pair: Option<V>,
+    /// Opt-in Apple GPU DAZ lowering & exponent-interval tracker
+    /// (`LARP_MACOS_AGX_FAST_VALU=1`).
+    agx_fast_valu: bool,
+    agx: agx_valu::AgxKnown,
     /// How a wave64 program assigns console threads to host waves of 32,
     /// and the base made once in the entry block.
     halves: Option<SplitBase>,
@@ -3068,26 +3079,62 @@ struct LdsLeft {
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsUse {
     Read,
     Write,
+    /// No-return commutative integer LDS atomic of kind `k` (1..=8), used when
+    /// `LARP_LDS_WAITS=1` (`crate::emit::lds_waits_enabled()`).
+    Commutative(u8),
     /// The program's own `s_barrier`.
     Barrier,
     None,
 }
 
-fn lds_use(inst: &Inst) -> LdsUse {
+fn lds_use(inst: &Inst, allow_commutative: bool) -> LdsUse {
     let name = inst.name();
     match &inst.fields {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
+        Fields::Ds { gds: false, .. } if allow_commutative => match name {
+            "ds_add_u32" | "ds_sub_u32" => LdsUse::Commutative(1),
+            "ds_min_i32" => LdsUse::Commutative(2),
+            "ds_max_i32" => LdsUse::Commutative(3),
+            "ds_min_u32" => LdsUse::Commutative(4),
+            "ds_max_u32" => LdsUse::Commutative(5),
+            "ds_and_b32" => LdsUse::Commutative(6),
+            "ds_or_b32" => LdsUse::Commutative(7),
+            "ds_xor_b32" => LdsUse::Commutative(8),
+            _ => LdsUse::Write,
+        },
         Fields::Ds { .. } => LdsUse::Write,
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
         Fields::Sopp { .. } if name == "s_barrier" => LdsUse::Barrier,
         _ => LdsUse::None,
+    }
+}
+
+/// Monotone LDS-order lattice since the last barrier (`lds_left_out`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsState {
+    Clean,
+    ReadOnly,
+    Comm(u8),
+    Mixed,
+}
+
+impl LdsState {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Clean, x) | (x, Self::Clean) => x,
+            (a, b) if a == b => a,
+            _ => Self::Mixed,
+        }
+    }
+    fn has_write(self) -> bool {
+        matches!(self, Self::Comm(_) | Self::Mixed)
     }
 }
 
@@ -3098,12 +3145,18 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// one before a region that writes, always stay), so leaving it out joins two stretches between
 /// meetings that hold only reads, which need no order between the halves.
 ///
-/// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
-/// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
-/// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
-/// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+/// With `LARP_LDS_WAITS=1` (and no UAV writes that could rely on the dropped barrier), consecutive
+/// no-return commutative LDS atomics of the same operation (`ds_add_u32`, `ds_or_b32`, etc.) also
+/// elide redundant group barriers between each other, matching WinMac #750.
+fn lds_left_out(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    writes_uavs: bool,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
+    let allow_comm = super::lds_waits_enabled() && !writes_uavs;
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
@@ -3122,50 +3175,66 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    let walk = |b: usize, mut state: LdsState, mut left: Option<&mut LdsLeft>| -> LdsState {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
+            if !state.has_write() && let Some(l) = left.as_deref_mut() {
                 l.start[b] = true;
             }
-            dirty = false;
+            state = LdsState::Clean;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
-            match lds_use(inst) {
-                LdsUse::Write => dirty = true,
-                LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
+            match lds_use(inst, allow_comm) {
+                LdsUse::Write => state = LdsState::Mixed,
+                LdsUse::Commutative(k) if lowered && own(b) => {
+                    if state == LdsState::Clean || state == LdsState::Comm(k) {
+                        if let Some(l) = left.as_deref_mut() {
+                            l.reads.insert((b, i));
+                        }
                     }
-                    dirty = false;
+                    state = LdsState::Comm(k);
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::Commutative(_) => state = LdsState::Mixed,
+                LdsUse::Read if lowered && own(b) => {
+                    if !state.has_write() {
+                        if let Some(l) = left.as_deref_mut() {
+                            l.reads.insert((b, i));
+                        }
+                        state = state.join(LdsState::ReadOnly);
+                    } else {
+                        // A barrier runs before this read; after it, only this read has run.
+                        state = LdsState::ReadOnly;
+                    }
+                }
+                LdsUse::Read => state = state.join(LdsState::ReadOnly),
+                LdsUse::Barrier if lowered && all[b] => state = LdsState::Clean,
                 _ => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
+            if !state.has_write() && !m.exit_writes && let Some(l) = left.as_deref_mut() {
                 l.exit[b] = true;
             }
-            dirty = false;
+            state = LdsState::Clean;
         }
-        dirty
+        state
     };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    let mut state_in = vec![LdsState::Clean; n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let out = walk(b, state_in[b], None);
+            if out == LdsState::Clean {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let merged = state_in[t].join(out);
+                    if merged != state_in[t] {
+                        state_in[t] = merged;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3175,7 +3244,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     }
     let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
+        walk(b, state_in[b], Some(&mut left));
     }
     left
 }
@@ -3955,6 +4024,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_bank_stride: Option<u32> = None;
+        let mut exch_waves: u32 = 0;
         let mut exchange_bank_pairs: u8 = 1;
         let mut halves = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -4094,7 +4164,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, writes_uavs);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -4103,6 +4173,7 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
                                     let n_waves = group.div_ceil(64);
+                                    exch_waves = if group > 32 { n_waves } else { 0 };
                                     let want_pp = Self::ping_pong_exchange_enabled()
                                         && !LOCAL_WAVES.get()
                                         && group > 32;
@@ -4268,6 +4339,10 @@ impl<'a> Lower<'a> {
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
             )
         });
+        let agx_fast_valu = agx_valu::agx_fast_valu();
+        let dead_barriers = Self::dead_barriers_enabled()
+            && exchange_bank_stride.is_none()
+            && !LOCAL_WAVES.get();
         Lower {
             // rr-raw:begin
             raw: rr_raw::Sites::current(),
@@ -4375,6 +4450,12 @@ impl<'a> Lower<'a> {
             exchange_bank_adds: HashSet::new(),
             exchange_trailing_syncs: HashSet::new(),
             exchange_sites: Vec::new(),
+            dead_barriers,
+            exch_waves,
+            exch_lds: None,
+            exch_pair: None,
+            agx_fast_valu,
+            agx: agx_valu::AgxKnown::default(),
             halves,
             wave_base: None,
             flat: None,
@@ -6385,7 +6466,9 @@ impl<'a> Lower<'a> {
     }
 
     fn as_float(&mut self, x: V) -> V {
-        self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
+        let f = self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32);
+        self.agx_note_float_const(x, f);
+        f
     }
 
     fn as_int(&mut self, f: V) -> V {
@@ -6444,15 +6527,8 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let mut f = self.unmodified_fsrc(inst, k)?;
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
-        }
-        Ok(f)
+        let f = self.unmodified_fsrc(inst, k)?;
+        Ok(self.agx_apply_float_mods(f, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
     }
 
     fn unmodified_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -6571,6 +6647,9 @@ impl<'a> Lower<'a> {
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if self.fast_fp() || host_float_bits() & 1 != 0 {
             return r;
+        }
+        if self.agx_on() {
+            return self.agx_max_min(max, a, b, r);
         }
         let c = self.cur;
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -6924,6 +7003,9 @@ impl<'a> Lower<'a> {
                 return self.binary(36, raised, hi);
             }
         }
+        if self.agx_on() {
+            return self.agx_med3(a, b, third);
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -7130,9 +7212,12 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        if let Some(z) = self.agx_legacy_mul_zero(a, b) {
+            return z;
+        }
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
-        let a_non_fin = self.s.m.may_be_non_finite(a, 3);
-        let b_non_fin = self.s.m.may_be_non_finite(b, 3);
+        let a_non_fin = self.s.m.may_be_non_finite(a, 3) && !(self.agx_on() && self.agx_is_finite(a));
+        let b_non_fin = self.s.m.may_be_non_finite(b, 3) && !(self.agx_on() && self.agx_is_finite(b));
         let host = fast_mul && !a_non_fin && !b_non_fin;
         let fast = host && !self.has_class_check;
         if fast {
@@ -7150,6 +7235,9 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.f32(0);
             let z = self.s.m.cmp(c, pred::OEQ, finite_op, zero);
             return self.s.m.select(c, z, zero, product);
+        }
+        if let Some(r) = self.agx_legacy_mul(a, b) {
+            return r;
         }
         let product = legacy_product(&mut self.s.m, c, a, b, fast);
         // A class check somewhere keeps the exact form here; the clean-up
@@ -7388,6 +7476,48 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn dead_barriers_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_MACOS_DEAD_BARRIERS").as_deref() == Ok("1"))
+    }
+
+    /// Dedicated `addrspace(3)` slot array `[2 * exch_waves x i32]` for
+    /// `LARP_MACOS_DEAD_BARRIERS=1`, kept disjoint from `self.s.lds()` so
+    /// `opt::meet` can safely drop dead exchanges and clone slot arrays within
+    /// D3D12's 32 KiB shared-memory limit.
+    fn dedicated_exchange_lds(&mut self) -> Option<(V, V)> {
+        if !self.dead_barriers || self.exch_waves == 0 {
+            return None;
+        }
+        let words = 2 * self.exch_waves;
+        if self.s.lds_dwords.saturating_add(words) > 8192 {
+            return None;
+        }
+        let g = match self.exch_lds {
+            Some(g) => g,
+            None => {
+                let arr = self.s.m.array(words, self.s.t.i32);
+                let g = self.s.m.global("exch", arr, 3);
+                self.exch_lds = Some(g);
+                g
+            }
+        };
+        let pair = match self.exch_pair {
+            Some(p) => p,
+            None => {
+                let e = self.s.entry;
+                let thread = self.console_thread();
+                let six = self.s.m.i32(6);
+                let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+                let one = self.s.m.i32(1);
+                let p = self.s.m.bin(e, Bin::Shl, wave, one);
+                self.exch_pair = Some(p);
+                p
+            }
+        };
+        Some((g, pair))
+    }
+
     /// Exchanges one dword (`mine`) with the partner host half of this console
     /// wave and returns ONLY the partner's dword (`other`), avoiding a redundant
     /// LDS self-reload for symmetric reductions (`scc_some`, `wave_wide`).
@@ -7398,12 +7528,15 @@ impl<'a> Lower<'a> {
         if small || self.local {
             return self.s.m.i32(0);
         }
-        let pair = self.exchange_bank_base(at, slot);
+        let dedicated = self.dedicated_exchange_lds();
+        let (lds, pair) = match dedicated {
+            Some((g, p)) => (g, p),
+            None => (self.s.lds(), self.exchange_bank_base(at, slot)),
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         let st0 = self.s.m.store_id(at, ptr, mine);
         let raw_sync = self.group_sync(at);
@@ -7413,7 +7546,11 @@ impl<'a> Lower<'a> {
         let p_other = self.s.m.element(at, lds, other_idx);
         let other = self.s.m.load(at, p_other);
         let trailing = self.group_sync(at);
-        if self.exchange_bank_stride.is_some()
+        if dedicated.is_some()
+            && let (V::Inst(ld_id), V::Inst(raw_id), V::Inst(trail_id)) = (other, raw_sync, trailing)
+        {
+            self.s.m.record_meeting(vec![st0], vec![ld_id], vec![raw_id, trail_id]);
+        } else if self.exchange_bank_stride.is_some()
             && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
         {
             self.exchange_trailing_syncs.insert(trail_id);
@@ -7451,12 +7588,15 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the dwords of this thread's console wave in the active bank: its half's, then both
-        let pair = self.exchange_bank_base(at, slot);
+        let dedicated = self.dedicated_exchange_lds();
+        let (lds, pair) = match dedicated {
+            Some((g, p)) => (g, p),
+            None => (self.s.lds(), self.exchange_bank_base(at, slot)),
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         let st0 = self.s.m.store_id(at, ptr, mine);
         let raw_sync = self.group_sync(at);
@@ -7468,7 +7608,11 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them (removed when ping-ponged)
         let trailing = self.group_sync(at);
-        if self.exchange_bank_stride.is_some()
+        if dedicated.is_some()
+            && let (V::Inst(lo_id), V::Inst(hi_id), V::Inst(raw_id), V::Inst(trail_id)) = (lo, hi, raw_sync, trailing)
+        {
+            self.s.m.record_meeting(vec![st0], vec![lo_id, hi_id], vec![raw_id, trail_id]);
+        } else if self.exchange_bank_stride.is_some()
             && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
         {
             self.exchange_trailing_syncs.insert(trail_id);
@@ -8187,13 +8331,16 @@ impl<'a> Lower<'a> {
         match v.omod {
             0 => {}
             k => {
+                let prev = f;
                 let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
                 let c = self.s.m.f32(factor.to_bits());
                 f = self.s.m.bin(self.cur, Bin::Mul, f, c);
+                self.agx_note_omod(prev, f, k);
             }
         }
         if v.clamp {
             f = self.unary(7, f);
+            self.agx_note_saturate(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -8220,6 +8367,7 @@ impl<'a> Lower<'a> {
                 }
                 let old = self.kept(inst, reg, true);
                 let picked = self.s.m.select(self.cur, g, f, old);
+                self.agx_note_select(picked, f, old);
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -14080,12 +14228,19 @@ impl<'a> Lower<'a> {
                         }
                     }
                 };
+                match name {
+                    "v_max_f32" | "v_min_f32" => self.agx_note_max_min(r, name == "v_max_f32", a, bb),
+                    "v_mul_f32" | "v_mul_legacy_f32" => self.agx_note_mul(r, a, bb),
+                    "v_subrev_f32" => self.agx_note_add_sub(r, bb, a, true),
+                    _ => self.agx_note_add_sub(r, a, bb, name != "v_add_f32"),
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
+                self.agx_note_fma(r, a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -14259,13 +14414,16 @@ impl<'a> Lower<'a> {
                     // on skinned characters below the neck).
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.agx_note_mul(m, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
+                        self.agx_note_mul(m, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                self.agx_note_fma(r, a, bb, acc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -14278,7 +14436,9 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                self.agx_note_mul(m, a, bb);
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                self.agx_note_fma(r, a, bb, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -14294,6 +14454,7 @@ impl<'a> Lower<'a> {
                     }
                     _ => self.med3(a, bb, cc),
                 };
+                self.agx_note_max_min3(r, name, a, bb, cc);
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -14331,6 +14492,7 @@ impl<'a> Lower<'a> {
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
+                self.agx_note_unary(r, op, a);
                 float(self, r)
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
@@ -14397,6 +14559,7 @@ impl<'a> Lower<'a> {
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
             | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let mut a = s(self, 0)?;
+                let is_ubyte = name.starts_with("v_cvt_f32_ubyte");
                 if let Some(n) = name.strip_prefix("v_cvt_f32_ubyte") {
                     let sh = self.s.m.i32(8 * u32::from(n.as_bytes()[0] - b'0'));
                     let ff = self.s.m.i32(0xff);
@@ -14409,6 +14572,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                self.agx_note_from_int(r, name != "v_cvt_f32_i32", is_ubyte);
                 // rr-raw:begin
                 let r = self.raw_ray(inst, r)?;
                 // rr-raw:end

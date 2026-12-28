@@ -887,6 +887,11 @@ pub(crate) struct State {
     raw_binding: Option<Box<RawBinding>>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Whether `SetSamplePositions(4, 1, corners)` is currently set on the host list
+    /// for a zero-GS `LARP_CONSERVATIVE_GRID=hybrid|msaa|msaa-lights` pipeline.
+    corner_samples_active: bool,
+    /// Active dummy `Texture2DArray` RTV layer count for `LARP_CONSERVATIVE_GRID_LAYERS`.
+    grid_layers_active: u32,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -3637,6 +3642,92 @@ struct UploadBlock {
 #[cfg(feature = "diagnostics")]
 static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Cached zero-write dummy `256x256x<layers>` `R8_UNORM` `Texture2DArray` RTV for
+/// `LARP_CONSERVATIVE_GRID_LAYERS` (WinMac PR #643). D3D12 targetless passes cannot set
+/// Metal's `renderTargetArrayLength`, so binding this zero-write RTV array tells D3DMetal
+/// to create a `layers`-slice Metal render pass and wake all Apple Silicon GPU cores.
+fn dummy_grid_rtv(
+    layers: u32,
+) -> Option<(&'static ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+    let host = crate::host::host()?;
+    struct Entry {
+        tex: ID3D12Resource,
+        _heap: ID3D12DescriptorHeap,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    }
+    // SAFETY: D3D12 resources and descriptor heaps are free-threaded.
+    unsafe impl Send for Entry {}
+    unsafe impl Sync for Entry {}
+    static CACHE: OnceLock<Mutex<HashMap<u32, &'static Entry>>> = OnceLock::new();
+    let mut map = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
+    if let Some(entry) = map.get(&layers) {
+        return Some((&entry.tex, entry.rtv));
+    }
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: layers.clamp(2, 64) as u16,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut tex: Option<ID3D12Resource> = None;
+    // SAFETY: valid device and resource descriptor; initial state matches OMSetRenderTargets.
+    unsafe {
+        host.device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut tex,
+            )
+            .ok()?;
+    }
+    let tex = tex?;
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        host.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .ok()?
+    };
+    let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT_R8_UNORM,
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                MipSlice: 0,
+                FirstArraySlice: 0,
+                ArraySize: layers.clamp(2, 64),
+                PlaneSlice: 0,
+            },
+        },
+    };
+    unsafe {
+        host.device.CreateRenderTargetView(&tex, Some(&rtv_desc), rtv);
+    }
+    let leaked: &'static Entry = Box::leak(Box::new(Entry { tex, _heap: rtv_heap, rtv }));
+    map.insert(layers, leaked);
+    Some((&leaked.tex, leaked.rtv))
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, first, n) in &self.dynamic {
@@ -5607,6 +5698,41 @@ pub(crate) fn note_conservative_pipeline() {
     }
 }
 
+/// Opt-in macOS power-line / overhead wire fix (`LARP_WIRE_FIX=1` for 4 diagonal
+/// sub-pixel offsets, `LARP_WIRE_FIX=3` for a 3x3 grid): repeats opaque scene
+/// pipelines that requested conservative rasterization so sub-pixel wires stay
+/// continuous under D3DMetal (where Metal has no hardware conservative raster).
+pub(crate) fn wire_fix() -> bool {
+    !wire_offsets().is_empty()
+}
+
+pub(crate) fn wire_offsets() -> &'static [(f32, f32)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        if !larp_core::host::on_macos() {
+            return Vec::new();
+        }
+        match std::env::var("LARP_WIRE_FIX").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes" | "4") => {
+                vec![(-0.45, -0.45), (0.45, -0.45), (-0.45, 0.45), (0.45, 0.45)]
+            }
+            Some("3" | "9") => conservative_grid(3),
+            _ => Vec::new(),
+        }
+    })
+}
+
+pub(crate) fn note_wire_pipeline() {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    CONSERVATIVE_SEEN.store(true, Ordering::Relaxed);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            draws = wire_offsets().len() + 1,
+            "wire fix (LARP_WIRE_FIX): repeating opaque conservative-raster wire draws at sub-pixel viewport offsets"
+        );
+    }
+}
+
 /// Sub-pixel viewport offsets a conservatively rasterized draw is repeated
 /// at when the host has no conservative rasterization (D3DMetal: Metal has
 /// none). The title bins local lights by drawing proxies at tile
@@ -7211,6 +7337,8 @@ impl State {
             views,
             raw_binding,
             host_pipeline,
+            corner_samples_active,
+            grid_layers_active,
             host_roots,
             sent: _,
             host_heaps,
@@ -7331,6 +7459,8 @@ impl State {
         views.reuse();
         *raw_binding = None;
         *host_pipeline = 0;
+        *corner_samples_active = false;
+        *grid_layers_active = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
@@ -7492,6 +7622,8 @@ impl State {
             // What the host list has.
             raw_binding: _,
             host_pipeline: _,
+            corner_samples_active: _,
+            grid_layers_active: _,
             host_roots: _,
             sent: _,
             host_heaps: _,
@@ -8170,6 +8302,7 @@ impl State {
             crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        self.grid_layers_active = 0;
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -8308,6 +8441,8 @@ impl State {
         self.rect_indirect_cache = None;
         self.clamp_run = None;
         self.host_pipeline = 0;
+        self.corner_samples_active = false;
+        self.grid_layers_active = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
@@ -8951,6 +9086,43 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = pso.as_raw() as usize;
+            if !list.compute && p.corner_samples != self.corner_samples_active {
+                // SAFETY: an open graphics list (`list7` implements `ID3D12GraphicsCommandList1`).
+                unsafe {
+                    if p.corner_samples {
+                        // Place 4 hardware MSAA samples at the 4 extreme corners of each
+                        // 32x32 grid cell (D3D12 [-8, +7] -> Metal [0.0, 0.9375]).
+                        const CORNERS: [D3D12_SAMPLE_POSITION; 4] = [
+                            D3D12_SAMPLE_POSITION { X: -8, Y: -8 },
+                            D3D12_SAMPLE_POSITION { X: 7, Y: -8 },
+                            D3D12_SAMPLE_POSITION { X: -8, Y: 7 },
+                            D3D12_SAMPLE_POSITION { X: 7, Y: 7 },
+                        ];
+                        list.list7.SetSamplePositions(4, 1, CORNERS.as_ptr());
+                    } else {
+                        list.list7.SetSamplePositions(0, 0, std::ptr::null());
+                    }
+                }
+                self.corner_samples_active = p.corner_samples;
+            }
+            if !list.compute && p.grid_layers != self.grid_layers_active {
+                if p.grid_layers > 1 && self.targets.is_empty() && self.depth == 0 {
+                    if let Some((tex, rtv)) = dummy_grid_rtv(p.grid_layers) {
+                        // SAFETY: open graphics list; cached Texture2DArray in RENDER_TARGET state.
+                        unsafe {
+                            list.list.DiscardResource(tex, None);
+                            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                        }
+                        self.grid_layers_active = p.grid_layers;
+                    }
+                } else if self.grid_layers_active > 1 {
+                    if self.targets.is_empty() && self.depth == 0 {
+                        // SAFETY: open graphics list restoring targetless pass.
+                        unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+                    }
+                    self.grid_layers_active = 0;
+                }
+            }
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
@@ -10454,6 +10626,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
+        self.pipeline = crate::pipeline::whole_sun(self.pipeline as This) as usize;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -13903,14 +14076,33 @@ impl State {
                     .and_then(|v| v.matching(built));
             }
             if takes_slots && cached_own.is_none() {
-                viewed.extend(built.bytes.iter().filter_map(|&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    if !(table_plan.every_slot || slot) || !reads.has(k) {
-                        return None;
+                static WALK_PLAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *WALK_PLAN.get_or_init(|| std::env::var("LARP_TEMPO_PACK").ok().as_deref() == Some("1"))
+                    && !table_plan.every_slot
+                {
+                    for (at, &bits) in table_plan.slot_bits.iter().enumerate() {
+                        let mut bits = bits;
+                        while bits != 0 {
+                            let k = at as u32 * 64 + bits.trailing_zeros();
+                            bits &= bits - 1;
+                            if reads.has(k)
+                                && let Some(entry) = built.at.get(k as usize).and_then(|&v| usize::from(v).checked_sub(1))
+                                && let Some(&e) = built.entries.get(entry)
+                            {
+                                viewed.push((k, entry_kind(e), entry));
+                            }
+                        }
                     }
-                    let entry = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
-                    Some((k, entry_kind(*built.entries.get(entry)?), entry))
-                }));
+                } else {
+                    viewed.extend(built.bytes.iter().filter_map(|&k| {
+                        let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                        if !(table_plan.every_slot || slot) || !reads.has(k) {
+                            return None;
+                        }
+                        let entry = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
+                        Some((k, entry_kind(*built.entries.get(entry)?), entry))
+                    }));
+                }
             }
             // The standing fast path skipped capture. Batch only the byte
             // views needed now, never stale entries from another table.
@@ -15597,16 +15789,21 @@ impl State {
     }
 
     /// Whether the bound pipeline's draws need conservative rasterization
-    /// emulated (`HostPipeline::conservative`).
+    /// emulated (`HostPipeline::conservative` or `HostPipeline::wire`).
     fn conservative(&self) -> bool {
         CONSERVATIVE_SEEN.load(Ordering::Relaxed)
-            && crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.conservative)
+            && crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.conservative || p.wire)
     }
 
-    /// Repeats a just-recorded draw (`emit`) at [`conservative_offsets`],
+    /// Repeats a just-recorded draw (`emit`) at sub-pixel viewport offsets
+    /// ([`wire_offsets`] for scene wire pipelines, else [`conservative_offsets`]),
     /// then puts the title's viewports back.
     fn conservative_repeat(&self, list: &HostList, emit: impl Fn()) {
-        let offsets = conservative_offsets();
+        let offsets = if crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.wire) {
+            wire_offsets()
+        } else {
+            conservative_offsets()
+        };
         if offsets.is_empty() || self.viewports.is_empty() {
             return;
         }
@@ -16039,6 +16236,9 @@ impl State {
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
         };
+        if kind == DISPATCH {
+            self.pipeline = crate::pipeline::whole_sun(self.pipeline as This) as usize;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             {
@@ -16451,7 +16651,7 @@ impl State {
                 )
             };
             emit();
-            if kind != DISPATCH && p.conservative {
+            if kind != DISPATCH && (p.conservative || p.wire) {
                 self.conservative_repeat(list, emit);
             }
         }

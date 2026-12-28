@@ -274,4 +274,10 @@
     // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+
+    // CS_ProjDecalClassify (64 x 1 x 1, one 8x8 pixel tile per console wave).
+    // On Wave32 hosts (Apple Silicon AGX, NVIDIA), running each 32-lane half independently
+    // classifies tiles split between upper/lower objects as single-object tiles, causing
+    // missing 8x8 decal/stain squares (Darner 637c9923 / Anachronic 1.0.1).
+    (0x0e90_505e_ff27_4aa4, Rule::WaveWide),
 ]

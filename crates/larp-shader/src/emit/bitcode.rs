@@ -304,6 +304,15 @@ pub(crate) struct ExchangeSite {
     pub pairs: u8,
 }
 
+/// One Wave64-on-Wave32 dedicated-slot exchange meeting tracked for
+/// `opt::meet` (`LARP_MACOS_DEAD_BARRIERS=1`).
+#[derive(Debug, Clone)]
+pub(crate) struct Meeting {
+    pub stores: Vec<u32>,
+    pub loads: Vec<u32>,
+    pub barriers: Vec<u32>,
+}
+
 /// Function attributes of a `dx.op` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attr {
@@ -386,6 +395,9 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// Dedicated-slot wave64 exchange meetings for `opt::meet`
+    /// (`LARP_MACOS_DEAD_BARRIERS=1`). Empty when off.
+    meetings: Vec<Meeting>,
 }
 
 impl Module {
@@ -652,6 +664,67 @@ impl Module {
 
     pub fn set_pixel_stage(&mut self) {
         self.pixel_stage = true;
+    }
+
+    /// Records a dedicated-slot wave64 exchange meeting (`LARP_MACOS_DEAD_BARRIERS=1`).
+    pub fn record_meeting(&mut self, stores: Vec<u32>, loads: Vec<u32>, barriers: Vec<u32>) {
+        self.meetings.push(Meeting { stores, loads, barriers });
+    }
+
+    /// Raw IEEE-754 bits of a constant `f32` (either a `Const::Float` or a
+    /// bitcast of a 32-bit integer constant).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(idx) => match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, inner)
+                    if matches!(
+                        self.types[self.insts[idx as usize].ty.0 as usize],
+                        TypeDef::Float
+                    ) =>
+                {
+                    self.int_value(inner).map(|k| k as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` may be constant-folded by the host compiler (so hardware
+    /// DAZ assumptions must not be relied on for it).
+    pub fn maybe_constant(&self, v: V) -> bool {
+        fn walk(m: &Module, v: V, seen: &mut HashMap<V, bool>) -> bool {
+            let V::Inst(i) = v else { return true };
+            if let Some(&r) = seen.get(&v) {
+                return r;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            seen.insert(v, true);
+            let mut all = |vs: &[V]| vs.iter().all(|&x| walk(m, x, seen));
+            let r = match &m.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => all(&[*a, *b]),
+                Op::Cast(_, a) | Op::Extract(a, _) => all(&[*a]),
+                Op::Select(c, t, f) => all(&[*c, *t, *f]),
+                Op::Call(f, args) => {
+                    let name = &m.funcs[*f as usize].name;
+                    (name.starts_with("dx.op.unary.")
+                        || name.starts_with("dx.op.binary.")
+                        || name.starts_with("dx.op.tertiary."))
+                        && all(args)
+                }
+                Op::Phi(_) => true,
+                _ => false,
+            };
+            seen.insert(v, r);
+            r
+        }
+        walk(self, v, &mut HashMap::new())
     }
 
     #[cfg(test)]

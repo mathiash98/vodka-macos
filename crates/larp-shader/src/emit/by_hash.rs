@@ -180,6 +180,134 @@ const RAIN_PREPASS: Code = Code {
     words: &[S_NOP, S_NOP],
 };
 
+// RT lighting, reflection denoiser, glass hit, irradiance cache, and young-light rules
+// ported from sethwololo/tempo (GPL-3.0).
+// Strictly opt-in via LARP_TEMPO_RT=1 (or individual LARP_RT_* switches).
+const CORNER_HISTORY: &[Code] = include!("by_hash/corner_history.rs");
+const LIGHT_HISTORY: &[Code] = include!("by_hash/light_history.rs");
+const FEW_RAYS: &[Code] = include!("by_hash/few_rays.rs");
+const GLASS_HITS: &[Code] = include!("by_hash/glass_hits.rs");
+const LONG_CACHE_CELLS: &[Code] = include!("by_hash/long_cache_cells.rs");
+const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
+
+// Opt-in Fidelity RT visual fixes (`LARP_FIDELITY_RT=1`, default off), ported from
+// `808squigg/Fidelity` commits `20f067fa` (horizon sunlit water black squares) and
+// `bbc8af0e` (sparse glass reflections, adapted from soranerai VODKA #2259).
+fn fidelity_rt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FIDELITY_RT").ok().as_deref() == Some("1"))
+}
+
+// TemporalResolve1_Alpha (34992f2b65a789a5): keep nonempty 1..4-block tiles on the trace grid
+// instead of halving stride and losing local glass reflection samples on alternate phases.
+const FIDELITY_GLASS_ALPHA: &[Code] = &[
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x180,
+        to: 0x188,
+        every_host: true,
+        words: &[0xD4C4_0034, 0x0002_1A81], // v_cmp_gt_u32 s[52:53], 1, v13 (was 5)
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x904,
+        to: 0x908,
+        every_host: true,
+        words: &[0x4A1A_1AC1], // v_add_nc_u32 v13, -1, v13 (was -5)
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x930,
+        every_host: true,
+        words: &[0xD4C1_0008, 0x0002_1A87], // v_cmp_lt_u32 s[8:9], 7, v13 (was 3)
+    },
+];
+
+// Horizon water lighting shaders: keep WaveWide 8x8 control flow and guard idle depth reads
+// so distant sunlit water tiles do not flash black when no lane marches the slice loop.
+const FIDELITY_WATER_WHOLE: &[u64] = &[
+    0x5dc3_b259_8662_2949, // CS_TV_Tiled
+    0x6871_d6e4_b3ac_9a10, // CS_TransmissionVolumetrics
+    0xa101_79ab_7eda_0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly
+];
+const FIDELITY_WATER_IDLE_LDS: &[u64] = &[
+    0x6871_d6e4_b3ac_9a10, // CS_TransmissionVolumetrics
+    0xa101_79ab_7eda_0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly
+];
+
+fn tempo_pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TEMPO_PACK").ok().as_deref() == Some("1"))
+}
+
+fn tempo_rt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TEMPO_RT").ok().as_deref() == Some("1"))
+}
+
+fn tempo_corner_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_RT_LIGHT_HISTORY").ok().as_deref() {
+        Some("title") | Some("0") => false,
+        Some("default") | Some("long") | Some("1") => true,
+        _ => tempo_rt_enabled(),
+    })
+}
+
+fn tempo_long_light_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_LIGHT_HISTORY").ok().as_deref() == Some("long"))
+}
+
+fn tempo_few_rays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_RT_REFLECTION_HISTORY").ok().as_deref() {
+        Some("title") | Some("0") => false,
+        Some("default") | Some("1") => true,
+        _ => tempo_rt_enabled(),
+    })
+}
+
+fn tempo_long_cache_cells() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_RT_CACHE_CELLS").ok().as_deref() {
+        Some("title") | Some("0") => false,
+        Some("long") | Some("1") => true,
+        _ => tempo_rt_enabled(),
+    })
+}
+
+fn tempo_young_light() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_RT_YOUNG_LIGHT").ok().as_deref() {
+        Some("title") | Some("0") => false,
+        Some("default") | Some("1") => true,
+        _ => tempo_rt_enabled(),
+    })
+}
+
+fn tempo_code_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let tables: [(bool, &'static [Code]); 8] = [
+        (tempo_long_cache_cells(), LONG_CACHE_CELLS),
+        (tempo_long_light_history(), LIGHT_HISTORY),
+        (tempo_corner_history(), CORNER_HISTORY),
+        (super::hit_cells::asked(), GLASS_HITS),
+        (tempo_few_rays(), FEW_RAYS),
+        (tempo_young_light(), super::young_light::entries()),
+        (tempo_pack_enabled(), SHADOW_ATLAS),
+        (fidelity_rt_enabled(), FIDELITY_GLASS_ALPHA),
+    ];
+    tables
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .flat_map(|(_, slice)| slice.iter())
+        .filter(move |r| r.len == len && r.fnv == fnv && (r.every_host || super::host_uses_wave32()))
+}
+
 fn rain_rule(len: usize, fnv: u64, metal: bool) -> Option<&'static Code> {
     (metal && len == RAIN_PREPASS.len && fnv == RAIN_PREPASS.fnv).then_some(&RAIN_PREPASS)
 }
@@ -207,6 +335,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
         .chain(rain_rule(len, fnv, super::host_metal()))
         .chain(wide_tile_rules(len, fnv))
+        .chain(tempo_code_rules(len, fnv))
 }
 
 fn code_rules_with(
@@ -225,18 +354,31 @@ fn code_rules_with(
 }
 
 /// Apply the active rules to the program's GFX10 code as stored.
-pub(crate) fn replace_code(code: &mut [u8]) {
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
     let rules: Vec<&Code> = code_rules(code).collect();
     apply_code_rules(code, rules);
 }
 
-fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
+fn apply_code_rules(code: &mut Vec<u8>, rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+        let aside = [s_branch(rule.from, code.len())];
+        let fits = 4 * rule.words.len() <= rule.to - rule.from;
+        let words = if fits { rule.words } else { &aside };
+        let words = words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
+        if !fits {
+            code.extend(rule.words.iter().flat_map(|w| w.to_le_bytes()));
+            code.extend(s_branch(code.len(), rule.to).to_le_bytes());
+        }
     }
+}
+
+/// `s_branch` at byte `at` of the code to byte `to`, both whole words.
+fn s_branch(at: usize, to: usize) -> u32 {
+    let words = (to as isize - at as isize) / 4 - 1;
+    0xBF82_0000 | u32::from(words as i16 as u16)
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -677,7 +819,7 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
+    IDLE_LDS_READS.contains(&h) || (fidelity_rt_enabled() && FIDELITY_WATER_IDLE_LDS.contains(&h))
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
@@ -996,6 +1138,9 @@ fn rule_of(h: u64) -> Option<Rule> {
     {
         return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
     }
+    if fidelity_rt_enabled() && FIDELITY_WATER_WHOLE.contains(&h) {
+        return Some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -1174,6 +1319,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // rr-raw:begin
     any |= raw_sites::feed_rr_raw(h, &mut f);
     // rr-raw:end
+    if super::hit_cells::asked()
+        && super::translated_program(&c).is_ok_and(|p| super::hit_cells::may_have(&p.code))
+    {
+        f.u64(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

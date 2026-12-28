@@ -349,6 +349,187 @@ fn not(s: &mut Shader, a: V) -> V {
     s.m.bin(entry, Bin::Xor, a, on)
 }
 
+/// Which face a conservative-grid geometry shader culls (`LARP_CONSERVATIVE_GRID_LAYERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Culled {
+    None,
+    Front,
+    Back,
+}
+
+/// Geometry shader that covers every pixel touched by each input triangle's screen-space
+/// bounding box and spreads triangles across `layers` render-target array slices
+/// (`SV_RenderTargetArrayIndex = (SV_PrimitiveID + flat[0]) & (layers - 1)`).
+///
+/// Adapted from sahib453/WinMac PR #643 (GPL-3.0-or-later). On Apple TBDR GPUs, a tiny
+/// ~40x23 lamp grid spans only 1-2 tiles so most GPU cores sit idle; spreading boxes
+/// across 8 slices lets all 16 M5 Pro GPU cores bin lamps in parallel.
+pub fn conservative_gs(
+    vs: &[u8],
+    culled: Culled,
+    ccw: bool,
+    layers: u32,
+) -> Result<Vec<u8>, ShaderError> {
+    let c = Container::parse(vs)?;
+    let part = c
+        .part(FourCC::OSG1)
+        .ok_or(ShaderError::Malformed("a vertex shader without an output signature"))?;
+    let mut elements = super::signature(part.data)?;
+    for e in &mut elements {
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+        e.usage = (1 << e.cols) - 1;
+    }
+    let position = elements
+        .iter()
+        .position(|e| e.kind == 3 && e.cols == 4 && e.comp == 9)
+        .ok_or(ShaderError::Malformed("a vertex shader without a whole position"))?;
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry { max_vertices: STRIP_VERTICES });
+    let b = s.entry;
+    let load_in = |s: &mut Shader, id: usize, float: bool, col: u8, k: u32| {
+        let (ty, suffix) = if float { (s.t.f32, ".f32") } else { (s.t.i32, ".i32") };
+        let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(k)];
+        s.op(b, &format!("loadInput{suffix}"), Attr::ReadNone, ty, 4, &args)
+    };
+    let mut p = [[s.m.f32(0); 4]; 3];
+    for k in 0..3 {
+        for col in 0..4 {
+            p[k][col] = load_in(&mut s, position, true, col as u8, k as u32);
+        }
+    }
+    let zero = s.m.f32(0);
+    let one = s.m.f32(1.0f32.to_bits());
+    let half = s.m.f32(0.5f32.to_bits());
+    let neg_one = s.m.f32((-1.0f32).to_bits());
+    // Reject triangles completely behind the near plane (all w <= 0).
+    let mut any_pos_w = s.m.bool(false);
+    for k in 0..3 {
+        let pos_w = s.m.cmp(b, pred::OGT, p[k][3], zero);
+        any_pos_w = s.m.bin(b, Bin::Or, any_pos_w, pos_w);
+    }
+    // Project to NDC (clamping near-zero w to keep huge boxes conservative when straddling w = 0).
+    let eps = s.m.f32(1e-5f32.to_bits());
+    let mut ndc = [[zero; 2]; 3];
+    let mut all_pos_w = s.m.bool(true);
+    for k in 0..3 {
+        let pos_w = s.m.cmp(b, pred::OGT, p[k][3], eps);
+        all_pos_w = s.m.bin(b, Bin::And, all_pos_w, pos_w);
+        let w = s.m.select(b, pos_w, p[k][3], eps);
+        for axis in 0..2 {
+            ndc[k][axis] = s.m.bin(b, Bin::SDiv, p[k][axis], w);
+        }
+    }
+    // Optional backface/frontface cull in clip space (only when all three vertices have w > 0).
+    let mut keep = any_pos_w;
+    if culled != Culled::None {
+        let dx1 = s.m.bin(b, Bin::Sub, ndc[1][0], ndc[0][0]);
+        let dy1 = s.m.bin(b, Bin::Sub, ndc[1][1], ndc[0][1]);
+        let dx2 = s.m.bin(b, Bin::Sub, ndc[2][0], ndc[0][0]);
+        let dy2 = s.m.bin(b, Bin::Sub, ndc[2][1], ndc[0][1]);
+        let a = s.m.bin(b, Bin::Mul, dx1, dy2);
+        let bb = s.m.bin(b, Bin::Mul, dy1, dx2);
+        let cross = s.m.bin(b, Bin::Sub, a, bb);
+        // In D3D NDC (+Y up): cross > 0 is CCW, cross < 0 is CW.
+        let want_pos = (culled == Culled::Back) == ccw;
+        let facing_ok = if want_pos {
+            s.m.cmp(b, pred::OGE, cross, zero)
+        } else {
+            s.m.cmp(b, pred::OLE, cross, zero)
+        };
+        let t = s.m.bool(true);
+        let not_all = s.m.bin(b, Bin::Xor, all_pos_w, t);
+        let cull_ok = s.m.bin(b, Bin::Or, not_all, facing_ok);
+        keep = s.m.bin(b, Bin::And, keep, cull_ok);
+    }
+    // Compute NDC AABB, padded generously for conservative cell coverage (when straddling w <= 0, cover full [-1, 1]).
+    let pad = s.m.f32(0.0625f32.to_bits());
+    let mut low = [neg_one; 2];
+    let mut high = [one; 2];
+    for axis in 0..2 {
+        let mn01 = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[ndc[0][axis], ndc[1][axis]]);
+        let mn = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[mn01, ndc[2][axis]]);
+        let mx01 = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[ndc[0][axis], ndc[1][axis]]);
+        let mx = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[mx01, ndc[2][axis]]);
+        let mn = s.m.bin(b, Bin::Sub, mn, pad);
+        let mx = s.m.bin(b, Bin::Add, mx, pad);
+        let mn = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[mn, neg_one]);
+        let mx = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[mx, one]);
+        low[axis] = s.m.select(b, all_pos_w, mn, neg_one);
+        high[axis] = s.m.select(b, all_pos_w, mx, one);
+    }
+    // Non-position outputs come flat from vertex 0.
+    let flat: Vec<Vec<V>> = elements
+        .iter()
+        .enumerate()
+        .map(|(id, e)| {
+            (0..e.cols)
+                .map(|col| {
+                    if id == position {
+                        zero
+                    } else {
+                        load_in(&mut s, id, e.comp == 9, col, 0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let inputs = elements.clone();
+    let layer = (layers > 1).then(|| {
+        let row = elements.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+        elements.push(SigElement {
+            name: "SV_RenderTargetArrayIndex".into(),
+            index: 0,
+            kind: 4,
+            comp: 5,
+            interp: 1,
+            row: Some(row),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let mut n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
+        if let Some(id) = inputs.iter().position(|e| e.comp != 9) {
+            n = s.m.bin(b, Bin::Add, n, flat[id][0]);
+        }
+        let last = s.m.i32(layers - 1);
+        s.m.bin(b, Bin::And, n, last)
+    });
+    let emit_blk = s.m.new_block();
+    let end_blk = s.m.new_block();
+    s.m.terminate(b, Term::CondBr(keep, emit_blk, end_blk));
+    let [x0, y0, x1, y1] = [low[0], low[1], high[0], high[1]];
+    for at in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
+        for (id, e) in elements.iter().enumerate() {
+            let suffix = if e.comp == 9 { ".f32" } else { ".i32" };
+            let here = [at[0], at[1], half, one];
+            for col in 0..e.cols {
+                let v = match layer {
+                    Some(layer) if id == inputs.len() => layer,
+                    _ if id == position => here[usize::from(col)],
+                    _ => flat[id][usize::from(col)],
+                };
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), v];
+                s.op(emit_blk, &format!("storeOutput{suffix}"), Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        let stream = [s.m.i8(0)];
+        s.op(emit_blk, "emitStream", Attr::NoUnwind, s.t.void, 97, &stream);
+    }
+    let stream = [s.m.i8(0)];
+    s.op(emit_blk, "cutStream", Attr::NoUnwind, s.t.void, 98, &stream);
+    s.m.terminate(emit_blk, Term::Br(end_blk));
+    s.m.terminate(end_blk, Term::Ret);
+    s.inputs = inputs;
+    s.outputs = elements;
+    Ok(s.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +617,61 @@ mod tests {
             assert_eq!(&psv[30..32], &count.to_le_bytes());
             if let Some(validator) = &mut validator {
                 validator.validate(&mut shader).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn conservative_geometry_adds_rt_array_index_for_layered_grids() {
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let flat = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(1),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let mut vs = Shader::new(false);
+        vs.outputs = vec![position, flat];
+        let b = vs.entry;
+        let z = vs.m.f32(0);
+        for col in 0..4u8 {
+            let args = [vs.m.i32(0), vs.m.i32(0), vs.m.i8(col), z];
+            vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &args);
+        }
+        let iz = vs.m.i32(0);
+        let args = [vs.m.i32(1), vs.m.i32(0), vs.m.i8(0), iz];
+        vs.op(b, "storeOutput.i32", Attr::NoUnwind, vs.t.void, 5, &args);
+        vs.m.terminate(b, Term::Ret);
+        let vs_bytes = vs.finish();
+
+        for layers in [1u32, 8] {
+            let gs = conservative_gs(&vs_bytes, Culled::Back, false, layers).unwrap();
+            let c = Container::parse(&gs).unwrap();
+            let osg = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            let isg = super::super::signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+            assert_eq!(isg.len(), 2);
+            if layers > 1 {
+                assert_eq!(osg.len(), 3);
+                assert_eq!(osg[2].kind, 4, "SV_RenderTargetArrayIndex");
+            } else {
+                assert_eq!(osg.len(), 2);
             }
         }
     }

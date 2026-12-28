@@ -1152,6 +1152,7 @@ impl Stream {
                 unsafe { graphics.read(kind, subobject.as_ptr()) };
             }
         }
+        super::depth16_bias::apply(&mut graphics);
         Some(graphics)
     }
 }

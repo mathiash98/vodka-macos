@@ -983,6 +983,31 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             tracing::info!(hash, "macOS shadow fallback: using the shader's miss path");
         }
     }
+    // Opt-in Fidelity RT temporal GI replacement (`LARP_FIDELITY_RT=1`, default off):
+    // loads Fidelity Hustler 9 Hotfix 1's `34fb51b8a0312e82.compute.dxil` (interior balcony/ceiling
+    // GI stabilization, vehicle/tire GI trail suppression, and stale indirect-light rejection).
+    // Uses pure bindless ResourceDescriptorHeap + b0/s0/s1/t252/t253 (no promoted sidecars), and
+    // `identity()` hashes its bytes into the pipeline manifest automatically.
+    if std::env::var("LARP_FIDELITY_RT").as_deref() == Ok("1") {
+        let hash = "34fb51b8a0312e82";
+        let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+        let path = dir.join("experimental/fidelity-rt").join(format!("{hash}.compute.dxil"));
+        match load(&path) {
+            Ok((loaded, variant)) if loaded == key => {
+                files.insert(key, variant);
+                tracing::info!(
+                    hash,
+                    "loaded opt-in Fidelity RT temporal GI replacement (LARP_FIDELITY_RT=1)"
+                );
+            }
+            Ok(_) => {
+                tracing::warn!(hash, file = %path.display(), "Fidelity RT GI replacement hash mismatch; keeping control");
+            }
+            Err(why) => {
+                tracing::warn!(hash, file = %path.display(), "Fidelity RT GI replacement unavailable: {why}; keeping control");
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -2557,6 +2582,27 @@ mod tests {
             let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
+        }
+    }
+
+    #[test]
+    fn fidelity_rt_gi_dxil_loads_with_pure_bindless_bindings() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/experimental/fidelity-rt/34fb51b8a0312e82.compute.dxil");
+        if !path.is_file() {
+            // Optional external Fidelity GI DXIL is only present when the user installs the pack.
+            return;
+        }
+        let (loaded, file) = super::load(&path).expect("load Fidelity 34fb51b8a0312e82.compute.dxil");
+        assert_eq!(loaded, (ReplacementHash(0x34fb_51b8_a031_2e82), "compute"));
+        assert!(!file.uses_promoted_bindings());
+        assert!(file.missing_promotion().is_none());
+        // Verify PSV0 only binds standard b0 space0, s0..s1 space0, and t252..t253 space1.
+        for b in &file.bindings {
+            let ok = (b.space == 0 && b.kind == 2 && b.lower == 0 && b.upper == 0)
+                || (b.space == 0 && b.kind == 1 && b.upper <= 1)
+                || (b.space == 1 && b.kind == 4 && b.lower >= 252 && b.upper <= 253);
+            assert!(ok, "unexpected binding in Fidelity GI DXIL: {b}");
         }
     }
 }
