@@ -159,7 +159,7 @@ def resolve_runtime(translator, saved, wine_arg=None, toolkit=None, *, install=F
 def settings(home, translator, wine, lib):
     # A private home also isolates the lighting cache, NGX aliases and Wine server.
     env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("VODKA_", "WINE", "CX_", "LARP_", "D3DM_", "MTL_", "ROSETTA_"))}
+        ("VODKA_", "WINE", "CX_", "LARP_", "D3DM_", "MTL_", "ROSETTA_", "FSR4_"))}
     env.update(SETTINGS, GRAPHICS_BACKEND="d3dmetal", D3DMETAL_RUNTIME_DIR=str(lib))
     if translator == CROSS:
         env["WINE_4K_PAGES"] = "1"
@@ -575,6 +575,9 @@ def main(argv=None):
                 "LARP_MACOS_RT_REUSE", "LARP_MACOS_RT_COPIES",
                 "LARP_THIN_PRIORITY", "LARP_THIN_TRACE_MS", "LARP_THIN_COMMAND_MS",
                 "LARP_MACOS_AUDIO_STEADY", "LARP_MACOS_FG_COLOR_GUARD", "LARP_METALFX_FG_GUARD",
+                "FSR4_FG", "FSR4_REDSTONE_ROOT", "FSR4_REDSTONE_WAY",
+                "FSR4_ANR_PACING", "FSR4_REDSTONE3X_HAIR_GUARD",
+                "FSR4_ANR_WHITE_NITS", "FSR4_ANR_RUNTIME",
             ):
                 env[key] = value
         if not args.benchmark:
