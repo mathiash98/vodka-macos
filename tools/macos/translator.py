@@ -489,7 +489,7 @@ def main(argv=None):
         if args.framegen and args.benchmark and os.getenv("LARP_MACOS_INLINE_FG") == "1":
             overrides["LARP_MACOS_INLINE_FG"] = "1"
     # DXGI can still impose a smaller card budget. These are not process RAM limits.
-    budget = ["--card-budget", "8192"] if args.low_memory else []
+    budget = []
     memory = None
     if args.series_s:
         overrides.update(LARP_UPSCALER="dlss", LARP_FRAME_GENERATION="off",
@@ -519,7 +519,12 @@ def main(argv=None):
     if args.low_memory or args.no_framegen:
         overrides["LARP_FRAME_GENERATION"] = "off"
     if args.low_memory:
-        print("Series S • 8192 MiB card budget • frame generation off • total memory may be higher", flush=True)
+        # The same limits as --series-s --ram-profile 16.
+        small = RAM_PROFILES["16"]
+        budget = ["--card-budget", str(small["card_mib"]), "--stream-budget", str(small["stream_mib"])]
+        overrides["LARP_KEPT_MIPS_MB"] = str(small["kept_mips_mib"])
+        print(f"Series S • {small['card_mib']} MiB card budget • {small['stream_mib']} MiB streaming target • "
+              "frame generation off • total memory may be higher", flush=True)
     if args.vsync and not args.no_vsync:
         overrides.update(LARP_VSYNC="1", LARP_NO_TEARING="1")
     if args.render_scale:

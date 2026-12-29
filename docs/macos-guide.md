@@ -445,8 +445,9 @@ The value `crossarch` still forces the CrossArch preset. Remove
 
 On a 16 GB Mac, try `./start-macos.sh --play --low-memory`. This experimental
 Series S preset keeps the 720p input, 1080p output and hardware ray tracing.
-It turns off frame generation and asks the renderer to use the smaller
-of 8192 MiB or the system GPU budget. The game can still use more unified
+It turns off frame generation, asks the renderer to use the smaller
+of 8192 MiB or the system GPU budget, and streams within 2048 MiB, so
+distant detail may drop. The game can still use more unified
 memory for CPU data and caches. Check memory pressure in Activity Monitor.
 To isolate frame generation alone, use `--play --no-framegen`.
 

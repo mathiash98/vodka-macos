@@ -559,7 +559,7 @@ class Comparison(unittest.TestCase):
             self.assertNotIn("LARP_MACOS_WARM_REQUEST", game_env)
             self.assertNotIn("LARP_MACOS_OVERLAP_PREWARM", game_env)
             for flags, budget, size, scale in [
-                (["--low-memory"], ["--card-budget", "8192"], "1920x1080", "0.66666667"),
+                (["--low-memory"], ["--card-budget", "8192", "--stream-budget", "2048"], "1920x1080", "0.66666667"),
                 (["--no-framegen", "--output", "qhd"], [], "2560x1440", "0.5"),
             ]:
                 run.reset_mock()
@@ -573,6 +573,7 @@ class Comparison(unittest.TestCase):
                     config = step.kwargs["env"]
                     self.assertEqual(config["VODKA_PLAY_PRESET"], "low-memory" if budget else "standard")
                     self.assertNotIn("LARP_FRAME_PACING", config)
+                    self.assertEqual(config.get("LARP_KEPT_MIPS_MB"), "96" if budget else None)
                     self.assertEqual(config["LARP_FRAME_GENERATION"], "off")
                     self.assertEqual(config["LARP_RESOLUTION"], size)
                     self.assertEqual(config["LARP_UPSCALER_SCALE"], scale)
