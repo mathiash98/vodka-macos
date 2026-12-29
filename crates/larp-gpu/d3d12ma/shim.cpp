@@ -177,6 +177,10 @@ static UINT64 block_for_pool(UINT64 block, int pool) {
     return sizes[pool];
 }
 
+// `crate::lastref`: ends an object whose last reference is gone, on a thread that can.
+struct LastLink { void* next; void* object; void (*finish)(void*); };
+extern "C" void larp_last_release(void* object, LastLink* link, void (*finish)(void*));
+
 // A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
 // heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
 struct Piece final : IUnknown {
@@ -187,6 +191,7 @@ struct Piece final : IUnknown {
     UINT64 size;
     // The pool it is of; -1: a heap of its own.
     int pool;
+    LastLink link{};
 
     Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
         if (pool >= 0) {
@@ -210,20 +215,22 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
-        if (left == 0) {
-            if (pool >= 0) {
-                std::lock_guard<std::mutex> g(heaps->lock);
-                auto it = heaps->taken.find(heap);
-                if (it != heaps->taken.end()) {
-                    it->second.taken -= (std::min)(it->second.taken, size);
-                    if (it->second.taken == 0) heaps->taken.erase(it);
-                    ++heaps->revision[pool];
-                }
-            }
-            allocation->Release();
-            delete this;
-        }
+        // The host may let the texture go on a thread that can take no lock and free nothing.
+        if (left == 0) larp_last_release(this, &link, [](void* piece) { static_cast<Piece*>(piece)->finish(); });
         return left;
+    }
+    void finish() {
+        if (pool >= 0) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            auto it = heaps->taken.find(heap);
+            if (it != heaps->taken.end()) {
+                it->second.taken -= (std::min)(it->second.taken, size);
+                if (it->second.taken == 0) heaps->taken.erase(it);
+                ++heaps->revision[pool];
+            }
+        }
+        allocation->Release();
+        delete this;
     }
 };
 

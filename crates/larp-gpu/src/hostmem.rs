@@ -270,7 +270,8 @@ static ALIASES: Mutex<Vec<AliasHeap>> = Mutex::new(Vec::new());
 
 pub(crate) fn note_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) {
     let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(a) = aliases.iter_mut().find(|a| a.heap == heap.as_raw() as usize)
+    // The newest: a heap gone at the same address may wait in `lastref`.
+    if let Some(a) = aliases.iter_mut().rev().find(|a| a.heap == heap.as_raw() as usize)
         && !a.inspected && a.candidates.len() < 4096
     {
         a.candidates.insert(resource.as_raw() as usize);
@@ -364,7 +365,14 @@ fn retired_alias_mb(now: Instant, aliases: &[AliasHeap]) -> [u64; 3] {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        place,
+        bytes,
+        link: crate::lastref::Link::new(),
+    }));
     if pool == Pool::AliasPool {
         let entry = AliasHeap { heap: object.as_raw() as usize, tag: tag as usize, bytes, ..Default::default() };
         ALIASES.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
@@ -394,6 +402,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    link: crate::lastref::Link,
 }
 
 #[repr(C)]
@@ -434,14 +443,19 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
-            let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            if tag.pool == Pool::AliasPool {
-                ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.tag != this as usize);
-            }
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            // SAFETY: the last reference.
+            unsafe { crate::lastref::end(this, &raw mut (*this.cast::<Tag>()).link, Tag::finish) };
         }
         left
+    }
+
+    unsafe extern "C" fn finish(this: *mut c_void) {
+        // SAFETY: no reference is left: made by `Box::into_raw` in `tag`.
+        let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
+        if tag.pool == Pool::AliasPool {
+            ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.tag != this as usize);
+        }
+        sub(tag.pool as usize, tag.place as usize, tag.bytes);
     }
 }
 
