@@ -456,6 +456,32 @@ fn chunk() -> Option<Chunk> {
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
 }
 
+/// Whether the title's occlusion queries run on the host GPU. Not on
+/// D3DMetal's Metal 4 path: there a render pass with them now and then never
+/// ends, and Metal then ignores all later work of the process (the picture
+/// freezes, the sound goes on). Binary queries hang the same way. Every title
+/// query then keeps the answer [`OLD`], so nothing is culled by one.
+/// `LARP_HOST_QUERIES` = 0 or 1 decides otherwise.
+fn on_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let metal4 = larp_core::host::on_macos() && std::env::var("D3DM_MTL4").as_deref() == Ok("1");
+        let on = wanted(std::env::var("LARP_HOST_QUERIES").ok().as_deref(), metal4);
+        if !on {
+            tracing::info!(metal4, "occlusion queries: not run on the host, all answer a million samples");
+        }
+        on
+    })
+}
+
+fn wanted(asked: Option<&str>, metal4: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !metal4,
+    }
+}
+
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
@@ -465,6 +491,10 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     let Some(heap) = occlusion(heap, index) else { return };
     let mut q = list.queries().state();
     q.hold(&heap.answers);
+    if !on_host() {
+        list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
+        return;
+    }
     q.end_segment(list);
     // Begun again while open: what it counted so far is not its answer.
     if let Some(at) = q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
@@ -507,6 +537,8 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
     let mut q = list.queries().state();
     q.hold(&heap.answers);
     match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
+        // Answered at its begin.
+        None if !on_host() => {}
         None => {
             // Begun on another list, or not at all: not counted here.
             count(C_UNBEGUN, 1);
@@ -654,6 +686,15 @@ pub(crate) fn reset(list: &crate::host::HostList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal4_keeps_queries_off_the_host_unless_asked() {
+        assert!(wanted(None, false));
+        assert!(!wanted(None, true));
+        assert!(wanted(Some("1"), true));
+        assert!(!wanted(Some(" 0 "), false));
+        assert!(!wanted(Some("typo"), true));
+    }
 
     #[test]
     fn chunks_reuse_only_after_reset_and_allocate_unlocked() {
