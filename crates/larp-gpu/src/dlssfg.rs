@@ -202,11 +202,36 @@ impl Generator {
 
     pub fn name(self) -> &'static str {
         match self {
-            Generator::Dlss if on_macos() => Midpoint::chosen().name(),
+            // The hook in D3DMetal answers for MetalFX when Redstone is asked for.
+            Generator::Dlss if on_macos() => match Midpoint::chosen() {
+                Midpoint::MetalFx if redstone_asked() => "Redstone",
+                chosen => chosen.name(),
+            },
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
         }
     }
+
+    /// What made the last frame, where that is known. The one asked for may
+    /// have stood aside for another.
+    pub(crate) fn used_name(self) -> &'static str {
+        if self != Generator::Dlss || !on_macos() {
+            return self.name();
+        }
+        match USED_MIDPOINT.load(Relaxed) {
+            1 => Midpoint::Settle.name(),
+            2 => Midpoint::Motion.name(),
+            _ => crate::dlss::hook_used()[1].unwrap_or_else(|| self.name()),
+        }
+    }
+}
+
+/// The [`Midpoint`] of the last generated frame.
+static USED_MIDPOINT: AtomicU32 = AtomicU32::new(0);
+
+fn redstone_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("FSR4_FG").is_ok_and(|mode| mode.starts_with("redstone")))
 }
 
 /// The count last given to [`ask`].
@@ -2860,6 +2885,7 @@ pub(crate) fn present(
             Some(Context::Motion(_)) => Midpoint::Motion,
             _ => Midpoint::MetalFx,
         };
+        USED_MIDPOINT.store(used as u32, Relaxed);
         FIRST[used as usize].call_once(|| {
             let backend = used.name();
             tracing::info!(backend, inline = back.is_some(), "macOS frame interpolation succeeded");

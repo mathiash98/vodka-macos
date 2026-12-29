@@ -24,6 +24,8 @@ pub struct PerfView {
     pub frame_generation: Option<FrameGeneration>,
     /// The size rendered at and the size put out.
     pub render: Option<([u32; 2], [u32; 2])>,
+    /// What upscales, where the settings alone do not tell.
+    pub upscaler: Option<String>,
     pub lows: Option<Lows>,
     /// In the compact panel only memory problems are handed over.
     pub limiter: Option<Limiter>,
@@ -251,6 +253,24 @@ mod tests {
     }
 
     #[test]
+    fn the_upscaler_has_its_own_line_under_the_sizes() {
+        let mut v = PerfView {
+            fps: Some(30.0), render: Some(([1280, 720], [1920, 1080])), upscaler: Some("FSR 4".into()),
+            frame_generation: Some(FrameGeneration { backend: "Redstone".into(), ratio: 2.0, fps: 60.0 }),
+            ..Default::default()
+        };
+        let with = Layout::new(&v);
+        assert!(matches!(with.blocks.as_slice(), [
+            (_, Block::Header(_)), (_, Block::Rate { .. }), (_, Block::Resolution(Some(_), Some(_))),
+            (_, Block::Line { label: "Upscaler", value, warn: false }),
+        ] if value == "FSR 4"));
+        let height = with.size.height;
+        check_size(&v, 1.0);
+        v.upscaler = None;
+        assert!(Layout::new(&v).size.height < height);
+    }
+
+    #[test]
     fn extremes_and_long_text_render() {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
@@ -259,6 +279,7 @@ mod tests {
             frame_ms: Some(f32::INFINITY),
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),
             render: Some(([u32::MAX; 2], [u32::MAX; 2])),
+            upscaler: Some(long.clone()),
             lows: Some(Lows { one_percent_ms: 0.0, tenth_percent_ms: f32::NAN, longest_ms: f32::MAX }),
             limiter: Some(Limiter { headline: long.clone(), figure: None, tip: Some(long.clone()), urgent: true }),
             frames_ms: vec![5.0, 5.0, f32::MAX, 500.0, f32::NAN, -1.0, f32::INFINITY],

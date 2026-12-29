@@ -1,8 +1,16 @@
 diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
-index 9bd975b..dc820c4 100644
+index 9bd975b..e8f9e66 100644
 --- a/hook/anr_metalfx.mm
 +++ b/hook/anr_metalfx.mm
-@@ -190,7 +190,8 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
+@@ -25,6 +25,7 @@
+ #ifdef FSR4_NATIVE_OVERRIDE
+ extern "C" void fsr4_configure_provider(void);
+ extern "C" id fsr4_fg_monitor(void);
++extern "C" void vodka_report(unsigned, char);
+ extern "C" id fsr4_fg_begin(id, id);
+ extern "C" void fsr4_fg_end(id, id, id, unsigned);
+ extern "C" int fsr4_anr_is_3x_active(void);
+@@ -190,7 +191,8 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
      auto it = cache.find(fmt);
      if (it != cache.end()) return it->second;
      if (!res.helperLib) {
@@ -12,7 +20,33 @@ index 9bd975b..dc820c4 100644
          if (!root || !*root) return nil;
          NSString *path = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
          NSError *err = nil;
-@@ -1237,7 +1238,9 @@ static id newFG4(id self, SEL selector, id device, id compiler) {
+@@ -1118,6 +1120,9 @@ static void encode(id self, SEL selector, id command) {
+             return;
+         }
+         if (selectedMode.load(std::memory_order_acquire) == 0) {
++#ifdef FSR4_NATIVE_OVERRIDE
++            vodka_report(1, 'M');
++#endif
+             resetNativeOnce(self, selector, command);
+             return;
+         }
+@@ -1133,6 +1138,7 @@ static void encode(id self, SEL selector, id command) {
+             const int curMode = selectedMode.load(std::memory_order_acquire);
+             const bool active3x = (curMode == 4) ? (fsr4_redstone_is_3x_active() != 0) : (fsr4_anr_is_3x_active() != 0);
+             fsr4_fg_end(monitor, command, sampled, active3x ? 3 : 2);
++            vodka_report(1, isRedstoneMode(curMode) ? 'R' : 'A');
+ #endif
+             if (life) life->originalDirty.store(true, std::memory_order_release);
+             return;
+@@ -1156,6 +1162,7 @@ static void encode(id self, SEL selector, id command) {
+ #ifdef FSR4_NATIVE_OVERRIDE
+         // Priming presents the original frame. It is not an ANR-generated frame.
+         fsr4_fg_end(monitor, command, sampled, result == 2 ? 0 : 4);
++        if (result != 2) vodka_report(1, 'M');
+ #endif
+         fg.shouldResetHistory = previous;
+     }
+@@ -1237,7 +1244,9 @@ static id newFG4(id self, SEL selector, id device, id compiler) {
          // independently even when temporal upscaling is set to passthrough.
  #ifdef FSR4_NATIVE_OVERRIDE
          if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
@@ -23,6 +57,47 @@ index 9bd975b..dc820c4 100644
          if (!getenv("FSR4_BOTTLE_ASSETS")) setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
  #endif
          if (getenv("FSR4_GLOBAL_MODE")) {
+diff --git a/hook/fsr4_metalfx.m b/hook/fsr4_metalfx.m
+index 407a25e..bfd27c9 100644
+--- a/hook/fsr4_metalfx.m
++++ b/hook/fsr4_metalfx.m
+@@ -231,6 +231,20 @@ static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lif
+     return fsr4_encode_live_frame(f);
+ }
+ 
++// VODKA: one letter each for what really upscaled (slot 0) and generated (slot 1) the last
++// frame, for VODKA's performance overlay. Written only when it changes.
++void vodka_report(unsigned slot, char value) {
++    static _Atomic char last[2];
++    static int fd = -1;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *path = getenv("VODKA_HOOK_STATUS");
++        if (path && *path) fd = open(path, O_WRONLY|O_CLOEXEC|O_NOFOLLOW);
++    });
++    if (fd < 0 || slot > 1 || atomic_exchange(&last[slot], value) == value) return;
++    (void)!pwrite(fd, &value, 1, slot);
++}
++
+ // Keep the original timestamp first for older launchers. The hook writes only
+ // aggregate values to mapped memory. The kernel releases the lock on exit.
+ static int activity_fd = -1;
+@@ -588,6 +602,7 @@ static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
+     }
+     if (mode >= 0 && g_replace_enabled && fsr4_replace_encode(self,commandBuffer,lifetime,reset)) {
+         lifetime->fallback = NO;
++        vodka_report(0, 'F');
+         if (metal4) finish_metal4_sample(metal4, commandBuffer);
+         if (timed) fsr4_finish_sample(lifetime->sampler, timed);
+         if (activity) report_activity(lifetime);
+@@ -601,6 +616,7 @@ static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
+         reset = YES;
+     }
+     id<MTLFXTemporalScaler> s = self;
++    vodka_report(0, 'M');
+     if (mode > 0) lifetime->fallback = YES;
+     if (lifetime.alternate && !prepare_alternate(s, lifetime, changed)) {
+         lifetime.alternate = nil;
 diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
 index 03c7948..cb5714b 100644
 --- a/src/redstone/redstone_live.mm

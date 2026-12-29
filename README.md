@@ -361,7 +361,8 @@ full preparation for one session and `--quick-start` returns to selective loadin
 - **Upscaler** defaults to [FSR 4](docs/macos.md#fsr-4). To go back to MetalFX, use
   **F10 → Graphics → Upscaler** and restart VODKA. Series X story play
   honors this setting at native resolution. Add `--fsr4 off` for a one-time override.
-  Add `--no-framegen` to play without generated frames.
+  Add `--no-framegen` to play without generated frames. The F9 overlay names the
+  upscaler and frame generator that made the last frame, also after a fallback.
   For native 1080p and motion-vector frame generation, run
   `./start-macos.sh --play --series-x --mvfg`. Use `--framegen` instead for MetalFX 2×.
   Add `--settle` to `--play` or `--play --series-x` to try WinMac's

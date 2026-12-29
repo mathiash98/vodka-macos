@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ]),
         frame_ms: Some(16.1),
         render: Some(([1280, 720], [1920, 1080])),
+        upscaler: Some("FSR 4".into()),
         lows: Some(Lows { one_percent_ms: 38.8, tenth_percent_ms: 41.7, longest_ms: 41.7 }),
         ..Default::default()
     };

@@ -681,7 +681,7 @@ mod sampler {
             if self.xess.is_some() {
                 "XeSS"
             } else {
-                self.running.map_or("", crate::dlssfg::Generator::name)
+                self.running.map_or("", crate::dlssfg::Generator::used_name)
             }
         }
     }
@@ -745,6 +745,9 @@ mod sampler {
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
+                // One NGX slot stands for several upscalers here, and they can fall back.
+                upscaler: (larp_core::host::on_macos() && crate::dlss::dispatch_sizes().is_some())
+                    .then(|| crate::dlss::used_name().into()),
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),

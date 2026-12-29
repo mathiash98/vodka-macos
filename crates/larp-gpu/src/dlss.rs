@@ -117,6 +117,45 @@ pub fn fsr4_requested() -> bool {
     larp_core::host::on_macos() && std::env::var("VODKA_FSR4_ACTIVE").as_deref() == Ok("1")
 }
 
+/// What the hook in D3DMetal says it used last: the upscaler, then the frame
+/// generator. `None` where it says nothing, as without the hook.
+pub(crate) fn hook_used() -> [Option<&'static str>; 2] {
+    use std::time::{Duration, Instant};
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    static LAST: std::sync::Mutex<Option<(Instant, [Option<&'static str>; 2])>> = std::sync::Mutex::new(None);
+    let path = PATH.get_or_init(|| {
+        let path = std::env::var("VODKA_HOOK_STATUS").ok().filter(|p| p.starts_with('/'))?;
+        larp_core::host::on_macos().then(|| format!("Z:{path}"))
+    });
+    let Some(path) = path else { return [None; 2] };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last && at.elapsed() < Duration::from_millis(500) {
+        return used;
+    }
+    let used = hook_words(&std::fs::read(path).unwrap_or_default());
+    *last = Some((Instant::now(), used));
+    used
+}
+
+fn hook_words(report: &[u8]) -> [Option<&'static str>; 2] {
+    [0, 1].map(|slot| match report.get(slot) {
+        Some(b'F') => Some("FSR 4"),
+        Some(b'R') => Some("Redstone"),
+        Some(b'A') => Some("ANR"),
+        Some(b'M') => Some("MetalFX"),
+        _ => None,
+    })
+}
+
+/// The upscaler that made the last picture, for the performance overlay.
+pub(crate) fn used_name() -> &'static str {
+    let upscaler = upscaler();
+    match hook_used()[0] {
+        Some(used) if upscaler == DLSS => used,
+        _ => name(upscaler),
+    }
+}
+
 fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS if fsr4_requested() => "FSR 4",
@@ -3114,6 +3153,15 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hook_report_names_only_what_it_knows() {
+        use super::hook_words;
+        assert_eq!(hook_words(b"FR"), [Some("FSR 4"), Some("Redstone")]);
+        assert_eq!(hook_words(b"MM"), [Some("MetalFX"); 2]);
+        assert_eq!(hook_words(b"-A"), [None, Some("ANR")]);
+        assert_eq!(hook_words(b""), [None; 2]);
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];

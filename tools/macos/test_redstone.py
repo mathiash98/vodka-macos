@@ -76,6 +76,8 @@ class Redstone(unittest.TestCase):
         self.assertEqual(hook, self.folder / rs.HOOK)
         self.assertEqual((env["FSR4_REPLACE"], env["FSR4_ROOT"], env["FSR4_FG"]), ("0", str(self.folder), "redstone"))
         self.assertEqual(env["FSR4_REDSTONE_ROOT"], str(self.folder / "network"))
+        # Nothing from the last game may stand in the overlay.
+        self.assertEqual(Path(env["VODKA_HOOK_STATUS"]).read_text(), "--")
 
     def test_with_fsr4_one_hook_serves_both(self):
         runtime = self.home / "runtime"

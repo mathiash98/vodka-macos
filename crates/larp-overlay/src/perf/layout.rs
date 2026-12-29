@@ -59,6 +59,9 @@ impl<'a> Layout<'a> {
         if view.render.is_some() || fg.is_some() {
             layout.push(9.0, ROW, Block::Resolution(view.render, fg));
         }
+        if let Some(upscaler) = &view.upscaler {
+            layout.line(4.0, "Upscaler", upscaler.clone(), false);
+        }
         if full.is_some() {
             if !view.frames_ms.is_empty() {
                 layout.push(10.0, CAPTION + 80.0, Block::Graph(view));

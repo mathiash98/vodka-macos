@@ -482,6 +482,7 @@ def env_for_mode(mode: str, runtime_dir: Path | None, staged_gptk: Path, home: P
         "D3DMETAL_RUNTIME_DIR": str(staged_gptk),
         "WINEDLLPATH": os.pathsep.join(filter(None, [str(staged_gptk / "wine"), env.get("WINEDLLPATH")])),
         "FSR4_HOOK_LOG": log_path,
+        "VODKA_HOOK_STATUS": str(home / "hook-status"),
     }
     if cx_root is not None:
         exports["CX_ROOT"] = str(cx_root)
@@ -554,6 +555,8 @@ def main() -> None:
     label = MODES[args.mode]["label"] if args.mode != "off" else "MetalFX upscaling"
     if redstone is not None:
         label += f" + AMD Redstone ({exports['FSR4_FG']})"
+    # The hook puts what really made each frame here, for the performance overlay.
+    Path(exports["VODKA_HOOK_STATUS"]).write_text("--", encoding="ascii")
     log_file = Path(exports["FSR4_HOOK_LOG"])
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with log_file.open("a", encoding="utf-8") as f:
