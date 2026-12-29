@@ -73,7 +73,7 @@ def binary_ready(native=False, history=False, *, paired=False, binary=None):
     with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
         return (image.find(b"VODKA_COMPARE_TRANSLATOR") >= 0
                 and (paired or (image.find(b"VODKA_PLAY_PRESET") >= 0
-                                and image.find(b"macOS display controls v2") >= 0))
+                                and image.find(b"macOS display controls v3") >= 0))
                 and ((image.find(EC_MARKER) >= 0) == ec_host)
                 and (not native or image.find(b"VODKA_ARM64EC") >= 0)
                 and (not history or image.find(b"LARP_MACOS_DRAW_HISTORY") >= 0))
@@ -248,6 +248,8 @@ def main(argv=None):
                         help="use AMD Redstone frame generation at 2x for Series S or Series X play")
     parser.add_argument("--redstone3x", dest="redstone", action="store_const", const="3x",
                         help="use AMD Redstone at 3x (experimental)")
+    parser.add_argument("--auto-redstone", action="store_true",
+                        help="use Redstone at 2x where it can, and MetalFX at 2x otherwise (the default for --play)")
     parser.add_argument("--vsync", action="store_true",
                         help="synchronize presentation and disable tearing instead of refresh pacing")
     parser.add_argument("--no-vsync", action="store_true",
@@ -299,6 +301,11 @@ def main(argv=None):
                 or args.series_s and not rush_hour or args.low_memory or args.no_framegen):
             parser.error("Use --redstone with CrossArch --play or the Rush Hour benchmark, instead of another frame generator")
         args.framegen = args.series_x
+    if args.auto_redstone:
+        if (not interactive or args.translator != CROSS or args.framegen or args.settle or args.redstone
+                or args.series_s or args.low_memory or args.no_framegen):
+            parser.error("Use --auto-redstone with CrossArch --play alone or with --series-x")
+        args.framegen = args.series_x
     custom_output = args.output not in (*setup.OUTPUT_SIZES, "qhd")
     sized_benchmark = args.benchmark and args.rush_hour and args.series_x
     if (custom_output or args.render_scale) and not (interactive or sized_benchmark):
@@ -306,8 +313,8 @@ def main(argv=None):
     if args.output == "qhd" and (not args.play or args.benchmark):
         parser.error("QHD requires normal play")
     if args.low_memory or args.no_framegen:
-        if not args.play or args.benchmark or args.series_x:
-            parser.error("--low-memory and --no-framegen require normal Series S play")
+        if not args.play or args.benchmark or args.series_x and (args.low_memory or args.framegen):
+            parser.error("--low-memory requires normal Series S play. --no-framegen requires normal play without a frame generator.")
     if (args.fps or args.borderless) and (not args.play or args.benchmark):
         parser.error("--fps and --borderless are only available for normal play")
     if (args.ram_profile or args.draw_distance) and not args.series_s:
@@ -362,6 +369,17 @@ def main(argv=None):
     if (interactive and (args.fsr4 or os.getenv("VODKA_FSR4")) != "off"
             or args.benchmark and args.fsr4 not in (None, "off")):
         fsr4_env = setup.fsr4_settings(args.fsr4, args.fsr4_src)
+    output_size = args.output
+    if args.output == "auto":
+        output_size = setup.launch_output("auto", None)
+    if args.auto_redstone:
+        size = ("2304x1440" if args.native_1440 else "2560x1440" if args.output == "qhd"
+                else setup.OUTPUT_SIZES.get(output_size, output_size))
+        why = redstone_setup.unavailable(HOME, os.environ, size)
+        if why:
+            print(f"{why} MetalFX makes the extra frames.", flush=True)
+        else:
+            args.redstone = "2x"
     if args.redstone:
         fsr4_env = {**fsr4_env, "VODKA_REDSTONE_HOME": str(HOME)}
     if args.prewarm and not args.play:
@@ -375,9 +393,6 @@ def main(argv=None):
             parser.error("Choose a pipelines directory containing drawn-pipelines.txt")
     if args.run is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.run):
         parser.error("--run needs a new pair name using letters, numbers, underscores or hyphens")
-    output_size = args.output
-    if args.output == "auto":
-        output_size = setup.launch_output("auto", None)
     saved = setup.load_paths()
     wine, lib, version = resolve_runtime(args.translator, saved, args.wine, args.gptk)
     print(f"Runtime: {args.translator} with D3DMetal {version}\nWine: {wine}\nGraphics: {lib}", flush=True)
@@ -496,8 +511,6 @@ def main(argv=None):
         overrides["LARP_MACOS_SETTLE"] = "1"
     if args.redstone:
         # The game asks for MetalFX. The hook in D3DMetal answers with Redstone.
-        if os.environ.get("LARP_MACOS_MVFG") == "1":
-            raise ValueError("Unset LARP_MACOS_MVFG to use Redstone.")
         overrides["LARP_MACOS_SETTLE"] = "0"
         if args.series_s:
             overrides.update(LARP_FRAME_GENERATOR="dlss", LARP_FRAME_GENERATION="2x", LARP_MVFG_FALLBACK="0")

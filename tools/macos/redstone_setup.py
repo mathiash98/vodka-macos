@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install AMD Redstone frame generation for --redstone. AMD's file is read, never run, and nothing of it is part of VODKA."""
+"""Install AMD Redstone frame generation and FSR 4. AMD's file is read, never run, and nothing of it is part of VODKA."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,9 @@ SDK = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
 HOOK_REPO, HOOK_TAG = "https://github.com/pikandchute/fsr4-native-macos.git", "crossover-v4.8.3"
 HOOK_COMMIT = "2f65640865ff77e2b1267b3d9041097687097439"
 HOOK_PATHS = ("hook", "src", "tools/native", "tools/bin/spirv-cross")
+# FSR 4 comes from the same source, but needs its shaders and their compiler too.
+FSR4_PATHS = ("hook", "src", "patches", "tools", "third_party")
+FAILED = "redstone-failed"
 # Name: address, bytes, SHA-256. AMD's FidelityFX SDK 2.4.0 publishes both under the MIT licence.
 FILES = {
     "dll": (SDK + "Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll", 36806928,
@@ -60,22 +63,28 @@ def fetch(name: str, folder: Path) -> Path:
     return path
 
 
-def hook_source(source: Path | None, folder: Path) -> Path:
-    """The hook's source at the pinned commit, with VODKA's patches. git checks its contents."""
-    repo = source
-    if repo is None:
-        repo = folder / "clone"
-        print("Downloading the FSR 4 hook's source...", flush=True)
-        subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", "-c", "advice.detachedHead=false",
-                        "--branch", HOOK_TAG, os.getenv("VODKA_REDSTONE_HOOK_REPO") or HOOK_REPO, str(repo)], check=True)
-        # One request for these files alone. A checkout of everything is far larger.
-        subprocess.run(["git", "-C", str(repo), "checkout", "-q", HOOK_COMMIT, "--", *HOOK_PATHS], check=True)
-    tree = folder / "source"
+def clone(folder: Path) -> Path:
+    repo = folder / "clone"
+    print("Downloading the FSR 4 source (30 MB)...", flush=True)
+    # Whole and in one request. A filtered clone asks for every file by itself, which takes minutes.
+    subprocess.run(["git", "clone", "-q", "--depth", "1", "--no-checkout", "-c", "advice.detachedHead=false",
+                    "--branch", HOOK_TAG, os.getenv("VODKA_REDSTONE_HOOK_REPO") or HOOK_REPO, str(repo)], check=True)
+    return repo
+
+
+def export(repo: Path, tree: Path, paths) -> Path:
+    """The source at the pinned commit. git checks its contents."""
     tree.mkdir()
-    packed = subprocess.run(["git", "-C", str(repo), "archive", HOOK_COMMIT, *HOOK_PATHS], capture_output=True)
+    packed = subprocess.run(["git", "-C", str(repo), "archive", HOOK_COMMIT, *paths], capture_output=True)
     if packed.returncode:
         raise ValueError(f"{repo} does not hold fsr4-native-macos {HOOK_TAG} ({HOOK_COMMIT[:8]}).")
     subprocess.run(["/usr/bin/tar", "x", "-C", str(tree)], input=packed.stdout, check=True)
+    return tree
+
+
+def hook_source(repo: Path, folder: Path) -> Path:
+    """The hook's source with VODKA's patches."""
+    tree = export(repo, folder / "source", HOOK_PATHS)
     # A repository of its own, or git apply would skip files it takes for the enclosing one's.
     subprocess.run(["git", "init", "-q", str(tree)], check=True)
     for change in PATCHES:
@@ -92,8 +101,7 @@ def build_hook(tree: Path, out: Path) -> None:
         raise ValueError("The hook did not build:\n" + made.stderr[-1500:])
 
 
-def install(home: Path, dll: Path | None, source: Path | None) -> Path:
-    home.mkdir(parents=True, exist_ok=True)
+def install(home: Path, dll: Path | None, source: Path) -> Path:
     dest = home / f"redstone-{source_key()}"
     with tempfile.TemporaryDirectory(prefix=".redstone-", dir=home) as tmp:
         private = Path(tmp)
@@ -119,15 +127,59 @@ def install(home: Path, dll: Path | None, source: Path | None) -> Path:
         if license_text:
             shutil.copyfile(license_text, stage / "AMD-LICENSE.md")
         print("Checking its pictures on this Mac...", flush=True)
-        subprocess.run(["/bin/sh", str(HERE / "smoke.sh"), str(stage / "network")], check=True)
+        if subprocess.run(["/bin/sh", str(HERE / "smoke.sh"), str(stage / "network")]).returncode:
+            raise ValueError("Its pictures are not right on this Mac.")
         if dest.exists():
             shutil.rmtree(dest)
         os.replace(stage, dest)
         receipt = private / RECEIPT
         receipt.write_text(" ".join([dest.name, *(digest(dest / name) for name in FILES_OF)]) + "\n", encoding="ascii")
         os.replace(receipt, home / RECEIPT)
-    print("AMD Redstone installed. Play with ./start-macos.sh --play --series-x --redstone")
+    print("AMD Redstone installed. --play uses it for 2x frame generation.", flush=True)
     return dest
+
+
+def current(home: Path) -> bool:
+    folder = installed(home)
+    return folder is not None and folder.name == f"redstone-{source_key()}"
+
+
+def install_both(home: Path, *, redstone: bool, fsr4: bool, dll: Path | None = None, source: Path | None = None) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".redstone-", dir=home) as tmp:
+        repo = source or clone(Path(tmp))
+        if redstone:
+            install(home, dll, repo)
+        if fsr4:
+            import fsr4 as upscaler
+            print("Building FSR 4. This takes about half a minute...", flush=True)
+            upscaler.install(home, export(repo, Path(tmp) / "fsr4", FSR4_PATHS))
+    (home / FAILED).unlink(missing_ok=True)
+
+
+def install_missing(home: Path, *, redstone: bool, fsr4: bool) -> None:
+    """Before play. Whatever goes wrong here, the game still starts, with MetalFX."""
+    import fsr4 as upscaler
+    redstone = redstone and not current(home)
+    fsr4 = fsr4 and upscaler.installed_runtime(home) is None
+    if not (redstone or fsr4):
+        return
+    names = " and ".join(name for name, wanted in (("AMD Redstone frame generation", redstone), ("FSR 4", fsr4)) if wanted)
+    again = "./start-macos.sh --setup-redstone tries again."
+    try:
+        if (home / FAILED).read_text(encoding="ascii") == source_key():
+            print(f"{names} could not be set up on this Mac earlier. {again}", flush=True)
+            return
+    except (OSError, UnicodeError):
+        pass
+    print(f"Setting up {names}. This happens once and takes about a minute.", flush=True)
+    try:
+        install_both(home, redstone=redstone, fsr4=fsr4)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        # A download can work next time. A build or a picture that is wrong will not.
+        if isinstance(exc, ValueError):
+            (home / FAILED).write_text(source_key(), encoding="ascii")
+        print(f"{names} could not be set up: {exc}\nPlaying with MetalFX where it is missing. {again}", file=sys.stderr, flush=True)
 
 
 def installed(home: Path) -> Path | None:
@@ -156,27 +208,44 @@ def launch_env(folder: Path, environ, *, upscaler: bool) -> dict[str, str]:
     return env
 
 
-def settings(home: Path, environ, output: str, mode: str) -> dict[str, str]:
-    if environ.get("LARP_MACOS_FSR4_INLINE") == "1":
-        raise ValueError("Redstone cannot be combined with LARP_MACOS_FSR4_INLINE=1. Unset it.")
+def unavailable(home: Path, environ, output: str) -> str | None:
+    """Why Redstone cannot make the frames of this launch, if it cannot."""
+    for key in ("LARP_MACOS_FSR4_INLINE", "LARP_MACOS_MVFG"):
+        if environ.get(key) == "1":
+            return f"Redstone cannot be combined with {key}=1. Unset it."
     if output not in SIZES:
-        raise ValueError(f"Redstone cannot make {output}. Choose --output with one of {', '.join(SIZES)}.")
-    folder = installed(home)
-    if folder is None:
-        raise ValueError("Set up AMD Redstone first: ./start-macos.sh --setup-redstone")
-    if folder.name != f"redstone-{source_key()}":
+        return f"Redstone cannot make {output}. Choose --output with one of {', '.join(SIZES)}."
+    if installed(home) is None:
+        return "Set up AMD Redstone first: ./start-macos.sh --setup-redstone"
+    return None
+
+
+def settings(home: Path, environ, output: str, mode: str) -> dict[str, str]:
+    why = unavailable(home, environ, output)
+    if why:
+        raise ValueError(why)
+    if not current(home):
         print("This AMD Redstone is from another version of VODKA. ./start-macos.sh --setup-redstone updates it.", file=sys.stderr)
     return {"VODKA_REDSTONE_HOME": str(home), "FSR4_FG": MODES[mode]}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="start-macos.sh --setup-redstone", description=__doc__,
-                                     epilog="Without options, both are downloaded: AMD's file (37 MB) and the hook's source (about 10 MB).")
+                                     epilog="Without options, both are downloaded: AMD's file (37 MB) and the FSR 4 source (30 MB).")
     parser.add_argument("--dll", type=Path, help="your copy of amd_fidelityfx_framegeneration_vk.dll 4.0.2")
     parser.add_argument("--source", type=Path, help="your clone of fsr4-native-macos")
+    parser.add_argument("--if-needed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-redstone", dest="redstone", action="store_false", help="set up FSR 4 alone")
+    parser.add_argument("--no-fsr4", dest="fsr4", action="store_false", help="set up Redstone alone")
     args = parser.parse_args()
+    if not (args.redstone or args.fsr4):
+        parser.error("Nothing to set up")
     home = Path(os.getenv("LARP_MACOS_HOME", "~/.cache/vodka-macos")).expanduser().resolve()
-    install(home, *(path.expanduser().resolve() if path else None for path in (args.dll, args.source)))
+    if args.if_needed:
+        install_missing(home, redstone=args.redstone, fsr4=args.fsr4)
+        return
+    dll, source = (path.expanduser().resolve() if path else None for path in (args.dll, args.source))
+    install_both(home, redstone=args.redstone, fsr4=args.fsr4, dll=dll, source=source)
 
 
 if __name__ == "__main__":

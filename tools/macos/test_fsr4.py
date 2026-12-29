@@ -42,7 +42,7 @@ class Fsr4Tests(unittest.TestCase):
             (runtime / "build/runtime-msl-v1").touch()
             with patch.object(fsr4, "ensure_runtime", return_value=runtime) as build:
                 fsr4.install(home, home / "trusted")
-                self.assertEqual(fsr4.menu_settings(home), {"VODKA_FSR4_MENU": "1"})
+                self.assertEqual(fsr4.menu_settings(home)["VODKA_FSR4"], "full-rg")
                 path = home / "data/7952987A/settings.ini"
                 path.parent.mkdir(parents=True)
                 path.write_text("\ufeffmacos_upscaler = default\r\nmacos_upscaler = FSR4 ; saved\r\n"
@@ -53,13 +53,34 @@ class Fsr4Tests(unittest.TestCase):
                     self.assertEqual(env["VODKA_FSR4_INSTALLED_HOME"], str(home))
                     self.assertNotIn("VODKA_FSR4_SRC", env)
                     self.assertEqual(setup.fsr4_settings("off", None), {})
-                path.write_text("macos_upscaler=fsr4\nmacos_upscaler=default # reset\n")
-                self.assertNotIn("VODKA_FSR4", fsr4.menu_settings(home))
+                path.write_text("macos_upscaler=default\nmacos_upscaler=metalfx # chosen\n")
+                self.assertEqual(fsr4.menu_settings(home), {"VODKA_FSR4_MENU": "1"})
+                path.write_text("macos_upscaler=metalfx\nmacos_upscaler=default # reset\n")
+                self.assertEqual(fsr4.menu_settings(home)["VODKA_FSR4"], "full-rg")
                 hook.write_bytes(b"changed")
                 self.assertEqual(fsr4.menu_settings(home), {})
                 (home / "fsr4-installed").write_text("../outside " + fsr4.sha256_file(hook))
                 self.assertIsNone(fsr4.installed_runtime(home))
                 build.assert_called_once()
+
+    def test_install_rebuilds_a_changed_hook_instead_of_approving_it(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fsr4.subprocess, "run") as build:
+            home = Path(tmp)
+            def make(args, **_):
+                runtime = Path(args[2])
+                (runtime / "build").mkdir(parents=True)
+                (runtime / "build/runtime-msl-v1").touch()
+                (runtime / "libfsr4hook.dylib").write_bytes(b"built")
+                return fsr4.subprocess.CompletedProcess(args, 0, stdout="ready")
+            build.side_effect = make
+            fsr4.install(home, home / "source")
+            fsr4.install(home, home / "source")
+            self.assertEqual(build.call_count, 1)
+            hook = fsr4.installed_runtime(home) / "libfsr4hook.dylib"
+            hook.write_bytes(b"changed")
+            self.assertIsNone(fsr4.installed_runtime(home))
+            fsr4.install(home, home / "source")
+            self.assertEqual((build.call_count, hook.read_bytes()), (2, b"built"))
 
     def test_inline_requires_its_own_reviewed_receipt(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LARP_MACOS_FSR4_INLINE":"1"}, clear=True):

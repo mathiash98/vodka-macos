@@ -51,7 +51,9 @@ Because PS5 Pro settings are significantly heavier than **Xbox Series X** and **
 
 ## Setup
 
-One command, once. It takes about a minute:
+There is nothing to do. Redstone at 2x is the default for `--play`, and the
+first launch sets it up together with [FSR 4](macos.md#fsr-4). That takes about a
+minute. If it fails, the game starts with MetalFX. To set it up now, or again:
 
 ```bash
 ./start-macos.sh --setup-redstone
@@ -59,20 +61,21 @@ One command, once. It takes about a minute:
 
 It downloads two things from their makers, and checks both: AMD's
 `amd_fidelityfx_framegeneration_vk.dll` from FidelityFX SDK 2.4.0 (37 MB, read
-and never run) and the source of `fsr4-native-macos` at `crossover-v4.8.3`.
-Then it converts the network, builds the hook and compares its pictures with
+and never run) and the source of `fsr4-native-macos` at `crossover-v4.8.3`
+(30 MB). Then it converts the network, builds the hook and compares its pictures with
 known ones. Xcode's command line tools are needed. Nothing of AMD's is part of
 VODKA. To use files you already have, add `--dll FILE` and `--source CLONE`.
 
 Then play:
 
 ```bash
-./start-macos.sh --play --series-x --redstone      # 2x
+./start-macos.sh --play --series-x                 # FSR 4 and Redstone 2x
 ./start-macos.sh --play --series-x --redstone3x    # 3x
-./start-macos.sh --play --series-x --redstone --fsr4 full-rg    # with FSR 4
+./start-macos.sh --play --series-x --fsr4 off      # Redstone with MetalFX upscaling
+./start-macos.sh --play --series-x --no-framegen   # no generated frames
 ```
 
-The last one also needs [FSR 4 installed](macos.md#experimental-fsr-4). Without
+Without
 `--series-x` it plays the Series S version. `fsr4-hook.log` says
 `FIRST FRAME GENERATED` when Redstone makes the frames. When it cannot, it gives
 the reason and MetalFX makes them.

@@ -1465,16 +1465,16 @@ fn macos_upscaler_restart_preference_preserves_the_game_key() {
     std::fs::write(&s.path, contents).unwrap();
     s.file = file::File::parse(contents);
     s.opts.iter_mut().find(|o| o.def.key == "upscaler").unwrap().env = Some(("dlss".into(), 1.0));
-    crate::settings::macos_menu(&mut s.opts, true, false);
+    crate::settings::macos_menu(&mut s.opts, true, true);
     let backend = Item::Option("upscaler");
     select(&mut s, Tab::Graphics, backend);
     assert!(change::edit(&mut s, backend, Action::Step(1), Instant::now()));
     assert!(change::flush(&mut s));
     let opt = option(&s, "upscaler").unwrap();
-    assert_eq!(opt.text(opt.wanted), "FSR 4");
-    assert_eq!(opt.text(opt.running), "MetalFX");
+    assert_eq!(opt.text(opt.wanted), "MetalFX");
+    assert_eq!(opt.text(opt.running), "FSR 4");
     assert!(change::waits_for_start(&s, opt, opt.wanted));
     let saved = std::fs::read_to_string(&s.path).unwrap();
-    assert!(saved.contains("upscaler = dlss") && saved.contains("macos_upscaler = fsr4"), "{saved}");
+    assert!(saved.contains("upscaler = dlss") && saved.contains("macos_upscaler = metalfx"), "{saved}");
     std::fs::remove_file(&s.path).unwrap();
 }

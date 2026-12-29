@@ -56,7 +56,7 @@ class NativeHost(unittest.TestCase):
         dest.write_bytes(b"previous")
         source = self.root / "target/arm64ec-pc-windows-msvc/release/vodka.exe"
         source.parent.mkdir(parents=True)
-        source.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
+        source.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
         source.chmod(0o755)
         with patch.object(packages.setup, "ROOT", self.root), patch.object(translator, "EC_HOST", dest), \
                 patch.object(packages.subprocess, "check_output", return_value="arm64ec-pc-windows-msvc\n"), \

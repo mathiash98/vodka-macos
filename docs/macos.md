@@ -538,27 +538,24 @@ These experiments draw on [WinMac’s shader work](https://github.com/sahib453/W
 and [presentation guard](https://github.com/srt54558/macbox-gdk/pull/357),
 and [Candice’s spatial audio recovery](https://codeberg.org/nnmrts/candice/commit/cb5d1b9dd9182d9ce41c8a04030526af03a0ca3e).
 
-#### Experimental FSR 4
+#### FSR 4
 
-MetalFX is the default Mac upscaler. To add FSR 4 to the in-game menu,
-choose a trusted [FSR 4 checkout](https://github.com/pikandchute/fsr4-native-macos).
-The install command runs its native build script. The local test used
-revision `2f65640`.
+FSR 4 is the default Mac upscaler for `--play`. The first launch downloads the
+source of [fsr4-native-macos](https://github.com/pikandchute/fsr4-native-macos)
+at the pinned revision `2f65640` (30 MB) and runs its build script, which takes
+about half a minute. If that fails, MetalFX does the upscaling.
+`./start-macos.sh --setup-redstone` tries again.
 
-```sh
-/usr/bin/python3 -B tools/macos/fsr4.py --install --source /path/to/fsr4-native-macos
-./start-macos.sh --play
-```
-
-Open **F10 → Graphics → Upscaler** and use the left and right arrows to
-choose **MetalFX** or **FSR 4**. Restart VODKA to apply.
+**F10 → Graphics → Upscaler** switches between **FSR 4** and **MetalFX**.
+Restart VODKA to apply.
 FSR 4 uses the Full Reduced Grid profile. Selecting it leaves the frame
-generator unchanged. For Series X story play, `--mvfg` requests MVFG 2×.
+generator unchanged.
 Both upscalers use the same NGX interface, so low-level logs can still mention
-DLSS. The menu saves `macos_upscaler = fsr4` or `default` in the title's
-`settings.ini`. It cannot select or execute source code. VODKA checks the
-installed hook digest and stages a private D3DMetal copy. A missing or changed
-install falls back to MetalFX at startup.
+DLSS. The menu saves `macos_upscaler = default` (FSR 4) or `metalfx` in the
+title's `settings.ini`. Before December 29, 2026 `default` meant MetalFX, so
+choose MetalFX again if you want to keep it. The menu cannot select or execute
+source code. VODKA checks the installed hook digest and stages a private
+D3DMetal copy. A missing or changed install falls back to MetalFX at startup.
 
 For a single launch, `./start-macos.sh --play --fsr4 off` forces MetalFX.
 To try other profiles, use
@@ -571,11 +568,12 @@ Rendering errors and hangs have been reported. Check the private play
 directory's `fsr4-hook.log` for actual replacement or fallback. The
 standard `--probe` only checks the base runtime.
 
-#### Experimental AMD Redstone frame generation
+#### AMD Redstone frame generation
 
-Run `./start-macos.sh --setup-redstone` once, then add `--redstone` or
-`--redstone3x` to `--play`. It works alone or with `--fsr4 full-rg`, at 16:9,
-16:10 and ultrawide sizes. See [the guide](macos-redstone-framegen.md).
+`--play` and `--play --series-x` use Redstone at 2x. The first launch sets it up.
+It works at 16:9, 16:10 and ultrawide sizes, with FSR 4 or MetalFX upscaling.
+MetalFX makes the frames at other sizes. `--redstone3x` asks for 3x,
+`--framegen` for MetalFX on Series X, and `--no-framegen` for none. See [the guide](macos-redstone-framegen.md).
 
 ### Switch Pro controller
 

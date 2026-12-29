@@ -22,7 +22,8 @@ class Paths(unittest.TestCase):
         self.game.write_bytes(b"fixture")
         for name in setup.NEEDED:
             (self.game.parent / name.upper()).touch()
-        fixture = patch.multiple(setup, GAME_BYTES=7, GAME_HASH=hashlib.sha256(b"fixture").hexdigest())
+        fixture = patch.multiple(setup, GAME_BYTES=7, GAME_HASH=hashlib.sha256(b"fixture").hexdigest(),
+                                 HOME=self.root)  # Not the FSR 4 installed on this Mac.
         fixture.start()
         self.addCleanup(fixture.stop)
 
@@ -239,7 +240,7 @@ class Paths(unittest.TestCase):
                 build.assert_called_once_with(["sh", "tools/macos/build.sh"], check=True)
                 build.reset_mock()
                 require.reset_mock()
-                binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
+                binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
                 binary.chmod(0o755)
                 setup.main()
                 native.assert_not_called()
@@ -251,7 +252,7 @@ class Paths(unittest.TestCase):
             host.assert_called_once()
             build.assert_not_called()
             native.assert_called_once()
-            binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC ARM64EC host executable, x64 guest hooks")
+            binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC ARM64EC host executable, x64 guest hooks")
             setup.main()
             require.assert_called_with(False, build=False)
             self.assertEqual(native.call_count, 2)

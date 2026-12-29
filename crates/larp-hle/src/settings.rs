@@ -196,7 +196,7 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         if self.def.key == MACOS_UPSCALER.key {
-            return if pick == Some(1) { "FSR 4" } else { "MetalFX" }.into();
+            return if pick == Some(1) { "MetalFX" } else { "FSR 4" }.into();
         }
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
@@ -891,11 +891,11 @@ static MACOS_UPSCALER: Setting = Setting {
     key: "macos_upscaler",
     page: larp_game::settings::Page::Picture,
     label: "Upscaler",
-    about: "Choose MetalFX or experimental FSR 4. Restart VODKA to apply. This does not change frame generation.",
+    about: "Choose FSR 4 or MetalFX. Restart VODKA to apply. This does not change frame generation.",
     target: Target::Upscaler,
     choices: &[
         larp_game::settings::Choice { text: "default", value: 1.0 },
-        larp_game::settings::Choice { text: "fsr4", value: 2.0 },
+        larp_game::settings::Choice { text: "metalfx", value: 2.0 },
     ],
     when: When::Start("the upscaler loads when VODKA starts"),
     env: None,
@@ -917,7 +917,7 @@ fn macos_menu(opts: &mut Vec<Opt>, installed: bool, fsr4: bool) {
             Target::Upscaler if installed => {
                 opt.def = &MACOS_UPSCALER;
                 opt.env = None;
-                opt.running = fsr4.then_some(1);
+                opt.running = (!fsr4).then_some(1);
                 opt.wanted = opt.running;
             }
             Target::Upscaler if fsr4 => *text = "FSR 4".into(),
@@ -2446,7 +2446,7 @@ mod tests {
                 menu: menu::Menu::default(),
                 manager: None,
                 live: true,
-                applied: false,
+                applied: None,
             });
 
             // The title's own block gets the zero, over its 30 and the file's 60.

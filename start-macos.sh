@@ -44,12 +44,16 @@ CrossArch play options
   --play --low-memory                      Series S, 8 GiB card budget, no frame generation
   --play --no-framegen                     Turn off Series S frame generation
   --play --qhd                             Series S, 720p to 2560x1440 (16:9)
+  FSR 4 and AMD Redstone frame generation at 2x are the default for --play. The first
+  launch sets them up (downloads 67 MB). MetalFX takes over where they cannot be used.
+  --play --fsr4 off                        MetalFX upscaling
+  --play [--series-x] --no-framegen        No generated frames. --series-s has none either.
   --play --series-x [--1440p] [--framegen | --mvfg]
-      --mvfg uses motion-vector frame generation at 2x during story play.
+      MetalFX or motion-vector frame generation at 2x instead of Redstone.
   --play [--series-x] --settle             WinMac's settle frame generation at 2x (experimental)
-  ./start-macos.sh --setup-redstone        Set up AMD Redstone frame generation once (downloads 47 MB)
-  --play [--series-x] --redstone           AMD Redstone frame generation at 2x (experimental)
-  --play [--series-x] --redstone3x         The same at 3x, two generated frames for each real one
+  ./start-macos.sh --setup-redstone        Set up AMD Redstone and FSR 4 now, or again
+  --play [--series-x] --redstone           Redstone at 2x, or an error where it cannot be used
+  --play [--series-x] --redstone3x         Redstone at 3x, two generated frames for each real one
   --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see README.md
   --play --check | --play --probe
 Benchmark options
@@ -297,8 +301,8 @@ if [ "${1:-}" = --play ]; then
         echo "Use --play --series-s with ARM64EC. Choose a size with --output. Omit --4k, --qhd, --low-memory and Series X options." >&2
         exit 2
     fi
-    if [ -n "$low_memory$no_framegen" ] && { [ "$mode" != --play ] || [ -n "$series" ]; }; then
-        echo "--low-memory and --no-framegen require Series S play." >&2
+    if [ -n "$low_memory$no_framegen" ] && { [ "$mode" != --play ] || { [ -n "$series" ] && [ -n "$low_memory$framegen" ]; }; }; then
+        echo "--low-memory requires Series S play. --no-framegen requires --play without a frame generator." >&2
         exit 2
     fi
     if [ -n "$fps$borderless$sized$scale$vsync" ] && [ "$mode" != --play ]; then
@@ -334,6 +338,8 @@ if [ "${1:-}" = --play ]; then
         echo "The runtime check and probe do not load the game DLL. Omit $native." >&2
         exit 2
     fi
+    # Redstone where it can be used, MetalFX elsewhere. The other options choose for themselves.
+    if [ "$mode" = --play ] && [ -z "$framegen$series_s$low_memory$no_framegen" ]; then framegen=--auto-redstone; fi
     output=${sized:-$output}
     if [ "$vsync" = --vsync ]; then sync=--vsync; fi
     set -- --compare-runtime crossarch --thread-qos --output "$output" ${sync:+"$sync"} "$mode" ${native:+"$native"} ${series:+"$series"}
@@ -356,7 +362,7 @@ if [ "${1:-}" = --play ]; then
             if [ "$framegen" = --framegen ]; then frames="MetalFX 2x requested"; fi
             if [ "$framegen" = --mvfg ]; then frames="MVFG 2x requested"; fi
             if [ "$framegen" = --settle ]; then frames="settle 2x requested"; fi
-            if [ "$framegen" = --redstone ]; then frames="AMD Redstone 2x requested"; fi
+            if [ "$framegen" = --redstone ] || [ "$framegen" = --auto-redstone ]; then frames="AMD Redstone 2x requested"; fi
             if [ "$framegen" = --redstone3x ]; then frames="AMD Redstone 3x requested"; fi
             echo "Series X • CrossArch${native:+ + ARM64EC} • output $size • $render • hardware RT • $rate • $frames"
         else

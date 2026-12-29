@@ -485,7 +485,7 @@ options! {
 
 pub(super) fn words(key: &str) -> Words {
     if key == "macos_upscaler" {
-        return Words { label: "Upscaler", about: "Choose MetalFX or FSR 4 for the next start." };
+        return Words { label: "Upscaler", about: "Choose FSR 4 or MetalFX for the next start." };
     }
     if larp_core::host::on_macos() {
         let mac = match key {
@@ -524,8 +524,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("panel_position", "top-right") => "Top right",
         ("panel_position", "bottom-left") => "Bottom left",
         ("panel_position", "bottom-right") => "Bottom right",
-        ("macos_upscaler", "default") => "MetalFX",
-        ("macos_upscaler", "fsr4") => "FSR 4",
+        ("macos_upscaler", "default") => "FSR 4",
+        ("macos_upscaler", "metalfx") => "MetalFX",
         ("upscaler", "off") => "TAAU",
         ("upscaler_sharpening", "1") => "1.0",
         ("texture_detail", "1 level down") => "Half",

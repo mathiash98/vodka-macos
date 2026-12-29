@@ -23,7 +23,7 @@ class Start(unittest.TestCase):
         for name in ("Start VODKA.command", "start-macos.sh"):
             shutil.copy2(Path(__file__).resolve().parents[2]/name, self.root/name)
         shutil.copy2(Path(__file__).with_name("play.py"), tools)
-        for name in ("setup.py", "translator.py", "audio_follow.py"):
+        for name in ("setup.py", "translator.py", "audio_follow.py", "redstone_setup.py"):
             (tools/name).write_text("import sys,json; print(json.dumps([%r, *sys.argv[1:]]))" % name)
         self.pref = self.root/".cache/default-runtime"
         self.pref.parent.mkdir()
@@ -57,13 +57,13 @@ class Start(unittest.TestCase):
 
     def test_finder_and_shell_share_the_full_preset(self):
         expected = ["translator.py", "crossarch", "--thread-qos", "--output", "1080p",
-                    "--play", "--arm64ec", "--prewarm"]
+                    "--play", "--arm64ec", "--auto-redstone", "--prewarm"]
         self.assertEqual(self.options(), expected)
         self.assertEqual(self.options(entry="Start VODKA.command"), expected)
         self.assertEqual(self.options("--play"), expected)
         self.assertEqual(self.options("--play", "--no-vsync"), expected)
         self.assertEqual(self.options("--play", "--vsync"), expected[:5] + ["--vsync"] + expected[5:])
-        self.assertEqual(self.options("--play", "--4k"), expected[:4] + ["4k", "--play", "--arm64ec"])
+        self.assertEqual(self.options("--play", "--4k"), expected[:4] + ["4k", "--play", "--arm64ec", "--auto-redstone"])
 
     def test_selective_skips_only_full_prewarm_and_keeps_the_launch_guard(self):
         full = self.options("--play")
@@ -99,7 +99,34 @@ class Start(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
         self.assertEqual(calls[0], ["setup.py", "--setup-crossarch", "--if-needed", "--arm64ec"])
-        self.assertEqual(calls[1][:2], ["translator.py", "crossarch"])
+        self.assertEqual(calls[1], ["redstone_setup.py", "--if-needed"])
+        self.assertEqual(calls[2][:2], ["translator.py", "crossarch"])
+
+    def test_play_sets_up_only_what_it_uses(self):
+        def prepared(*args, **env):
+            result = self.invoke(*args, **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
+            return next((c[2:] for c in calls if c[0] == "redstone_setup.py"), None), calls[-1]
+        for args, setup, frames in [
+                (["--play"], [], "--auto-redstone"), (["--play", "--series-x"], [], "--auto-redstone"),
+                (["--play", "--series-x", "--fsr4", "off"], ["--no-fsr4"], "--auto-redstone"),
+                (["--play", "--redstone3x"], [], "--redstone3x"),
+                (["--play", "--series-s"], ["--no-redstone"], None), (["--play", "--no-framegen"], ["--no-redstone"], "--no-framegen"),
+                (["--play", "--series-x", "--no-framegen"], ["--no-redstone"], "--no-framegen"),
+                (["--play", "--series-x", "--framegen", "--fsr4", "off"], None, "--framegen"),
+                (["--benchmark", "--rush-hour"], None, None), (["--benchmark", "--rush-hour", "--redstone"], ["--no-fsr4"], "--redstone"),
+                (["--benchmark", "--rush-hour", "--series-s", "--fsr4", "full-rg"], ["--no-redstone"], None)]:
+            with self.subTest(args=args):
+                got, launch = prepared(*args)
+                self.assertEqual(got, setup)
+                self.assertEqual([a for a in launch if "redstone" in a or "framegen" in a], [frames] if frames else [])
+        self.assertIsNone(prepared("--play", LARP_MACOS_FSR4_INLINE="1")[0])
+        for flags in (["--framegen"], ["--redstone"]):
+            self.assertEqual(self.invoke("--play", "--series-x", "--no-framegen", *flags).returncode, 2)
+        # A failed setup leaves the game to MetalFX.
+        (self.root/"tools/macos/redstone_setup.py").write_text("raise SystemExit(1)")
+        self.assertEqual(self.options("--play")[0], "translator.py")
 
     def test_benchmark_is_isolated_from_play_and_uses_series_x(self):
         route = ["translator.py", "crossarch", "--thread-qos", "--output", "1080p",
@@ -198,7 +225,7 @@ class Start(unittest.TestCase):
     def test_native_series_x_is_explicit(self):
         self.assertEqual(self.options("--play", "--series-x"), [
             "translator.py", "crossarch", "--thread-qos", "--output", "1080p",
-            "--play", "--arm64ec", "--series-x", "--prewarm"])
+            "--play", "--arm64ec", "--series-x", "--auto-redstone", "--prewarm"])
         self.assertNotIn("--prewarm", self.options("--play", "--series-x", "--selective"))
         self.assertIn("--mvfg", self.options("--play", "--series-x", "--mvfg"))
         self.assertIn("--series-x", self.options("--play", "--series-x", "--fsr4", "full-rg"))
@@ -231,13 +258,13 @@ class Start(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
         self.assertEqual(calls[0], ["setup.py", "--setup-crossarch", "--if-needed", "--arm64ec"])
-        self.assertEqual(calls[1], self.options("--play", "--selective"))
-        self.assertIn("--arm64ec", calls[1])
+        self.assertEqual(calls[-1], self.options("--play", "--selective"))
+        self.assertIn("--arm64ec", calls[-1])
         result = self.invoke("--play", "--no-arm64ec")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
         self.assertEqual(calls[0][-1], "--no-arm64ec")
-        self.assertEqual(calls[1], [a for a in self.options("--play") if a != "--arm64ec"])
+        self.assertEqual(calls[-1], [a for a in self.options("--play") if a != "--arm64ec"])
         self.assertEqual(self.invoke("--play", "--no-arm64ec", "--arm64ec").returncode, 2)
 
     def test_parallel_launch_and_failed_setup_never_start_game(self):
@@ -258,7 +285,7 @@ class Start(unittest.TestCase):
                           "os.environ['VODKA_FSR4_SRC'], *sys.argv[1:]]))")
         self.assertEqual(self.options("--play", "--fsr4", "full-rg", "--fsr4-src", "/a b/source"),
                          ["full-rg", "/a b/source", "crossarch", "--thread-qos", "--output", "1080p",
-                          "--play", "--arm64ec", "--prewarm"])
+                          "--play", "--arm64ec", "--auto-redstone", "--prewarm"])
         self.assertEqual(self.invoke("--play", "--fsr4").returncode, 2)
         self.assertEqual(self.invoke("--play", "--fsr4", "invalid").returncode, 2)
 

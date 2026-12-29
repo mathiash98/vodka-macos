@@ -1,6 +1,7 @@
 import contextlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,26 @@ class Redstone(unittest.TestCase):
         self.receipt.unlink()
         with self.assertRaisesRegex(ValueError, "--setup-redstone"):
             rs.settings(self.home, {}, "1920x1080", "2x")
+
+    def missing(self, **patches):
+        with patch.multiple(rs, **patches), patch.object(fsr4, "installed_runtime", return_value=None), \
+             contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            rs.install_missing(self.home, redstone=True, fsr4=True)
+        return out.getvalue()
+
+    def test_play_sets_up_what_is_missing_and_never_stops_the_game(self):
+        with patch.object(rs, "install_both") as both:
+            self.missing(install_both=both)
+            both.assert_called_once_with(self.home, redstone=False, fsr4=True)
+        (self.folder / rs.HOOK).write_text("changed")
+        with patch.object(rs, "install_both", side_effect=subprocess.CalledProcessError(6, "curl")) as offline:
+            for _ in range(2):  # Offline now does not mean offline next time.
+                self.assertIn("MetalFX", self.missing(install_both=offline))
+            self.assertEqual(offline.call_count, 2)
+        with patch.object(rs, "install_both", side_effect=ValueError("pictures")) as broken:
+            self.assertIn("pictures", self.missing(install_both=broken))
+            self.assertIn("--setup-redstone", self.missing(install_both=broken))
+            broken.assert_called_once()
 
     def launch(self, mode, *more):
         with patch.object(fsr4, "stage_patched_gptk", return_value=self.home / "gptk") as stage, \

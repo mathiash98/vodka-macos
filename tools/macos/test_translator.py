@@ -149,7 +149,7 @@ class Comparison(unittest.TestCase):
 
     def test_launch_uses_verified_prefix_and_snapshot(self):
         binary = self.root/"vodka.exe"
-        binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR")
+        binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR")
         binary.chmod(0o755)
         game = self.root/"game"
         self.config.write_text(json.dumps({"game": str(game), "wine": "wine", "gptk": "lib"}))
@@ -218,7 +218,7 @@ class Comparison(unittest.TestCase):
                 args = ["crossarch", "--wine", "arm", "--thread-qos", "--run", "test"]
                 with self.assertRaisesRegex(ValueError, "Rebuild.*--setup-crossarch"):
                     t.main([*args, "--arm64ec"])
-                binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
+                binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC")
                 with patch.dict(os.environ, VODKA_ARM64EC="1"):
                     t.main(args)
                 self.assertNotIn("VODKA_ARM64EC", run.call_args.kwargs["env"])
@@ -288,6 +288,22 @@ class Comparison(unittest.TestCase):
                         self.assertEqual((x["VODKA_REDSTONE_HOME"], x["FSR4_FG"]), (str(self.root), "redstone3x"))
                         self.assertEqual((x["LARP_FRAME_GENERATION"], x["LARP_FRAME_GENERATOR"]), ("2x", "dlss"))
                         self.assertEqual((x["LARP_MACOS_SETTLE"], x["VODKA_FSR4"]), ("0", "full-rg"))
+                    for series, size, output in ((["--series-x"], "1080p", "1920x1080"), ([], "4k", "3840x2160"),
+                                                 (["--series-x", "--1440p"], "1080p", "2304x1440"), ([], "qhd", "2560x1440")):
+                        for why in (None, "Redstone cannot."):
+                            with self.subTest(output=output, why=why), \
+                                    patch.object(t.redstone_setup, "unavailable", return_value=why) as able:
+                                t.main(["crossarch", "--wine", "arm", "--output", size, *series, "--play", "--auto-redstone"])
+                                self.assertEqual(able.call_args.args[2], output)
+                                x = run.call_args.kwargs["env"]
+                                self.assertEqual(x.get("FSR4_FG"), None if why else "redstone3x")
+                                self.assertEqual("VODKA_REDSTONE_HOME" in x, not why)
+                                self.assertEqual((x["LARP_FRAME_GENERATION"], x["LARP_FRAME_GENERATOR"]), ("2x", "dlss"))
+                    t.main([*story[:-1], "--no-framegen"])
+                    self.assertEqual(run.call_args.kwargs["env"]["LARP_FRAME_GENERATION"], "off")
+                    for other in ("--framegen", "--redstone", "--no-framegen", "--series-s"):
+                        with self.assertRaises(SystemExit):
+                            t.main([*story[:-1], "--auto-redstone", other])
                     for other in ("--framegen", "--settle", "--no-framegen", "--low-memory"):
                         with self.assertRaises(SystemExit):
                             t.main([*story[:-1], "--redstone", other])
@@ -338,7 +354,7 @@ class Comparison(unittest.TestCase):
                 bench = [*series, "--arm64ec", "--vsync", "--thread-qos", "--benchmark", "--rush-hour"]
                 with patch.object(t, "KERNELS", dll), self.assertRaisesRegex(ValueError, "--setup-crossarch"):
                     t.main(bench)
-                ec_host.write_bytes(t.EC_MARKER + b" VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC Rush Hour")
+                ec_host.write_bytes(t.EC_MARKER + b" VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC Rush Hour")
                 ec_host.chmod(0o755)
                 with patch.object(t, "KERNELS", dll), patch.dict(os.environ, VODKA_BATCH_READBACKS="1"):
                     with patch.dict(os.environ, LARP_BARRIER_PRUNE="0"), self.assertRaisesRegex(ValueError, "requires LARP_BARRIER_PRUNE"):
@@ -493,14 +509,14 @@ class Comparison(unittest.TestCase):
             args = ["crossarch", "--wine", "arm", "--play", "--draw-history", str(history)]
             with self.assertRaisesRegex(ValueError, "Rebuild"):
                 t.main(args)
-            binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR LARP_MACOS_DRAW_HISTORY")
+            binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR LARP_MACOS_DRAW_HISTORY")
             probed = {}
             probe.side_effect = lambda env: probed.update(env) or "passed"
             t.main(args)
             env = run.call_args.kwargs["env"]
             self.assertEqual(env["LARP_MACOS_DRAW_HISTORY"], "Z:" + str(history.resolve()).replace("/", "\\"))
             self.assertNotIn("LARP_MACOS_DRAW_HISTORY", probed)
-            self.assertEqual(len(list(play.glob("play-*.log"))), 6)
+            self.assertEqual(len(list(play.glob("play-*.log"))), 10)
             self.assertFalse((play/"data").exists())
 
             run.reset_mock()
@@ -563,7 +579,7 @@ class Comparison(unittest.TestCase):
     def play_env(self, *args):
         """Return the title's environment for one interactive launch."""
         binary, dll = self.root/"play.exe", self.root/"play.dll"
-        binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v2 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC"
+        binary.write_bytes(b"VODKA_PLAY_PRESET macOS display controls v3 VODKA_COMPARE_TRANSLATOR VODKA_ARM64EC"
                            + (t.EC_MARKER if "--arm64ec" in args else b""))
         binary.chmod(0o755)
         dll.write_bytes(b"native")
@@ -676,6 +692,8 @@ class Comparison(unittest.TestCase):
                                                           "--series-s", "--thread-qos", "--arm64ec"]):
                     if flags[0] == "--output" and "--benchmark" not in mode:
                         continue  # Interactive Series X accepts every output size.
+                    if flags[0] == "--no-framegen" and "--benchmark" not in mode:
+                        continue  # It generates frames by default, so it can turn them off.
                     with self.assertRaises(SystemExit):
                         t.main(["crossarch", "--output", "1080p", *mode, *flags])
             probe.assert_not_called()

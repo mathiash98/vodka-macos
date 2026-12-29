@@ -309,7 +309,7 @@ fn main() -> Result<()> {
     if larp_core::host::on_macos() {
         tracing::info!("host: {}", larp_core::host::describe());
         // The launcher checks this before reusing a host that may ignore custom sizes or zero FPS.
-        tracing::info!("macOS display controls v2 (custom output and uncapped play)");
+        tracing::info!("macOS display controls v3 (custom output and uncapped play)");
         #[cfg(target_arch = "arm64ec")]
         tracing::info!("ARM64EC host executable, x64 guest hooks");
     }

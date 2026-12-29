@@ -34,8 +34,8 @@ or CrossOver Preview for this path.
 
 **Next time**, double-click the same file. Your game selection, tools, saves
 and shader cache are reused. On CrossArch the preset is Series S, 720p upscaled to
-1080p, hardware ray tracing, MetalFX 2× frame generation and full
-prewarming. Play starts uncapped with VSync off. VODKA skips the intro and confirms Player A once.
+1080p with FSR 4, hardware ray tracing, AMD Redstone 2× frame generation and
+full prewarming. The first launch sets both up (67 MB, about a minute). Play starts uncapped with VSync off. VODKA skips the intro and confirms Player A once.
 
 **If Finder won't run the file**, open Terminal, type `sh` followed by a
 space, drag **start-macos.sh** from the extracted folder into Terminal
@@ -128,8 +128,8 @@ For an **uncapped Series S** run, use
 1280×720, upscales to 1920×1080 with MetalFX and keeps hardware RT on.
 VSync and frame generation are off. The console line in the log shows
 the selected profile even when the shared executable has a Series X build label.
-Add `--fsr4 full-rg --fsr4-src /path/to/fsr4-native-macos` to measure
-[FSR 4](docs/macos.md#experimental-fsr-4) instead of MetalFX.
+Add `--fsr4 full-rg` to measure
+[FSR 4](docs/macos.md#fsr-4) instead of MetalFX.
 
 Add `--name default` to reuse the frozen save from an existing recording.
 The recording itself stays unchanged.
@@ -140,10 +140,10 @@ To play with your own save, run
 `./start-macos.sh --play --series-s --ram-profile auto`. For a private
 Rush Hour copy, use
 `./start-macos.sh --benchmark --rush-hour --series-s --ram-profile auto`.
-Both use CrossArch and ARM64EC, MetalFX at 1280×720 → 1920×1080 and
+Both use CrossArch and ARM64EC, 1280×720 → 1920×1080 and
 hardware ray tracing, with the FPS limit, VSync and frame generation off.
-Ordinary `--play` keeps its existing settings. Series S play also accepts
-`--fsr4` and follows an installed FSR 4 chosen in **F10 → Graphics**.
+Play upscales with FSR 4 unless you choose MetalFX in **F10 → Graphics** or add
+`--fsr4 off`. The benchmark uses MetalFX unless you add `--fsr4 full-rg`.
 
 Replace `auto` with a profile below to try it on any supported Apple silicon
 Mac. Omit `--ram-profile` to use `full`. Automatic selection uses installed
@@ -354,12 +354,14 @@ full preparation for one session and `--quick-start` returns to selective loadin
   14-inch and 16-inch MacBook Pro. Higher resolutions can reduce FPS.
   With the Rosetta launcher a fixed `LARP_RESOLUTION` wins over auto. The default stays at 1080p.
 - **Graphics** default to windowed Series S, 720p upscaled to 1080p, hardware
-  DXR and 2× frame generation. If MetalFX interpolation fails repeatedly, VODKA
+  DXR and 2× frame generation by [AMD Redstone](docs/macos-redstone-framegen.md). MetalFX
+  makes the frames where Redstone cannot. If MetalFX interpolation fails repeatedly, VODKA
   uses motion-vector interpolation via D3DMetal. For blurry phone text try
   **Depth of field → Off** and restart. This affects the entire scene.
-- **Upscaler** defaults to MetalFX. After [installing the optional FSR 4 hook](docs/macos.md#experimental-fsr-4),
-  select **F10 → Graphics → Upscaler** and restart VODKA. Series X story play
+- **Upscaler** defaults to [FSR 4](docs/macos.md#fsr-4). To go back to MetalFX, use
+  **F10 → Graphics → Upscaler** and restart VODKA. Series X story play
   honors this setting at native resolution. Add `--fsr4 off` for a one-time override.
+  Add `--no-framegen` to play without generated frames.
   For native 1080p and motion-vector frame generation, run
   `./start-macos.sh --play --series-x --mvfg`. Use `--framegen` instead for MetalFX 2×.
   Add `--settle` to `--play` or `--play --series-x` to try WinMac's
@@ -553,10 +555,8 @@ Use `./start-macos.sh --setup-crossarch --no-arm64ec` to prepare that host
 without playing. See the [comparison guide](tools/macos/arm64ec/README.md)
 for paired runs with copied saves.
 
-For the playtest settings below, [install and select FSR 4](docs/macos.md#experimental-fsr-4)
-first, then use `./start-macos.sh --play --selective`. Only install
-the hook from a checkout you trust. Its builder runs locally. MetalFX is
-the default upscaler.
+The playtest below used FSR 4 with MetalFX frame generation. MetalFX was
+the default upscaler then.
 
 **M5 Pro playtest, December 20, 2026.** This earlier run used the x64
 host with the ARM64EC helper DLL. The game reached its **30 native FPS**
@@ -566,9 +566,8 @@ generated frames. The median of the one-second render samples was **29.6 FPS**.
 Four frame intervals exceeded 250 ms, including two over one second.
 
 The Mac had 48 GB of memory and ran macOS 27.2.1. This Series S run used
-hardware ray tracing, VSync, [FSR 4.1.1 Full Reduced Grid](docs/macos.md#experimental-fsr-4)
-to upscale 1280×720 to 1920×1080, and MetalFX 2× frame generation. FSR 4
-requires separate installation and selection. Measuring the DLL’s effect
+hardware ray tracing, VSync, [FSR 4.1.1 Full Reduced Grid](docs/macos.md#fsr-4)
+to upscale 1280×720 to 1920×1080, and MetalFX 2× frame generation. Measuring the DLL’s effect
 requires a second run on the same route with the DLL disabled.
 
 ### Compare with Rosetta 2

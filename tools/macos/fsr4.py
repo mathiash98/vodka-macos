@@ -86,7 +86,7 @@ def find_source_dir(explicit: str | None) -> Path:
     # This directory supplies executable build code. Never guess a different
     # checkout when an explicit path is missing or invalid.
     if not explicit:
-        raise ValueError("FSR 4 needs --fsr4-src PATH to a trusted source checkout")
+        raise ValueError("Set up FSR 4 with ./start-macos.sh --setup-redstone, or give --fsr4-src PATH to a trusted source checkout")
     src = Path(explicit).expanduser().resolve()
     builder = src / "tools/native/build_runtime.py"
     if not builder.is_file() or src not in builder.resolve().parents:
@@ -113,7 +113,8 @@ def source_fingerprint(src: Path, *, inline_build: bool = False) -> str:
     return h.hexdigest() if inline_build else h.hexdigest()[:16]
 
 
-def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str, *, inline: bool = False) -> Path:
+def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str, *, inline: bool = False,
+                   rebuild: bool = False) -> Path:
     spec = MODES[mode]
     lite_ready = has_lite_weights(src)
     if spec["needs_lite"] and not lite_ready:
@@ -137,6 +138,8 @@ def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str, *, 
     ])
     key = hashlib.sha256(key_data.encode()).hexdigest()[:16]
     runtime_dir = home / f"fsr4-runtime-{key}"
+    if rebuild and runtime_dir.exists():
+        shutil.rmtree(runtime_dir)
     if (runtime_dir / "libfsr4hook.dylib").is_file() and (runtime_dir / "build/runtime-msl-v1").is_file():
         # Never re-pin an altered hook simply because its cache key exists.
         if inline and installed_runtime(home, inline=True) != runtime_dir:
@@ -163,7 +166,7 @@ def ensure_runtime(src: Path, home: Path, tiers: tuple[int, ...], mode: str, *, 
             print(result.stdout, file=sys.stderr, end="")
         raise ValueError(f"build_runtime.py failed with exit code {result.returncode}")
     if result.stdout.strip():
-        print(f"VODKA FSR 4 runtime ready: {result.stdout.strip()}", file=sys.stderr, flush=True)
+        print(f"VODKA FSR 4 runtime ready: {result.stdout.strip().splitlines()[-1]}", file=sys.stderr, flush=True)
     return runtime_dir
 
 
@@ -189,7 +192,9 @@ def receipt_name(inline: bool) -> str:
 
 def install(home: Path, src: Path, inline: bool = False) -> None:
     """Pin a prebuilt hook. The in-game preference must never authorize a build."""
-    runtime = inline_runtime(home, src) if inline else ensure_runtime(src, home, (1080, 2160), "full-rg")
+    # Build again what does not match its receipt. Never approve a changed hook.
+    runtime = inline_runtime(home, src) if inline else ensure_runtime(
+        src, home, (1080, 2160), "full-rg", rebuild=installed_runtime(home) is None)
     digest = sha256_file(runtime / "libfsr4hook.dylib")
     with tempfile.TemporaryDirectory(dir=home) as tmp:
         receipt = Path(tmp) / receipt_name(inline)
@@ -198,7 +203,7 @@ def install(home: Path, src: Path, inline: bool = False) -> None:
     if inline:
         print("Inline Metal 4 hook installed. Launch with LARP_MACOS_FSR4_INLINE=1 and --fsr4 full-rg.")
     else:
-        print("FSR 4 installed. Choose Upscaler in F10 > Graphics and restart VODKA.")
+        print("FSR 4 installed. It is the default upscaler. F10 > Graphics > Upscaler goes back to MetalFX.", flush=True)
 
 
 def installed_runtime(home: Path, inline: bool = False) -> Path | None:
@@ -224,18 +229,19 @@ def menu_settings(home: Path) -> dict[str, str]:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError):
         lines = []
+    # default is FSR 4. Older builds wrote fsr4 for it, and default for MetalFX.
     choice = "default"
     for line in lines:
         key, _, value = line.partition("=")
         value = re.split("[;#]", value, 1)[0].strip().lower()
-        if key.strip() == "macos_upscaler" and value in ("default", "fsr4"):
+        if key.strip() == "macos_upscaler" and value in ("default", "fsr4", "metalfx"):
             choice = value
     if installed_runtime(home, os.getenv("LARP_MACOS_FSR4_INLINE") == "1") is None:
         if choice == "fsr4":
             print("FSR 4 installation missing or changed. Using MetalFX.", file=sys.stderr)
         return {}
     env = {"VODKA_FSR4_MENU": "1"}
-    if choice == "fsr4":
+    if choice != "metalfx":
         env.update(VODKA_FSR4="full-rg", VODKA_FSR4_INSTALLED_HOME=str(home))
     return env
 
