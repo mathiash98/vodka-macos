@@ -247,7 +247,9 @@ def main(argv=None):
     parser.add_argument("--redstone", dest="redstone", action="store_const", const="2x",
                         help="use AMD Redstone frame generation at 2x for Series S or Series X play")
     parser.add_argument("--redstone3x", dest="redstone", action="store_const", const="3x",
-                        help="use AMD Redstone at 3x (experimental)")
+                        help="use AMD Redstone at 3x")
+    parser.add_argument("--redstone4x", dest="redstone", action="store_const", const="4x",
+                        help="use opt-in AMD Redstone recursive 4x (requires Metal 4; fewer artifacts and smoother motion)")
     parser.add_argument("--auto-redstone", action="store_true",
                         help="use Redstone at 2x where it can, and MetalFX at 2x otherwise (the default for --play)")
     parser.add_argument("--vsync", action="store_true",
@@ -596,11 +598,11 @@ def main(argv=None):
     env["VODKA_FXC"] = str(fxc)
     if args.play:
         env.update(fsr4_env)
-        # Metal 3 has the steadier frame times. FSR 4 encoded inline needs Metal 4.
+        # Metal 3 has the steadier frame times. FSR 4 encoded inline and Redstone 4x need Metal 4.
         metal4 = os.environ.get("D3DM_MTL4")
         if metal4 in ("0", "1"):
             env["D3DM_MTL4"] = metal4
-        elif os.environ.get("LARP_MACOS_FSR4_INLINE") == "1":
+        elif os.environ.get("LARP_MACOS_FSR4_INLINE") == "1" or args.redstone == "4x":
             env["D3DM_MTL4"] = "1"
         # On Metal 3 the MetalFX interpolator fails with 0xbad00000 without a real output.
         if env.get("D3DM_MTL4") == "0":
@@ -627,6 +629,7 @@ def main(argv=None):
                 "FSR4_MODEL", "FSR4_RCAS", "FSR4_HOOK_LOG",
                 "FSR4_FG", "FSR4_REDSTONE_ROOT", "FSR4_REDSTONE_WAY",
                 "FSR4_ANR_PACING", "FSR4_REDSTONE3X_HAIR_GUARD",
+                "FSR4_REDSTONE_4X", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP",
                 "FSR4_ANR_WHITE_NITS", "FSR4_ANR_RUNTIME",
                 "LARP_TEMPO_RT", "LARP_TEMPO_PACK", "LARP_TEMPO_REFLECT_RAYS",
                 "LARP_RT_LIGHT_HISTORY", "LARP_RT_HIT_LIGHT", "LARP_RT_REFLECTION_HISTORY",

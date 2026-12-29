@@ -112,6 +112,7 @@ class Start(unittest.TestCase):
                 (["--play"], [], "--auto-redstone"), (["--play", "--series-x"], [], "--auto-redstone"),
                 (["--play", "--series-x", "--fsr4", "off"], ["--no-fsr4"], "--auto-redstone"),
                 (["--play", "--redstone3x"], [], "--redstone3x"),
+                (["--play", "--redstone4x"], [], "--redstone4x"),
                 (["--play", "--series-s"], ["--no-redstone"], None), (["--play", "--no-framegen"], ["--no-redstone"], "--no-framegen"),
                 (["--play", "--series-x", "--no-framegen"], ["--no-redstone"], "--no-framegen"),
                 (["--play", "--series-x", "--framegen", "--fsr4", "off"], None, "--framegen"),

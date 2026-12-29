@@ -35,6 +35,8 @@ class Redstone(unittest.TestCase):
     def test_settings_refuse_what_cannot_work(self):
         got = rs.settings(self.home, {}, "2520x1080", "3x")
         self.assertEqual(got, {"VODKA_REDSTONE_HOME": str(self.home), "FSR4_FG": "redstone3x"})
+        got4x = rs.settings(self.home, {}, "1920x1080", "4x")
+        self.assertEqual(got4x, {"VODKA_REDSTONE_HOME": str(self.home), "FSR4_FG": "redstone3x", "FSR4_REDSTONE_4X": "1"})
         for environ, output in (({}, "1600x900"), ({"LARP_MACOS_FSR4_INLINE": "1"}, "1920x1080")):
             with self.assertRaises(ValueError):
                 rs.settings(self.home, environ, output, "2x")

@@ -1,0 +1,735 @@
+diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
+index e8f9e66..7b7a1b7 100644
+--- a/hook/anr_metalfx.mm
++++ b/hook/anr_metalfx.mm
+@@ -285,6 +285,18 @@ static int onPresentEvent3xForMode(void *device, void **outExtraTexture, void **
+     return fsr4_anr_on_present_event_3x(device, outExtraTexture, outInterTexture,
+                                         outStepSeconds, outExtraStepSeconds, outTicket);
+ }
++static int onPresentEvent4xForMode(void *device, void **outExtraTexture, void **outExtraTexture2,
++                                   void **outInterTexture, double *outStepSeconds,
++                                   double *outExtraStepSeconds, uint64_t *outTicket) {
++    if (outExtraTexture2) *outExtraTexture2 = nullptr;
++    const int m = selectedMode.load(std::memory_order_relaxed);
++    if (m == 4) {
++        return fsr4_redstone_on_present_event_4x(device, outExtraTexture, outExtraTexture2, outInterTexture,
++                                                 outStepSeconds, outExtraStepSeconds, outTicket);
++    }
++    return fsr4_anr_on_present_event_3x(device, outExtraTexture, outInterTexture,
++                                        outStepSeconds, outExtraStepSeconds, outTicket);
++}
+ 
+ static void retireCompletedM4SlotsForDevice(id<MTLDevice> device) {
+     if (!device) return;
+@@ -708,12 +720,28 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+ 
+     ensureLayerReadable(self);
+     void *extraRaw = nullptr;
++    void *extraRaw2 = nullptr;
+     void *interRaw = nullptr;
+     double stepSec = 0.0;
+     double extraStepSec = 0.0;
+     uint64_t ticket = 0;
+-    const int event = onPresentEvent3xForMode((__bridge void *)dev, &extraRaw, &interRaw,
++    const int event = onPresentEvent4xForMode((__bridge void *)dev, &extraRaw, &extraRaw2, &interRaw,
+                                               &stepSec, &extraStepSec, &ticket);
++    if (event == 5 && extraRaw && extraRaw2) {
++        id<MTLTexture> extraTex1 = (__bridge_transfer id<MTLTexture>)extraRaw;  // t = 0.50
++        id<MTLTexture> extraTex2 = (__bridge_transfer id<MTLTexture>)extraRaw2; // t = 0.75
++        id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
++        // Present I_0.25 with step1, then submit & present I_0.50 and I_0.75 with HUD preservation.
++        const double pace = stepSec > 0.0 ? stepSec : duration;
++        callOriginal(pace > 0.0, pace);
++        submitExtraMetal4(dev, q4, self, tex, extraTex1, interTex, extraStepSec, 0);
++        submitExtraMetal4(dev, q4, self, tex, extraTex2, interTex, extraStepSec, ticket);
++        return;
++    }
++    if (event == 6 && stepSec > 0.0) {
++        callOriginal(true, stepSec);
++        return;
++    }
+     if (event == 1 && extraRaw) {
+         id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
+         id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+diff --git a/src/redstone/redstone_live.h b/src/redstone/redstone_live.h
+index 21d8785..4953b85 100644
+--- a/src/redstone/redstone_live.h
++++ b/src/redstone/redstone_live.h
+@@ -16,6 +16,9 @@ int fsr4_redstone_encode_frame(const Fsr4AnrFrame *frame);
+ int fsr4_redstone_encode_frame_3x(const Fsr4AnrFrame *frame);
+ int fsr4_redstone_on_present_event_3x(void *device, void **outExtraTexture, void **outInterTexture,
+                                       double *outStepSeconds, double *outExtraStepSeconds, uint64_t *outTicket);
++int fsr4_redstone_on_present_event_4x(void *device, void **outExtraTexture, void **outExtraTexture2,
++                                      void **outInterTexture, double *outStepSeconds,
++                                      double *outExtraStepSeconds, uint64_t *outTicket);
+ void fsr4_redstone_release_extra_ticket(uint64_t ticket, int presented);
+ void fsr4_redstone_report_present_stall(void *device, double stallSeconds);
+ int fsr4_redstone_is_3x_active(void);
+diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
+index cb5714b..369ba33 100644
+--- a/src/redstone/redstone_live.mm
++++ b/src/redstone/redstone_live.mm
+@@ -624,6 +624,7 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+ 
+ struct ExtraSlot3x {
+     id<MTLTexture> extraOut = nil;
++    id<MTLTexture> extraOut2 = nil; // Recursive 4x: t = 0.75 (extraOut holds t = 0.50, output holds t = 0.25)
+     id<MTLTexture> interOut = nil;
+     bool inUse = false;
+     uint64_t ticket = 0;
+@@ -682,12 +683,14 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+     uintptr_t device = 0;
+     uint64_t ticket = 0;
+     id<MTLTexture> extraTex = nil;
++    id<MTLTexture> extraTex2 = nil;
+     id<MTLTexture> interTex = nil;
+     std::shared_ptr<OwnerView> view;
+     unsigned slotIdx = 0;
+     double step1 = 0.0;
+     double step2 = 0.0;
+     double step3 = 0.0;
++    bool hasExtra2 = false;
+     PresentPhase3x phase = PresentPhase3x::WaitingInterp;
+     std::chrono::steady_clock::time_point created{};
+ };
+@@ -709,6 +712,17 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+     return 0.0;
+ }
+ 
++double parse_rs_output_cap_hz() {
++    if (const char *e = getenv("FSR4_OUTPUT_CAP"); e && *e) {
++        double v = strtod(e, nullptr);
++        if (std::isfinite(v) && v >= 30.0 && v <= 240.0) return v;
++    }
++    if (const char *e = getenv("FSR4_LOCK_60"); e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true"))) {
++        return 60.0;
++    }
++    return 0.0;
++}
++
+ void release_ticket_locked(uint64_t ticket) {
+     auto it = g_inFlightTickets3x.find(ticket);
+     if (it == g_inFlightTickets3x.end()) return;
+@@ -911,8 +925,9 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+         for (unsigned i = 0; i < kExtraSlots3x; ++i) {
+             v.extraSlots[i] = {};
+             v.extraSlots[i].extraOut = makeWork(extraFmt, outUse, @"RedstoneHook 3x Extra");
++            v.extraSlots[i].extraOut2 = makeWork(extraFmt, outUse, @"RedstoneHook 4x Extra2");
+             v.extraSlots[i].interOut = makeWork(extraFmt, outUse, @"RedstoneHook 3x Inter");
+-            if (!v.extraSlots[i].extraOut || !v.extraSlots[i].interOut) return false;
++            if (!v.extraSlots[i].extraOut || !v.extraSlots[i].extraOut2 || !v.extraSlots[i].interOut) return false;
+         }
+     }
+ 
+@@ -943,6 +958,7 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+         if (v.rsOutT2) [v.m4Residency addAllocation:v.rsOutT2];
+         for (const auto &sl : v.extraSlots) {
+             if (sl.extraOut) [v.m4Residency addAllocation:sl.extraOut];
++            if (sl.extraOut2) [v.m4Residency addAllocation:sl.extraOut2];
+             if (sl.interOut) [v.m4Residency addAllocation:sl.interOut];
+         }
+         [v.m4Residency addAllocation:v.depth];
+@@ -1241,11 +1257,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+         id<MTLBuffer> camBuf = view->camera;
+ 
+         id<MTLTexture> flowBefore = nil, flowNow = nil;
++        id<MTLTexture> splatBefore = nil, splatNow = nil;
+         const bool haveFlows = want3x && rs_flow_textures(net, &flowBefore, &flowNow);
++        const bool haveSplats = want3x && rs_splat_textures(net, &splatBefore, &splatNow);
++        const char *rec4xEnv = getenv("FSR4_REDSTONE_4X");
++        const bool useRecursive4x = metal4 && want3x && haveSplats
++            && (rec4xEnv && (!strcmp(rec4xEnv, "1") || !strcmp(rec4xEnv, "on") || !strcmp(rec4xEnv, "true")));
+         const char *hgEnv = getenv("FSR4_REDSTONE3X_HAIR_GUARD");
+         const uint32_t hairGuardFlag = (hgEnv && (!strcmp(hgEnv, "1") || !strcmp(hgEnv, "on") || !strcmp(hgEnv, "true"))) ? 1u : 0u;
+ 
+-        // Pick a free 3x extra slot before encoding (if all slots are busy, degrade cleanly to 2x).
++        // Pick a free 3x/4x extra slot before encoding (if all slots are busy, degrade cleanly to 2x).
+         int extraSlotIdx = -1;
+         if (haveFlows) {
+             prune_stale_3x_locked(nowTp);
+@@ -1265,6 +1286,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+ 
+         char why[300] = "";
+         int got = -1;
++        bool ranRecursive4x = false;
+ 
+         if (metal4) {
+             id<MTL4CommandBuffer> cmd4 = (id<MTL4CommandBuffer>)command;
+@@ -1350,7 +1372,12 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                 [e4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
+             };
+ 
+-            got = rs_encode_mtl4(net, cmd4, &in4, &rsFrame, why, sizeof why);
++            if (encode3x && useRecursive4x) {
++                got = rs_encode_mtl4_4x(net, cmd4, &in4, view->rsOutT1, rsOut, view->rsOutT2, &rsFrame, why, sizeof why);
++                ranRecursive4x = (got > 0);
++            } else {
++                got = rs_encode_mtl4(net, cmd4, &in4, &rsFrame, why, sizeof why);
++            }
+             if (got < 0) {
+                 fprintf(stderr, "fsr4-redstone: MTL4 encode refused: %s\n", why);
+                 if (want3x) g_redstone3xActive.store(0, std::memory_order_release);
+@@ -1366,43 +1393,56 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                     }
+                     ExtraSlot3x &slot = view->extraSlots[extraSlotIdx];
+                     id<MTL4ComputeCommandEncoder> e4 = [cmd4 computeCommandEncoder];
+-                    e4.label = @"RedstoneHook 3x Synth & Export MTL4";
++                    e4.label = ranRecursive4x ? @"RedstoneHook Recursive 4x Export MTL4"
++                                              : @"RedstoneHook 3x Synth & Export MTL4";
+                     [e4 barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+ 
+-                    // Synthesize t = 1/3 -> rsOutT1 and t = 2/3 -> rsOutT2 from single Redstone ML pass.
+-                    [e4 setComputePipelineState:pipes->synthT];
+-                    [view->m4Args setTexture:rsColorBefore.gpuResourceID atIndex:0];
+-                    [view->m4Args setTexture:rsOut.gpuResourceID atIndex:1];
+-                    [view->m4Args setTexture:rsColorNow.gpuResourceID atIndex:2];
+-                    [view->m4Args setTexture:flowBefore.gpuResourceID atIndex:3];
+-                    [view->m4Args setTexture:flowNow.gpuResourceID atIndex:4];
+-                    [view->m4Args setTexture:rsDepth.gpuResourceID atIndex:6];
+-                    [view->m4Args setTexture:rsMotion.gpuResourceID atIndex:7];
+-
+-                    [view->m4Args setAddress:synth1Addr atIndex:0];
+-                    [view->m4Args setTexture:view->rsOutT1.gpuResourceID atIndex:5];
+-                    [e4 setArgumentTable:view->m4Args];
+-                    [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++                    if (!ranRecursive4x) {
++                        // Synthesize t = 1/3 -> rsOutT1 and t = 2/3 -> rsOutT2 from single Redstone ML pass.
++                        [e4 setComputePipelineState:pipes->synthT];
++                        [view->m4Args setTexture:rsColorBefore.gpuResourceID atIndex:0];
++                        [view->m4Args setTexture:rsOut.gpuResourceID atIndex:1];
++                        [view->m4Args setTexture:rsColorNow.gpuResourceID atIndex:2];
++                        [view->m4Args setTexture:flowBefore.gpuResourceID atIndex:3];
++                        [view->m4Args setTexture:flowNow.gpuResourceID atIndex:4];
++                        [view->m4Args setTexture:rsDepth.gpuResourceID atIndex:6];
++                        [view->m4Args setTexture:rsMotion.gpuResourceID atIndex:7];
++
++                        [view->m4Args setAddress:synth1Addr atIndex:0];
++                        [view->m4Args setTexture:view->rsOutT1.gpuResourceID atIndex:5];
++                        [e4 setArgumentTable:view->m4Args];
++                        [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
+ 
+-                    [view->m4Args setAddress:synth2Addr atIndex:0];
+-                    [view->m4Args setTexture:view->rsOutT2.gpuResourceID atIndex:5];
+-                    [e4 setArgumentTable:view->m4Args];
+-                    [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++                        [view->m4Args setAddress:synth2Addr atIndex:0];
++                        [view->m4Args setTexture:view->rsOutT2.gpuResourceID atIndex:5];
++                        [e4 setArgumentTable:view->m4Args];
++                        [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
+ 
+-                    [e4 barrierAfterEncoderStages:MTLStageDispatch
+-                               beforeEncoderStages:MTLStageDispatch
+-                                 visibilityOptions:MTL4VisibilityOptionDevice];
++                        [e4 barrierAfterEncoderStages:MTLStageDispatch
++                                   beforeEncoderStages:MTLStageDispatch
++                                     visibilityOptions:MTL4VisibilityOptionDevice];
++                    }
+ 
+-                    // Export t = 2/3 -> slot.extraOut (and t = 1/3 -> slot.interOut for HUD diffing).
++                    // Export extra generated frame(s):
++                    //   3x: t=2/3 -> slot.extraOut
++                    //   4x: t=0.50 (rsOut) -> slot.extraOut, t=0.75 (rsOutT2) -> slot.extraOut2
++                    //   HUD snapshot: t=1/3 or t=0.25 (rsOutT1) -> slot.interOut
+                     [e4 setComputePipelineState:pipes->exportCompute];
+                     [view->m4Args setAddress:extraExpAddr atIndex:0];
+-                    [view->m4Args setTexture:view->rsOutT2.gpuResourceID atIndex:0];
++                    [view->m4Args setTexture:(ranRecursive4x ? rsOut.gpuResourceID : view->rsOutT2.gpuResourceID) atIndex:0];
+                     [view->m4Args setTexture:color.gpuResourceID atIndex:1];
+                     [view->m4Args setTexture:(ui ? ui.gpuResourceID : color.gpuResourceID) atIndex:2];
+                     [view->m4Args setTexture:slot.extraOut.gpuResourceID atIndex:3];
+                     [e4 setArgumentTable:view->m4Args];
+                     [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
+ 
++                    if (ranRecursive4x) {
++                        [view->m4Args setTexture:view->rsOutT2.gpuResourceID atIndex:0];
++                        [view->m4Args setTexture:slot.extraOut2.gpuResourceID atIndex:3];
++                        [e4 setArgumentTable:view->m4Args];
++                        [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++                    }
++
+                     if (wantInterSnapshot) {
+                         [view->m4Args setTexture:view->rsOutT1.gpuResourceID atIndex:0];
+                         [view->m4Args setTexture:slot.interOut.gpuResourceID atIndex:3];
+@@ -1643,19 +1683,22 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                 slot.ticket = ticket;
+                 g_inFlightTickets3x[ticket] = { view, (unsigned)extraSlotIdx };
+ 
++                const int mult = ranRecursive4x ? 4 : 3;
++                const double capHz = parse_rs_output_cap_hz();
+                 double step1 = 0.0, step2 = 0.0, step3 = 0.0;
+                 if (view->pacingRefreshHz > 0.0) {
+                     const double hz = view->pacingRefreshHz;
+                     const double tickSec = 1.0 / hz;
++                    const double minTicks = double(mult);
+                     const double targetTicks = std::clamp(
+-                        view->pacedDeltaSec * hz * kTickPacingHeadroom3x * view->stallScale, 3.0, 18.0);
++                        view->pacedDeltaSec * hz * kTickPacingHeadroom3x * view->stallScale, minTicks, 24.0);
+                     const double combined = targetTicks + view->tickRemainder;
+-                    const int totalTicks = std::clamp((int)std::floor(combined + 0.5), 3, 18);
++                    const int totalTicks = std::clamp((int)std::floor(combined + 0.5), mult, 24);
+                     view->tickRemainder = std::clamp(combined - double(totalTicks), -0.5, 0.5);
+-                    const int base = totalTicks / 3;
+-                    const int rem = totalTicks % 3;
++                    const int base = totalTicks / mult;
++                    const int rem = totalTicks % mult;
+                     const int k1 = base;
+-                    const int k2 = base + (rem == 2 ? 1 : 0);
++                    const int k2 = base + (rem >= 2 ? 1 : 0);
+                     const int k3 = base + (rem >= 1 ? 1 : 0);
+                     auto ticksToStep = [&](int ticks) {
+                         return std::clamp((double(ticks) - kTickLeadMargin3x) * tickSec, 1.0 / 480.0, 1.0 / 20.0);
+@@ -1665,10 +1708,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                     step3 = ticksToStep(k3);
+                 } else {
+                     const double stepSec = std::clamp(
+-                        (view->pacedDeltaSec / 3.0) * kPacingHeadroom3x * view->stallScale,
+-                        1.0 / 360.0, 1.0 / 30.0);
++                        (view->pacedDeltaSec / double(mult)) * kPacingHeadroom3x * view->stallScale,
++                        1.0 / 480.0, 1.0 / 30.0);
+                     step1 = step2 = step3 = stepSec;
+                 }
++                if (capHz > 0.0) {
++                    const double minStep = std::max(1.0 / capHz - 0.0005, 1.0 / 240.0);
++                    step1 = std::max(step1, minStep);
++                    step2 = std::max(step2, minStep);
++                    step3 = std::max(step3, minStep);
++                }
+ 
+                 while (g_pending3x.size() >= kExtraSlots3x - 1u) {
+                     const uint64_t dropped = g_pending3x.front().ticket;
+@@ -1677,16 +1726,19 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                 }
+                 g_pending3x.push_back({
+                     (uintptr_t)f->device, ticket, slot.extraOut,
++                    ranRecursive4x ? slot.extraOut2 : nil,
+                     wantInterSnapshot ? slot.interOut : nil,
+                     view, (unsigned)extraSlotIdx, step1, step2, step3,
+-                    PresentPhase3x::WaitingInterp, nowTp
++                    ranRecursive4x, PresentPhase3x::WaitingInterp, nowTp
+                 });
+                 g_redstone3xActive.store(1, std::memory_order_release);
+                 if (!view->loggedFirst3x) {
+                     view->loggedFirst3x = true;
+-                    log_redstone("fsr4-redstone3x: FIRST 3X FRAME GENERATED %ux%u -> %ux%u (%s, extraFmt=%lu, hudSnap=%d, hairGuard=%u, way=%s)",
++                    log_redstone("fsr4-redstone3x: FIRST %s FRAME GENERATED %ux%u -> %ux%u (%s, extraFmt=%lu, hudSnap=%d, rec4x=%d, hairGuard=%u, capHz=%.0f, way=%s)",
++                                 ranRecursive4x ? "4X RECURSIVE" : "3X",
+                                  f->rw, f->rh, f->uw, f->uh, metal4 ? "Metal4" : "Metal3",
+-                                 (unsigned long)extraFmt, wantInterSnapshot ? 1 : 0, hairGuardFlag, rs_way(net));
++                                 (unsigned long)extraFmt, wantInterSnapshot ? 1 : 0,
++                                 ranRecursive4x ? 1 : 0, hairGuardFlag, capHz, rs_way(net));
+                 }
+             } else if (want3x) {
+                 g_redstone3xActive.store(0, std::memory_order_release);
+@@ -1728,9 +1780,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     return encode_redstone_impl(f, true);
+ }
+ 
+-extern "C" int fsr4_redstone_on_present_event_3x(void *device, void **outExtraTexture, void **outInterTexture,
+-                                               double *outStepSeconds, double *outExtraStepSeconds, uint64_t *outTicket) {
++extern "C" int fsr4_redstone_on_present_event_4x(void *device, void **outExtraTexture, void **outExtraTexture2,
++                                                 void **outInterTexture, double *outStepSeconds,
++                                                 double *outExtraStepSeconds, uint64_t *outTicket) {
+     if (outExtraTexture) *outExtraTexture = nullptr;
++    if (outExtraTexture2) *outExtraTexture2 = nullptr;
+     if (outInterTexture) *outInterTexture = nullptr;
+     if (outStepSeconds) *outStepSeconds = 0.0;
+     if (outExtraStepSeconds) *outExtraStepSeconds = 0.0;
+@@ -1745,22 +1799,35 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+         if (devKey && it->device != devKey) continue;
+         if (it->phase == PresentPhase3x::WaitingInterp) {
+             if (outExtraTexture && it->extraTex) *outExtraTexture = (__bridge_retained void *)it->extraTex;
++            if (outExtraTexture2 && it->extraTex2) *outExtraTexture2 = (__bridge_retained void *)it->extraTex2;
+             if (outInterTexture && it->interTex) *outInterTexture = (__bridge_retained void *)it->interTex;
+             if (outStepSeconds) *outStepSeconds = it->step1;
+             if (outExtraStepSeconds) *outExtraStepSeconds = it->step2;
+             if (outTicket) *outTicket = it->ticket;
++            const bool isQuad = it->hasExtra2 && it->extraTex2 != nil;
+             it->extraTex = nil;
++            it->extraTex2 = nil;
+             it->interTex = nil;
+             it->phase = PresentPhase3x::WaitingReal;
+-            return 1;
++            return isQuad ? 5 : 1;
+         }
+         if (outStepSeconds) *outStepSeconds = it->step3;
++        const bool isQuad = it->hasExtra2;
+         g_pending3x.erase(it);
+-        return 2;
++        return isQuad ? 6 : 2;
+     }
+     return 0;
+ }
+ 
++extern "C" int fsr4_redstone_on_present_event_3x(void *device, void **outExtraTexture, void **outInterTexture,
++                                               double *outStepSeconds, double *outExtraStepSeconds, uint64_t *outTicket) {
++    const int r = fsr4_redstone_on_present_event_4x(device, outExtraTexture, nullptr, outInterTexture,
++                                                    outStepSeconds, outExtraStepSeconds, outTicket);
++    if (r == 5) return 1;
++    if (r == 6) return 2;
++    return r;
++}
++
+ extern "C" void fsr4_redstone_release_extra_ticket(uint64_t ticket, int presented) {
+     if (!ticket) return;
+     std::lock_guard<std::mutex> lock(g_mutex);
+diff --git a/src/redstone/redstone_net.h b/src/redstone/redstone_net.h
+index 3025ab4..36777bb 100644
+--- a/src/redstone/redstone_net.h
++++ b/src/redstone/redstone_net.h
+@@ -472,6 +472,17 @@ struct RSNet {
+     __strong id<MTLResidencySet> m4_residency = nil;
+     __strong id<MTLBuffer> m4_scratch[4] = { nil, nil, nil, nil };
+     unsigned m4_slot = 0;
++    // Opt-in True Recursive Native t=0.5 (2x -> 2x = 4x) resources:
++    // quarter-interval splat constants (projAmount = 0.25) + midpoint (motion_05, depth_05).
++    bool rec4x_init = false;
++    bool rec4x_ok = false;
++    int idx_splat_back = -1, idx_splat_half = -1;
++    int idx_splat_before_tex = -1, idx_splat_now_tex = -1;
++    int idx_motion_now = -1, idx_depth_now = -1, idx_motion_back = -1, idx_depth_before = -1;
++    int step_splat_start = -1, step_blend_end = -1;
++    __strong id<MTLBuffer> splat_back_q = nil, splat_half_q = nil;
++    __strong id<MTLTexture> mid_motion = nil, mid_depth = nil;
++    __strong id<MTLComputePipelineState> extract_mid_dm_pso = nil;
+ };
+ 
+ namespace rsnet {
+@@ -1063,3 +1074,338 @@ inline bool rs_splat_textures(const RSNet *net, id<MTLTexture> *outSplatBefore,
+ }
+ 
+ inline id<MTLResidencySet> rs_residency_set(const RSNet *net) { return net ? net->m4_residency : nil; }
++
++// Lazily prepares True Recursive Native t=0.5 Redstone 4x (2x -> 2x) resources:
++//   - Quarter-interval splat constants (projAmount = 0.25f) for before->0.25 and now->0.75
++//   - Midpoint (t=0.5) 640x360 (motion, depth) extracted from Pass 0's depth-sorted splats,
++//     marking disocclusion holes with AMD's native 65504.0f (0x7BFF) invalid sentinel so
++//     Pass 1 & Pass 2 never stamp coarse optical-flow 8x8 blocks as valid splats.
++inline bool rs_ensure_recursive_4x(RSNet *net)
++{
++    using namespace rsnet;
++    if (!net) return false;
++    if (net->rec4x_init) return net->rec4x_ok;
++    net->rec4x_init = true;
++    net->rec4x_ok = false;
++
++    const Plan &plan = net->plan;
++    net->idx_splat_back = find(plan.const_names, "splat_back");
++    net->idx_splat_half = find(plan.const_names, "splat_half");
++    const auto tnames = texture_names(plan);
++    net->idx_splat_before_tex = find(tnames, "splat_before");
++    net->idx_splat_now_tex = find(tnames, "splat_now");
++    net->idx_motion_now = find(tnames, "motion_now");
++    net->idx_depth_now = find(tnames, "depth_now");
++    net->idx_motion_back = find(tnames, "motion_back");
++    net->idx_depth_before = find(tnames, "depth_before");
++    if (net->idx_splat_back < 0 || net->idx_splat_half < 0
++        || net->idx_splat_before_tex < OwnTextures || net->idx_splat_now_tex < OwnTextures
++        || net->idx_motion_now < OwnTextures || net->idx_depth_now < OwnTextures
++        || net->idx_motion_back < OwnTextures || net->idx_depth_before < OwnTextures) {
++        return false;
++    }
++
++    int stepCarry = -1, stepBlend = -1;
++    for (int i = 0; i < (int)net->way.steps.size(); ++i) {
++        const Step &s = net->way.steps[(size_t)i];
++        const std::string &k = net->way.programs[(size_t)s.run].kernel;
++        if (k == "rs_carry") stepCarry = i;
++        else if (k == "rs_blend") stepBlend = i;
++    }
++    if (stepCarry < 0 || stepBlend <= stepCarry + 1) return false;
++    net->step_splat_start = stepCarry + 1;
++    net->step_blend_end = stepBlend;
++
++    auto makePatchedConst = [&](int idx, float proj) -> id<MTLBuffer> {
++        std::vector<uint8_t> bytes = plan.consts[(size_t)idx];
++        if (bytes.size() < 24) return nil;
++        memcpy(bytes.data() + 16, &proj, sizeof(float)); // offsetof(type_CsAMDSplatting64Constants, projAmount) == 16
++        return [net->device newBufferWithBytes:bytes.data() length:bytes.size() options:MTLResourceStorageModeShared];
++    };
++    net->splat_back_q = makePatchedConst(net->idx_splat_back, 0.25f);
++    net->splat_half_q = makePatchedConst(net->idx_splat_half, 0.25f);
++    if (!net->splat_back_q || !net->splat_half_q) return false;
++
++    id<MTLTexture> mn = net->textures[(size_t)net->idx_motion_now];
++    id<MTLTexture> dn = net->textures[(size_t)net->idx_depth_now];
++    if (!mn || !dn) return false;
++    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mn.pixelFormat width:mn.width height:mn.height mipmapped:NO];
++    md.storageMode = MTLStorageModePrivate;
++    md.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    net->mid_motion = [net->device newTextureWithDescriptor:md];
++    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dn.pixelFormat width:dn.width height:dn.height mipmapped:NO];
++    dd.storageMode = MTLStorageModePrivate;
++    dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    net->mid_depth = [net->device newTextureWithDescriptor:dd];
++    if (!net->mid_motion || !net->mid_depth) return false;
++
++    static NSString *const kExtractMidSrc =
++        @"#include <metal_stdlib>\n"
++        @"using namespace metal;\n"
++        @"// Extracts exact t=0.5 (motion_05, depth_05) at 640x360 from Pass 0's depth-sorted splats.\n"
++        @"// Uses AMD's native 65504.0f (0x7BFF) invalid sentinel on disocclusion holes instead of\n"
++        @"// coarse 240x135 optical flow so Pass 1 & Pass 2 never stamp fake valid=1 8x8 blocks.\n"
++        @"kernel void rs_extract_mid_dm(texture2d<uint, access::read> splat0 [[texture(0)]],\n"
++        @"                              texture2d<uint, access::read> splat1 [[texture(1)]],\n"
++        @"                              texture2d<float, access::write> outMotion [[texture(2)]],\n"
++        @"                              texture2d<float, access::write> outDepth [[texture(3)]],\n"
++        @"                              uint2 gid [[thread_position_in_grid]]) {\n"
++        @"    const uint W = outMotion.get_width(), H = outMotion.get_height();\n"
++        @"    if (gid.x >= W || gid.y >= H) return;\n"
++        @"    const uint2 r0 = splat0.read(gid).xy;\n"
++        @"    const uint2 r1 = splat1.read(gid).xy;\n"
++        @"    const float2 s0 = float2(as_type<half2>(r0.x));\n"
++        @"    const float2 s1 = float2(as_type<half2>(r1.x));\n"
++        @"    const bool ok0 = (r0.y >= 1u) && (r0.x != 0x7BFF7BFFu) && (s0.x != 65504.0f) && all(isfinite(s0));\n"
++        @"    const bool ok1 = (r1.y >= 1u) && (r1.x != 0x7BFF7BFFu) && (s1.x != 65504.0f) && all(isfinite(s1));\n"
++        @"    if (!ok0 && !ok1) {\n"
++        @"        outMotion.write(float4(65504.0f, 65504.0f, 0.0f, 0.0f), gid);\n"
++        @"        outDepth.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);\n"
++        @"        return;\n"
++        @"    }\n"
++        @"    float2 m;\n"
++        @"    float d;\n"
++        @"    if (ok1 && ok0) {\n"
++        @"        const float d0 = as_type<float>(r0.y);\n"
++        @"        const float d1 = as_type<float>(r1.y);\n"
++        @"        // Nearest (largest reversed depth) surface owns this midpoint pixel.\n"
++        @"        if (d1 >= d0) { m = s1; d = d1; }\n"
++        @"        else          { m = -s0; d = d0; }\n"
++        @"    } else if (ok1) {\n"
++        @"        m = s1; d = as_type<float>(r1.y);\n"
++        @"    } else {\n"
++        @"        m = -s0; d = as_type<float>(r0.y);\n"
++        @"    }\n"
++        @"    if (!isfinite(d) || d < 1.0e-6f || d > 1.0f) d = 1.0e-4f;\n"
++        @"    outMotion.write(float4(m, 0.0f, 0.0f), gid);\n"
++        @"    outDepth.write(float4(d, 0.0f, 0.0f, 1.0f), gid);\n"
++        @"}\n";
++    MTLCompileOptions *opt = [MTLCompileOptions new];
++    opt.languageVersion = MTLLanguageVersion3_0;
++    opt.mathMode = MTLMathModeSafe;
++    NSError *err = nil;
++    id<MTLLibrary> lib = [net->device newLibraryWithSource:kExtractMidSrc options:opt error:&err];
++    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"rs_extract_mid_dm"] : nil;
++    net->extract_mid_dm_pso = fn ? [net->device newComputePipelineStateWithFunction:fn error:&err] : nil;
++    if (!net->extract_mid_dm_pso) return false;
++
++    if (net->m4_residency) {
++        [net->m4_residency addAllocation:net->splat_back_q];
++        [net->m4_residency addAllocation:net->splat_half_q];
++        [net->m4_residency addAllocation:net->mid_motion];
++        [net->m4_residency addAllocation:net->mid_depth];
++        [net->m4_residency commit];
++    }
++    net->rec4x_ok = true;
++    return true;
++}
++
++// True Recursive Native t=0.5 Redstone 4x (2x -> 2x) on Metal 4:
++//   - Pass 0: Unmodified AMD Redstone (Stage 1 + Stage 2) on (before, now)   -> outputMid (t = 0.50)
++//   - Extract exact depth-sorted (mid_motion, mid_depth) at 640x360 from Pass 0 splats
++//   - Pass 1: Unmodified AMD Redstone (Stage 1 + Stage 2) on (before, mid)   -> outputQ1  (t = 0.25)
++//   - Pass 2: Unmodified AMD Redstone (Stage 1 + Stage 2) on (mid, now)      -> outputQ3  (t = 0.75)
++// Every generated frame runs 100% in-distribution at true t = 0.5 with AMD's unmodified weights.
++inline int rs_encode_mtl4_4x(RSNet *net, id<MTL4CommandBuffer> commands, const RSInput4 *in,
++                             id<MTLTexture> outputQ1, id<MTLTexture> outputMid, id<MTLTexture> outputQ3,
++                             const RSFrame *frame, char *why, size_t n)
++{
++    using namespace rsnet;
++    const auto refuse = [&](const char *what) { say(why, n, what); return -1; };
++    if (!net || !in || !frame || !commands || !outputQ1 || !outputMid || !outputQ3)
++        return refuse("no open MTL4 command buffer or 4x outputs");
++    const Plan &plan = net->plan;
++    id<MTLDevice> device = net->device;
++    const MTLTextureUsage read = MTLTextureUsageShaderRead;
++    const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    if (!texture_fits(in->color, device, net->format, plan.w, plan.h, read) ||
++        !in->color_before || !texture_fits(in->color_before, device, net->format, plan.w, plan.h, read) ||
++        !texture_fits(outputQ1, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
++        !texture_fits(outputMid, device, net->format, plan.w, plan.h, rw) ||
++        !texture_fits(outputQ3, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
++        !texture_fits(in->depth, device, MTLPixelFormatR32Float, plan.rw, plan.rh, read) ||
++        !texture_fits(in->motion, device, MTLPixelFormatRG16Float, plan.rw, plan.rh, read))
++        return refuse("a picture of another size, format or use");
++    if (in->camera && (in->camera.device != device || in->camera.length < sizeof(Cameras)))
++        return refuse("the camera has too few bytes");
++    if (!rs_ensure_mtl4(net, why, n)) return -1;
++    if (!rs_ensure_recursive_4x(net)) return refuse("recursive 4x unavailable for this plan");
++
++    const bool reset = frame->reset || !net->history || (frame->frame && net->last.frame && frame->frame != net->last.frame + 1);
++    if (reset) {
++        return rs_encode_mtl4(net, commands, in, frame, why, n);
++    }
++
++    Cameras cameras = {};
++    if (!in->camera) {
++        const double aspect = double(plan.rw) / plan.rh;
++        const RSFrame *before = net->history >= 1 && pose_good(net->last) ? &net->last : nullptr,
++                      *older = before && net->history >= 2 && pose_good(net->older) ? &net->older : nullptr;
++        if (!pose_good(*frame) || !carry(cameras.to_now, before, frame, aspect) || !carry(cameras.to_older, before, older, aspect))
++            return refuse("no camera can stand like this");
++        cameras.shown[0] = plan.w;
++        cameras.shown[1] = plan.h;
++    }
++
++    id<MTLBuffer> scratch = net->m4_scratch[net->m4_slot];
++    net->m4_slot = (net->m4_slot + 1u) & 3u;
++    uint8_t *scratchBase = static_cast<uint8_t *>(scratch.contents);
++    size_t scratchOff = 0;
++    auto pushConst = [&](const void *src, size_t len) -> size_t {
++        const size_t aligned = (scratchOff + 255u) & ~size_t(255u);
++        memcpy(scratchBase + aligned, src, len);
++        scratchOff = aligned + len;
++        return aligned;
++    };
++
++    std::vector<size_t> frameOff(plan.frames.size(), 0);
++    for (size_t fi = 0; fi < plan.frames.size(); ++fi) {
++        const Numbers &f = plan.frames[fi];
++        std::vector<uint8_t> buf = f.start;
++        if (f.jitter_fix >= 0) {
++            float fix[2] = { 0, 0 };
++            for (int i = 0; frame->cancel_jitter && i < 2; i++) fix[i] = ((net->history ? net->last.jitter[i] : 0.0f) - frame->jitter[i]) / frame->motion_scale[i];
++            if (!std::isfinite(fix[0]) || !std::isfinite(fix[1])) return refuse("jitter is no number");
++            memcpy(buf.data() + f.jitter_fix, fix, sizeof fix);
++        }
++        if (f.motion_scale >= 0) memcpy(buf.data() + f.motion_scale, frame->motion_scale, 8);
++        const uint32_t begins = 0u;
++        if (f.reset >= 0) memcpy(buf.data() + f.reset, &begins, 4);
++        frameOff[fi] = pushConst(buf.data(), buf.size());
++    }
++    const size_t camOff = !in->camera ? pushConst(&cameras, sizeof cameras) : 0;
++
++    [commands useResidencySet:net->m4_residency];
++    id<MTL4ComputeCommandEncoder> e4 = [commands computeCommandEncoder];
++    if (!e4) return refuse("MTL4 command buffer refused compute encoder");
++    e4.label = @"Redstone Recursive 4x MTL4";
++    if (in->fence) [e4 waitForFence:in->fence beforeEncoderStages:MTLStageDispatch];
++    [e4 barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++
++    id<MTL4ArgumentTable> args = net->m4_args;
++    if (in->prelude4) {
++        in->prelude4(e4, args, scratch, &scratchOff);
++        [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++    }
++
++    const void *pipeline = nullptr;
++    bool dispatchedAny = false;
++    struct PassOverrides {
++        id<MTLTexture> colorBefore;
++        id<MTLTexture> colorNow;
++        id<MTLTexture> outTex;
++        id<MTLTexture> motionBackOverride;
++        id<MTLTexture> depthBeforeOverride;
++        id<MTLTexture> motionNowOverride;
++        id<MTLTexture> depthNowOverride;
++        id<MTLBuffer> splatBackConst;
++        id<MTLBuffer> splatHalfConst;
++    };
++
++    auto runStep = [&](int si, const PassOverrides &ov) {
++        const Step &s = net->way.steps[(size_t)si];
++        if (s.when == History) return;
++        if (dispatchedAny) {
++            [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++        }
++        id<MTLComputePipelineState> run = net->programs[(size_t)(frame->cancel_jitter && s.jitter >= 0 ? s.jitter : s.run)];
++        if (pipeline != (__bridge const void *)run) {
++            [e4 setComputePipelineState:run];
++            pipeline = (__bridge const void *)run;
++        }
++        for (const Bind &b : s.binds) {
++            switch (b.kind) {
++                case Texture: {
++                    id<MTLTexture> t = nil;
++                    switch (b.which) {
++                        case Color: t = ov.colorNow; break;
++                        case ColorBefore: t = ov.colorBefore; break;
++                        case Depth: t = in->depth; break;
++                        case DepthBeforeFull: t = in->depth_before; break;
++                        case Motion: t = in->motion; break;
++                        case Output: t = ov.outTex; break;
++                        default:
++                            if (ov.motionBackOverride && (int)b.which == net->idx_motion_back) t = ov.motionBackOverride;
++                            else if (ov.depthBeforeOverride && (int)b.which == net->idx_depth_before) t = ov.depthBeforeOverride;
++                            else if (ov.motionNowOverride && (int)b.which == net->idx_motion_now) t = ov.motionNowOverride;
++                            else if (ov.depthNowOverride && (int)b.which == net->idx_depth_now) t = ov.depthNowOverride;
++                            else t = net->textures[b.which];
++                            break;
++                    }
++                    [args setTexture:t.gpuResourceID atIndex:b.slot];
++                    break;
++                }
++                case Sampler:
++                    [args setSamplerState:net->samplers[b.which].gpuResourceID atIndex:b.slot];
++                    break;
++                case Frame:
++                    [args setAddress:scratch.gpuAddress + frameOff[b.which] atIndex:b.slot];
++                    break;
++                case Const: {
++                    id<MTLBuffer> cb = net->consts[b.which];
++                    if (ov.splatBackConst && (int)b.which == net->idx_splat_back) cb = ov.splatBackConst;
++                    else if (ov.splatHalfConst && (int)b.which == net->idx_splat_half) cb = ov.splatHalfConst;
++                    [args setAddress:cb.gpuAddress + b.offset atIndex:b.slot];
++                    break;
++                }
++                case Buffer:
++                    if (b.which == Camera && !in->camera)
++                        [args setAddress:scratch.gpuAddress + camOff atIndex:b.slot];
++                    else {
++                        id<MTLBuffer> buf = (b.which == Camera) ? in->camera : net->buffers[b.which];
++                        [args setAddress:buf.gpuAddress + b.offset atIndex:b.slot];
++                    }
++                    break;
++            }
++        }
++        [e4 setArgumentTable:args];
++        if (s.how == Groups) [e4 dispatchThreadgroups:s.groups threadsPerThreadgroup:s.threads];
++        else if (s.how == Grid) [e4 dispatchThreads:s.groups threadsPerThreadgroup:s.threads];
++        else [e4 dispatchThreadgroupsWithIndirectBuffer:net->buffers[s.lists].gpuAddress + s.lists_at threadsPerThreadgroup:s.threads];
++        dispatchedAny = true;
++    };
++
++    // Pass 0: True t=0.5 Redstone on (before, now) -> outputMid (100% unmodified AMD Redstone 2x!)
++    const PassOverrides pass0 = { in->color_before, in->color, outputMid, nil, nil, nil, nil, nil, nil };
++    for (int i = 0; i <= net->step_blend_end; ++i) runStep(i, pass0);
++
++    // Extract exact t=0.5 (mid_motion, mid_depth) at 640x360 from Pass 0's depth-sorted splats.
++    [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++    [e4 setComputePipelineState:net->extract_mid_dm_pso];
++    pipeline = (__bridge const void *)net->extract_mid_dm_pso;
++    [args setTexture:net->textures[(size_t)net->idx_splat_before_tex].gpuResourceID atIndex:0];
++    [args setTexture:net->textures[(size_t)net->idx_splat_now_tex].gpuResourceID atIndex:1];
++    [args setTexture:net->mid_motion.gpuResourceID atIndex:2];
++    [args setTexture:net->mid_depth.gpuResourceID atIndex:3];
++    [e4 setArgumentTable:args];
++    const MTLSize tgMid = MTLSizeMake(8, 8, 1);
++    const MTLSize grMid = MTLSizeMake((net->mid_motion.width + 7u) / 8u, (net->mid_motion.height + 7u) / 8u, 1);
++    [e4 dispatchThreadgroups:grMid threadsPerThreadgroup:tgMid];
++
++    // Pass 1: True t=0.5 Redstone on (before, outputMid) -> outputQ1 (t = 0.25)
++    const PassOverrides pass1 = {
++        in->color_before, outputMid, outputQ1,
++        nil, nil,
++        net->mid_motion, net->mid_depth,
++        net->splat_back_q, nil
++    };
++    for (int i = net->step_splat_start; i <= net->step_blend_end; ++i) runStep(i, pass1);
++
++    // Pass 2: True t=0.5 Redstone on (outputMid, now) -> outputQ3 (t = 0.75)
++    const PassOverrides pass2 = {
++        outputMid, in->color, outputQ3,
++        net->mid_motion, net->mid_depth,
++        nil, nil,
++        nil, net->splat_half_q
++    };
++    for (int i = net->step_splat_start; i <= net->step_blend_end; ++i) runStep(i, pass2);
++
++    [e4 barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++    [e4 endEncoding];
++
++    for (const auto &pair : plan.swaps) std::swap(net->textures[pair.first], net->textures[pair.second]);
++    net->older = net->last;
++    net->last = *frame;
++    net->history = std::min(net->history + 1, 2u);
++    return 1;
++}

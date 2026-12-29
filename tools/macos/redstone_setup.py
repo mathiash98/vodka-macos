@@ -15,7 +15,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent / "redstone"
 PATCHES = [Path(__file__).resolve().parent / "patches" / name
-           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch")]
+           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch", "fsr4-redstone-4x.patch")]
 HOOK = "libfsr4hook.dylib"
 FILES_OF = (HOOK, "build/anr_helpers.metal", "network/redstone.json", "network/plan.json")
 RECEIPT = "redstone-installed"
@@ -33,7 +33,7 @@ FILES = {
             "d002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4"),
     "license": (SDK + "docs/license.md", 65681, "410f9c138e766e846acf2dc93db768198def0293a017d7e3296815b451688dbe"),
 }
-MODES = {"2x": "redstone", "3x": "redstone3x"}
+MODES = {"2x": "redstone", "3x": "redstone3x", "4x": "redstone3x"}
 sys.path.insert(0, str(HERE))
 import layout  # noqa: E402  (beside its converter)
 
@@ -205,6 +205,9 @@ def launch_env(folder: Path, environ, *, upscaler: bool) -> dict[str, str]:
     if not upscaler:
         # The hook needs a root to load. Tell it to leave MetalFX's upscaler alone.
         env.update(FSR4_ROOT=str(folder), FSR4_REPLACE="0", FSR4_SETTINGS="none", FSR4_PANEL="0")
+    for key in ("FSR4_REDSTONE_4X", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP"):
+        if environ.get(key):
+            env[key] = environ[key]
     return env
 
 
@@ -226,7 +229,10 @@ def settings(home: Path, environ, output: str, mode: str) -> dict[str, str]:
         raise ValueError(why)
     if not current(home):
         print("This AMD Redstone is from another version of VODKA. ./start-macos.sh --setup-redstone updates it.", file=sys.stderr)
-    return {"VODKA_REDSTONE_HOME": str(home), "FSR4_FG": MODES[mode]}
+    out = {"VODKA_REDSTONE_HOME": str(home), "FSR4_FG": MODES[mode]}
+    if mode == "4x":
+        out["FSR4_REDSTONE_4X"] = "1"
+    return out
 
 
 def main() -> None:
