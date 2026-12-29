@@ -193,7 +193,7 @@ mod tests {
                 Block::Meter { label: name, value, .. } if *name == label && value == expected)));
             assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Memory(_, true))));
             assert!(layout.blocks.iter().any(|(_, b)| matches!(b,
-                Block::Line { label: "DXGI budget", value, .. } if value == "8.0 GiB")));
+                Block::Line { label: "System budget", value, .. } if value == "8.0 GiB")));
             check_size(&view, 1.0);
         }
     }

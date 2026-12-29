@@ -638,6 +638,7 @@ def main(argv=None):
                 "LARP_WATCH_HOT", "LARP_HOT_WINDOW_MS", "LARP_GUARD_HOT",
                 "LARP_TITLE_PRIORITY", "LARP_FRAME_PACING", "LARP_ASYNC_COMPUTE",
                 "LARP_SWAPCHAIN_BUFFERS", "LARP_OWNED",
+                "LARP_SUBRENDER_LPT", "LARP_HOST_QUERIES",
             ):
                 env[key] = value
         if not args.benchmark:

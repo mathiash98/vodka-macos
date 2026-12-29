@@ -145,7 +145,7 @@ impl<'a> Layout<'a> {
             let legend = if rows > 0.0 { 8.0 + rows * (ROW + 1.0) - 1.0 } else { 0.0 };
             self.push(12.0, ROW + 6.0 + 8.0 + legend, Block::Memory(vram, full.unified_memory));
             if vram.budget > 0 && vram.target.is_some_and(|target| target > 0 && target != vram.budget) {
-                let (label, unit) = if full.unified_memory { ("DXGI budget", "GiB") } else { ("Windows budget", "GB") };
+                let (label, unit) = if full.unified_memory { ("System budget", "GiB") } else { ("Windows budget", "GB") };
                 self.line(4.0, label, format!("{:.1} {unit}", gb(vram.budget)), vram.used > vram.budget);
             }
         }

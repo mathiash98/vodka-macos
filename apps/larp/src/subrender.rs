@@ -2795,7 +2795,12 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
 
 fn lpt_mode() -> LptMode {
     static MODE: OnceLock<LptMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_lpt_mode(std::env::var("LARP_SUBRENDER_LPT").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let asked = std::env::var("LARP_SUBRENDER_LPT").ok();
+        // The moved order makes smoke and other particles blink on a Mac, and
+        // gains nothing where the GPU is the limit (vodka-macos #58).
+        parse_lpt_mode(asked.as_deref().or(larp_core::host::on_macos().then_some("off")))
+    })
 }
 
 /// Parses `LARP_LPT_HOIST_DEP`:

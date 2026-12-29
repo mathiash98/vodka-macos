@@ -4009,8 +4009,11 @@ impl<'a> Lower<'a> {
                 && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // Memory written by address counts too: an s_barrier that leaves out the UAV fence
+        // lets another thread of the group read what was there before (MetalWatch playbook,
+        // err-flat-uav-fence-and-argbuf-struct). LDS has its own fence.
         let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { lds: false, .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
