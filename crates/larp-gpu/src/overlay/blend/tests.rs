@@ -56,10 +56,10 @@ fn translucent_ink_over_blue_preserves_eight_bit_coverage() -> windows::core::Re
         {
             allocator.Reset()?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
-            let back = make(format, 4, 3, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt)?;
+            let back = make(format, 5, 3, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt)?;
             // Like a real F9/F10 panel, upload a plain texture. A cleared render
             // target can hide the D3DMetal bug where only alpha survives sampling.
-            let panel = make(DXGI_FORMAT_R8G8B8A8_UNORM, 2, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let panel = make(DXGI_FORMAT_R8G8B8A8_UNORM, 3, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
             let view = pass.view(&device, &panel).unwrap();
             let mut upload: Option<ID3D12Resource> = None;
             let pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -71,8 +71,10 @@ fn translucent_ink_over_blue_preserves_eight_bit_coverage() -> windows::core::Re
             )?;
             let upload = upload.unwrap();
             // A second, opaque red pixel catches incorrect UVs and channel swaps.
+            // A transparent black pixel catches pow(0, x) NaN turning empty panel
+            // pixels into opaque black under HDR on D3DMetal.
             let grey = if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 51u8 } else { 102 };
-            let pixels = [grey, grey, grey, 102, 255, 0, 0, 255];
+            let pixels = [grey, grey, grey, 102, 255, 0, 0, 255, 0, 0, 0, 0];
             let mut data = std::ptr::null_mut();
             upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data))?;
             data.cast::<u8>().copy_from_nonoverlapping(pixels.as_ptr(), pixels.len());
@@ -82,7 +84,7 @@ fn translucent_ink_over_blue_preserves_eight_bit_coverage() -> windows::core::Re
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 2, Height: 1, Depth: 1, RowPitch: pitch,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 3, Height: 1, Depth: 1, RowPitch: pitch,
                     },
                 }},
             };
@@ -98,7 +100,7 @@ fn translucent_ink_over_blue_preserves_eight_bit_coverage() -> windows::core::Re
             let pipeline = pass.make(&device, format)?;
             pass.begin(&list, rtv, &pipeline);
             let white = if format == DXGI_FORMAT_R10G10B10A2_UNORM { 203.0 } else { 0.0 };
-            view.draw(&list, Fit { x: 1, y: 1, scale: 1.0, most: 1.0 }, (2, 1), format, white);
+            view.draw(&list, Fit { x: 1, y: 1, scale: 1.0, most: 1.0 }, (3, 1), format, white);
             list.ResourceBarrier(&[transition(&back, rt, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut bytes = 0;
@@ -131,22 +133,31 @@ fn translucent_ink_over_blue_preserves_eight_bit_coverage() -> windows::core::Re
             let mut data = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut data))?;
             let row = data.cast::<u8>().add(footprint.Footprint.RowPitch as usize);
-            let words = std::slice::from_raw_parts(row.cast::<u32>(), 4);
+            let words = std::slice::from_raw_parts(row.cast::<u32>(), 5);
             match format {
-                DXGI_FORMAT_R8G8B8A8_UNORM => assert_eq!(words, &[0xffff0000, 0xffff6666, 0xff0000ff, 0xffff0000]),
-                DXGI_FORMAT_B8G8R8A8_UNORM => assert_eq!(words, &[0xff0000ff, 0xff6666ff, 0xffff0000, 0xff0000ff]),
+                DXGI_FORMAT_R8G8B8A8_UNORM => assert_eq!(words, &[0xffff0000, 0xffff6666, 0xff0000ff, 0xffff0000, 0xffff0000]),
+                DXGI_FORMAT_B8G8R8A8_UNORM => assert_eq!(words, &[0xff0000ff, 0xff6666ff, 0xffff0000, 0xff0000ff, 0xff0000ff]),
                 DXGI_FORMAT_R10G10B10A2_UNORM => {
                     let expected = ((crate::hdr::pq_word([255; 3], white) & 1023) as f32 * 0.4).round() as u32;
                     assert!((words[1] & 1023).abs_diff(expected) <= 1);
+                    // A zero channel must stay black instead of pow(0) = NaN.
+                    let red = crate::hdr::pq_word([255, 0, 0], white);
+                    for shift in [0, 10, 20] {
+                        let (got, want) = ((words[2] >> shift) & 1023, (red >> shift) & 1023);
+                        assert!(got.abs_diff(want) <= 1, "red channel {shift}: got {got}, want {want}");
+                    }
+                    assert_eq!(words[2] >> 30, 3);
                     assert_eq!(words[0], 0xfff00000);
                     assert_eq!(words[3], words[0]);
+                    assert_eq!(words[4], words[0]);
                 }
                 _ => {
-                    let half = std::slice::from_raw_parts(row.cast::<u16>(), 16);
+                    let half = std::slice::from_raw_parts(row.cast::<u16>(), 20);
                     assert_eq!(&half[..4], &[0, 0, 0x3c00, 0x3c00]);
                     assert!(half[4].abs_diff(0x2d7b) <= 1); // sRGB 0.5 in linear light, times 0.4
                     assert_eq!(&half[8..12], &[0x3c00, 0, 0, 0x3c00]);
-                    assert_eq!(&half[12..], &half[..4]);
+                    assert_eq!(&half[12..16], &[0, 0, 0x3c00, 0x3c00]);
+                    assert_eq!(&half[16..], &half[..4]);
                 }
             }
             readback.Unmap(0, Some(&D3D12_RANGE::default()));
