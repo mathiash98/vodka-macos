@@ -5,7 +5,7 @@ The companion DLL runs large texture bands, descriptor layout decoding and
 libdeflate zlib streams on ARM64. The host passes borrowed buffers
 directly to the DLL and retains the existing texture walker for partial
 blocks, thick layouts, mip tails and small bands. The shader cache format
-is unchanged. See the [M5 Pro playtest](../../../README.md#arm64ec-on-crossarch)
+is unchanged. See the [M5 Pro playtest](../../../docs/macos-guide.md#arm64ec-on-crossarch)
 for the settings and frame timings from one session. Use the paired runs
 below to measure the effect of the DLL on your Mac.
 

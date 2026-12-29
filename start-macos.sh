@@ -8,7 +8,7 @@ usage() {
 VODKA for Apple silicon
   ./start-macos.sh                         Set up and play using the default runtime
   ./start-macos.sh --play                  CrossArch + ARM64EC host, 1080p, full prewarm
-  ./start-macos.sh --play --series-x       Native 1080p, hardware RT, uncapped, no frame generation
+  ./start-macos.sh --play --series-x       Native 1080p, hardware RT, uncapped, AMD Redstone 2x
   ./start-macos.sh --play --series-x --1440p    Native 2304x1440 (16:10), hardware RT
   ./start-macos.sh --benchmark --record drive    Record a 36-second drive from a save copy
   ./start-macos.sh --benchmark             Replay your saved benchmark automatically
@@ -42,7 +42,7 @@ CrossArch play options
                                            720p to 1080p by default, hardware RT, no frame generation
   --play --4k                              Series S, 720p to 3840x2160 (16:9)
   --play --low-memory                      Series S, 8 GiB card budget, no frame generation
-  --play --no-framegen                     Turn off Series S frame generation
+  --play --no-framegen                     Turn off frame generation
   --play --qhd                             Series S, 720p to 2560x1440 (16:9)
   FSR 4 and AMD Redstone frame generation at 2x are the default for --play. The first
   launch sets them up (downloads 67 MB). MetalFX takes over where they cannot be used.
@@ -54,7 +54,7 @@ CrossArch play options
   ./start-macos.sh --setup-redstone        Set up AMD Redstone and FSR 4 now, or again
   --play [--series-x] --redstone           Redstone at 2x, or an error where it cannot be used
   --play [--series-x] --redstone3x         Redstone at 3x, two generated frames for each real one
-  --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see README.md
+  --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see docs/macos.md
   --play --check | --play --probe
 Benchmark options
   --benchmark [--name NAME] [--record drive|run [--seconds 10-600]]
@@ -67,7 +67,7 @@ Benchmark options
   With --benchmark --rush-hour --framegen, add --no-vsync for refresh pacing.
   The Series X benchmark cap stays at 30 game frames per second with either option.
   Benchmarks do not accept --output, --render-scale or --fps.
-For custom graphics and runtime comparisons see README.md.
+For custom graphics and runtime comparisons see docs/macos-guide.md.
 HELP
 }
 case "${1:-}" in
@@ -256,7 +256,7 @@ if [ "${1:-}" = --play ]; then
                 if [ "$1" = --fsr4 ]; then
                     case "$2" in
                         off|full|lossy|full-rg|lite|lite-rg) export VODKA_FSR4="$2" ;;
-                        *) echo "Unknown FSR 4 mode. See README.md for supported modes." >&2; exit 2 ;;
+                        *) echo "Unknown FSR 4 mode. See docs/macos.md for supported modes." >&2; exit 2 ;;
                     esac
                 else
                     export VODKA_FSR4_SRC="$2"

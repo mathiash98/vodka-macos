@@ -2,9 +2,9 @@
 
 This fork builds VODKA for Windows ARM64EC and runs the x64 game through
 Wine and D3DMetal. On macOS 27 or later, the default launcher selects
-[CrossArch](../README.md#crossarch-on-apple-silicon) with ARM64EC and offers to install ARM64
+[CrossArch](macos-guide.md#crossarch-on-apple-silicon) with ARM64EC and offers to install ARM64
 MetalSharp Wine with bundled GPTK. Earlier macOS versions use Rosetta 2.
-See the [runtime measurements](../README.md#gameplay-results-on-one-m5-pro)
+See the [runtime measurements](macos-guide.md#gameplay-results-on-one-m5-pro)
 and [port comparison](macos-comparison.md).
 
 ## Verified on 2026-12-12
@@ -27,7 +27,7 @@ zero generated frames and zero DXR builds. Exclude it from gameplay results.
 
 ## Running a local title
 
-Start with [the macOS launcher](../README.md#quick-start). Use
+Start with [the macOS launcher](../README.md#install-and-play). Use
 `./start-macos.sh --setup-crossarch "/path/to/game"` to select the game
 and build without playing. Append `--no-arm64ec` to build the x64 host without the DLL.
 `./start-macos.sh --play --check` checks runtime files without installing
@@ -159,7 +159,8 @@ Restart to change the output size. Rush Hour keeps its separate presets.
 Run `./start-macos.sh --play --series-x` on main or from a ZIP. Add
 `--selective` for a shorter startup. The preset uses CrossArch with ARM64EC,
 hardware ray tracing and 1:1 anti-aliasing. It requests 1920×1080
-for both rendering and display and disables frame generation. Add
+for both rendering and display and generates frames with AMD Redstone at 2×.
+Add `--no-framegen` to turn generated frames off, or
 `--fps 30 --vsync` to restore the earlier pacing.
 Story play uses the F10 upscaler choice, including an installed FSR 4 model.
 At native scale the input and output have identical dimensions. Use
@@ -179,7 +180,7 @@ On a development branch with the ARM64EC host and DLL already installed, use
 ./start-macos.sh --compare-runtime crossarch --thread-qos --output 1080p --vsync --play --arm64ec --series-x --prewarm
 ```
 
-For a performance check, verify `input=1920x1080 output=1920x1080`,
+For a performance check, add `--no-framegen` to the play command. Verify `input=1920x1080 output=1920x1080`,
 `host ray tracing: on`, active DXR builds and `generated=0` in the play log.
 Compare the same route after warm-up, excluding menus and loading. Check
 frame times during movement and collect separate images to check quality.
@@ -335,7 +336,7 @@ presentations in whole sampling windows within the route. With frame
 generation enabled, `--no-vsync` selects refresh pacing. A wrong render size,
 GPU fault or fallback from MetalFX disqualifies the run.
 
-Use the [short benchmark](../README.md#replay-a-short-benchmark) with
+Use the [short benchmark](macos-guide.md#replay-a-short-benchmark) with
 CrossArch and ARM64EC. A new route gets its own starting save and keeps
 that copy unchanged. Each launch copies the starting save again and reuses
 the Series X shader cache. The benchmark uses selective prewarm. Let one

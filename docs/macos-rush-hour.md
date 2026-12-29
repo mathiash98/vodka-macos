@@ -2,7 +2,7 @@
 
 These self-reported tests ran on 21 December 2026 on a MacBook Pro with 20 GPU cores, 48 GB unified memory and macOS 27.2.1 (26B131). The three runs below used an ARM64EC release host, MetalSharp Wine v15 with CrossArch, D3DMetal 4.0 beta 4 and hardware ray tracing. **Frame generation was off.** No video was recorded during these measurements.
 
-The [Rush Hour route](../README.md#run-the-scripted-rush-hour-benchmark) uses a private copy of a free-roam save. The controller adapted from PengVIn requests sunny weather at 17:45 and follows waypoints. After streaming and an eight-second warmup, it measures 150 seconds on foot, in city traffic, in combat and on a highway escape. Traffic and vehicle physics vary. Each row measures one drive.
+The [Rush Hour route](macos-guide.md#run-the-scripted-rush-hour-benchmark) uses a private copy of a free-roam save. The controller adapted from PengVIn requests sunny weather at 17:45 and follows waypoints. After streaming and an eight-second warmup, it measures 150 seconds on foot, in city traffic, in combat and on a highway escape. Traffic and vehicle physics vary. Each row measures one drive.
 
 | Run | Real FPS | Frames | Draws/frame | ms/1k draws | p95 ms | p99 ms | Worst ms | >250 ms | >1 s | Peak process GiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
