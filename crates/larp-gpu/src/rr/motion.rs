@@ -143,7 +143,7 @@ fn read_probe(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, 
         let dst = samples.values.as_mut_ptr().cast();
         list.hold(samples);
         let row = w * std::mem::size_of::<[f32; 2]>();
-        list.defer_read_back(buffer, dst, [row, h, row]);
+        list.defer_read_back(buffer, dst, [row, h, row], None);
     }
 }
 

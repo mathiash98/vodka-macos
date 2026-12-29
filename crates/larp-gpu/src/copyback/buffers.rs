@@ -34,7 +34,9 @@
 //! and once behind the next submission for a texture whose host copy
 //! existed before its buffer was asked for (`super::behind` records the
 //! copies in its list behind the runs). Nothing is done when the copy has
-//! run: no landing, no tiling, no write of title memory. A read never
+//! run: no landing, no tiling, no write of title memory (but for a texture
+//! whose host copy is in a 32-bit stand-in, `crate::resource`: its rows are
+//! narrowed then, into the block its readers read). A read never
 //! waits: what keeps a reader off a buffer whose copy has not run is the
 //! title's own rule (a ring slot is read two update ticks after its write
 //! was recorded, a query target two calls of its step after its dispatch,
@@ -187,6 +189,8 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Title format and pitch, and bytes of wide staging per copy.
+    narrow: Option<(u32, usize, u64)>,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -203,6 +207,8 @@ struct ItemBlock {
     resource: usize,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Title format and pitch when the host footprint is wider.
+    narrow: Option<(u32, u32)>,
     /// The footprint's rows (of blocks, for a block format).
     rows: u32,
 }
@@ -360,6 +366,12 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let total = total.max(
         u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
     );
+    // A 32-bit stand-in's texels are not the title's: its readers get a
+    // block of their own, its rows pitched as the title's format's in a copy.
+    let narrow = crate::resource::narrow_format(this, &copy.texture);
+    let pitch = narrow.and_then(crate::resource::element).map_or(footprint.Footprint.RowPitch, |(texel, _)| {
+        (footprint.Footprint.Width * texel as u32).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    });
     // The readers find texels in the console's plain layout, rows at its
     // pitch of level 0: the buffer's rows must be at the same.
     let console = crate::resource::texture_layout(&desc).and_then(|texture| {
@@ -367,25 +379,32 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         let mip = plane.layout.mips.first()?;
         Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
     });
-    if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
+    if console != Some((true, u64::from(pitch))) {
         add(PITCH_DIFFERS + case as usize, 1);
         once_by!(
             case,
             ?case,
             ?desc,
             ?console,
-            buffer = footprint.Footprint.RowPitch,
+            buffer = pitch,
             "a texture the card writes and the CPU reads is not in the plain layout with rows at its buffer's pitch \
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    let narrow = narrow.map(|format| (format, pitch as usize, total));
+    let size = if narrow.is_some() {
+        u64::from(pitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1))
+    } else {
+        total
+    };
+    let block = Block::make(size).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
         data: block.data,
         size: block.size,
         footprint,
+        narrow,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -409,13 +428,13 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         }
     }
     add(MADE_BY + case as usize, 1);
-    add(MADE_BYTES_BY + case as usize, total);
+    add(MADE_BYTES_BY + case as usize, size);
     tracing::debug!(
         resource,
         ?case,
         ?desc,
-        bytes = total,
-        row_pitch = footprint.Footprint.RowPitch,
+        bytes = size,
+        row_pitch = pitch,
         "readback buffers: made for a texture the card writes and the CPU reads"
     );
     Ok(data)
@@ -485,14 +504,30 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn record(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    frame: u64,
+) -> Vec<super::Back> {
+    let mut backs = Vec::with_capacity(work.len());
     for (k, copy) in work {
+        // A later submission can write while the CPU narrows this copy.
+        let staging = if let Some((_, _, bytes)) = k.narrow {
+            let Some(buffer) = host.read_back_buffer(crate::hostmem::Pool::ReadBack, bytes) else {
+                not_recorded(&[(k.clone(), copy.clone())]);
+                continue;
+            };
+            Some(buffer)
+        } else {
+            None
+        };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(staging.as_ref().unwrap_or(&k.buffer)),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
             };
@@ -503,16 +538,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
-    }
-}
-
-/// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
+        add(COPY_BYTES_BY + k.case as usize, k.narrow.map_or(k.size, |(_, _, bytes)| bytes));
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        backs.push(super::Back(k.clone(), frame, staging));
     }
+    backs
 }
 
 /// The copies of `work` were not recorded (no list behind): each is owed
@@ -527,9 +558,22 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
+/// A copy sent in `frame` has run (its submission's lists have): counted.
+/// Nothing else to do, but for a 32-bit stand-in's rows, narrowed into what
+/// the readers read.
+pub(super) fn ran(k: &Kept, frame: u64, staging: Option<&ID3D12Resource>) {
+    if let (Some((format, pitch, _)), Some(staging)) = (k.narrow, staging) {
+        let f = k.footprint.Footprint;
+        let size = [f.Width, f.Height * f.Depth.max(1)].map(|n| n as usize);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy has run and both buffers hold the footprint's rows.
+        unsafe {
+            if staging.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                crate::resource::narrow(format, (data.cast(), f.RowPitch as usize), (k.data as *mut u8, pitch), size);
+                staging.Unmap(0, None);
+            }
+        }
+    }
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
@@ -569,6 +613,7 @@ pub fn card_written(resource: usize) -> bool {
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
+    let narrow = crate::resource::narrow_format(this, &copy.texture);
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
@@ -586,19 +631,24 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     }
     // Rows in order at the item's pitch, which its getter reads with; a
     // pitch the host's copy cannot write is said, and the host's taken.
-    if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+    let narrow = narrow.map(|format| {
+        let texel = crate::resource::element(format).unwrap().0 as u32;
+        (format, pitch.max(footprint.Footprint.Width * texel))
+    });
+    if narrow.is_none() && pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
         footprint.Footprint.RowPitch = pitch;
-    } else {
+    } else if narrow.is_none() {
         add(ITEM_PITCH, 1);
         once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
     }
-    let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
+    let pitch = narrow.map_or(footprint.Footprint.RowPitch, |(_, pitch)| pitch);
+    let bytes = u64::from(pitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
     let data = block.data;
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, narrow, rows });
     Ok(data)
 }
 
@@ -607,12 +657,13 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
-    let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
-    let Some((buffer, resource, subresource, footprint, rows)) = found else {
+    let found = kept().items.get(&block)
+        .map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.narrow, b.rows));
+    let Some((buffer, resource, subresource, footprint, narrow, rows)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    let land = narrow.map(|(format, pitch)| (format, block, pitch as usize));
+    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint, land) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
@@ -658,7 +709,7 @@ pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
     kept()
         .items
         .get(&block)
-        .map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+        .map(|b| (b.narrow.map_or(b.footprint.Footprint.RowPitch, |(_, pitch)| pitch), b.rows))
 }
 
 // ----- The check (diagnostics) -----
@@ -833,7 +884,7 @@ mod tests {
         let address = block.data;
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         footprint.Footprint.RowPitch = 3584;
-        let item = ItemBlock { block, resource: 0, subresource: 0, footprint, rows: 536 };
+        let item = ItemBlock { block, resource: 0, subresource: 0, footprint, narrow: None, rows: 536 };
         assert!(kept_mut().items.insert(address, item).is_none());
         assert_eq!(item_pitch_and_rows(address), Some((3584, 536)));
         assert_eq!(item_pitch_and_rows(address + 1), None);

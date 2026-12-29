@@ -68,7 +68,7 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>);
 
 // ----- Counts -----
 
@@ -270,7 +270,7 @@ pub(crate) fn behind<'a>(
     // host reads do not wait and a later submission can overwrite the source.
     let together = !kept.is_empty() && !buffer_copies.is_empty()
         && batch_readbacks() && readbacks::prepare_scoped(list, &buffer_copies);
-    buffers::record(list, &kept);
+    let backs = buffers::record(host, list, &kept, frame);
     if together {
         readbacks::copy_ranges(list, &buffer_copies);
     }
@@ -280,9 +280,8 @@ pub(crate) fn behind<'a>(
     }
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    if !backs.is_empty() {
+        last.defer_texture_backs(backs);
     }
 }
 
@@ -293,10 +292,11 @@ fn batch_readbacks() -> bool {
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted, and a 32-bit stand-in's rows narrowed (`buffers::ran`);
+/// nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, staging) in backs {
+        buffers::ran(&k, sent, staging.as_ref());
     }
 }
 

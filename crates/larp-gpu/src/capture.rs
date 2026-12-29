@@ -1325,7 +1325,8 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        let stand_in = crate::resource::narrow_format(resource, texture).is_some();
+        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows, stand_in) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
@@ -1430,7 +1431,7 @@ fn small_float(bits: u32, man: u32) -> f32 {
 /// other channels scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
-fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
+fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8], stand_in: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
@@ -1499,6 +1500,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
         48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
         // Single channels (and depth planes): shown as grey.
+        42 if stand_in => (4, Box::new(move |b| [u32_at(b, 0) as f32; 3])),
+        43 if stand_in => (4, Box::new(move |b| [u32_at(b, 0) as i32 as f32; 3])),
         39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         44..=47 => (4, Box::new(move |b| [(u32_at(b, 0) & 0xff_ffff) as f32; 3])),
@@ -1551,7 +1554,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     // R9G9B9E5): as floats their low, high and share above the lowest say
     // nothing. How many texels hold any bit, and the highest channel value
     // of the packed reading.
-    if format == 42 {
+    if format == 42 && !stand_in {
         let (mut set, mut packed_high) = (0usize, 0f32);
         for y in 0..h {
             for x in 0..w {
@@ -1762,6 +1765,15 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 #[cfg(test)]
 mod packed_bgr_tests {
     #[test]
+    fn stand_in_tests_dump_narrow_integers_as_numbers() {
+        let expected = [0, 0, 0, 255, 255, 255, 255, 255];
+        for (format, words) in [(42, [0u32, 255]), (43, [(-128i32) as u32, 127])] {
+            let rows = words.map(u32::to_le_bytes).concat();
+            assert_eq!(super::to_rgba(format, 2, 1, 8, &rows, true).as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
     fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
         // Each 2x2 target has red, green, blue and a mixed color. The first
         // row has a padding word, and alpha bits do not affect the RGB dump.
@@ -1776,7 +1788,7 @@ mod packed_bgr_tests {
                 .concat();
             let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
             assert_eq!(
-                super::to_rgba(format, 2, 2, 6, &rows),
+                super::to_rgba(format, 2, 2, 6, &rows, false),
                 Some(expected),
                 "format {format}"
             );

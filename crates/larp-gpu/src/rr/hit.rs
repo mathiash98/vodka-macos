@@ -355,7 +355,7 @@ fn traced(
         // the list owns it past the read.
         let dst = read.words.as_mut_ptr().cast();
         list.hold(read);
-        list.defer_read_back(resource, dst, [LEN as usize, 1, LEN as usize]);
+        list.defer_read_back(resource, dst, [LEN as usize, 1, LEN as usize], None);
     }
     let last = TRACED.lock().unwrap_or_else(|e| e.into_inner())[i];
     last.filter(|t| t.good(frame, texture)).map(|t| t.size)

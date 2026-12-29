@@ -393,6 +393,135 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// The one-channel integer formats below 32 bits, each with the 32-bit one
+/// that stands in for it on macOS. D3D12 defines atomics on typed views for
+/// 32-bit texels only, and the title uses them on narrower ones too (an OR
+/// into an R8_UINT mask). Metal then steps four bytes a texel whatever the
+/// format, so they hit other texels and the memory behind the texture. Every
+/// value is exact in the stand-in. Formats of more channels stay as they are:
+/// atomics take a scalar.
+const ATOMIC_STAND_INS: [(u32, u32); 4] = [(57, 42), (59, 43), (62, 42), (64, 43)];
+
+/// The 32-bit stand-in for the title's `format` ([`ATOMIC_STAND_INS`]), on a
+/// host that needs one.
+fn atomic_stand_in(format: u32) -> Option<u32> {
+    let &(_, wide) = ATOMIC_STAND_INS.iter().find(|&&(f, _)| f == format)?;
+    larp_core::host::on_macos().then_some(wide)
+}
+
+/// Whether a stand-in target's view should use the host format.
+pub(crate) fn stand_in_shows(this: This, own: u32, view: u32) -> bool {
+    view != own && (color_target_format(view) == own
+        || narrow_title_format(this, own).is_some_and(|format| integer_view_family(format, view)))
+}
+
+fn integer_view_family(format: u32, view: u32) -> bool {
+    view != 65 && family(format) == family(view)
+}
+
+/// The clear colour `color` for title texture `this`, within what its format
+/// holds: a 32-bit stand-in would keep larger values.
+pub(crate) fn clear_color_of(this: This, color: [f32; 4]) -> [f32; 4] {
+    if this.is_null() { color } else { clear_color(resource(this).desc.format, color) }
+}
+
+/// [`clear_color_of`] a texture in the title's `format`.
+fn clear_color(format: u32, color: [f32; 4]) -> [f32; 4] {
+    if atomic_stand_in(format).is_none() {
+        return color;
+    }
+    let (low, high) = match format {
+        57 => (0.0, f32::from(u16::MAX)),
+        59 => (f32::from(i16::MIN), f32::from(i16::MAX)),
+        62 => (0.0, f32::from(u8::MAX)),
+        _ => (f32::from(i8::MIN), f32::from(i8::MAX)),
+    };
+    color.map(|c| c.clamp(low, high))
+}
+
+/// The title's format of texture `this` where its host copy `host` is in a
+/// 32-bit stand-in ([`ATOMIC_STAND_INS`]): what the CPU moves between title
+/// memory and such a copy it converts ([`widen`], [`narrow`]).
+pub(crate) fn narrow_format(this: This, host: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<u32> {
+    let title = title_atomic_format(this)?;
+    // SAFETY: a live resource.
+    (Some(unsafe { host.GetDesc() }.Format.0 as u32) == atomic_stand_in(title)).then_some(title)
+}
+
+fn title_atomic_format(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let format = resource(this).desc.format;
+    atomic_stand_in(format).map(|_| format)
+}
+
+fn narrow_title_format(this: This, own: u32) -> Option<u32> {
+    title_atomic_format(this).filter(|&format| atomic_stand_in(format) == Some(own))
+}
+
+pub(crate) fn target_view_format(this: This, view: u32) -> u32 {
+    let view = pc_format(view);
+    if this.is_null() {
+        return target_format(view);
+    }
+    if let Some(format) = title_atomic_format(this)
+        && integer_view_family(format, view)
+    {
+        if host_resource(this).is_none_or(|host| narrow_format(this, host).is_some()) {
+            return target_format(format);
+        }
+    }
+    color_target_format(view)
+}
+
+/// Copies `rows` rows of `texels` texels from the title's narrow integer
+/// `format` into its 32-bit stand-in. A side is where its first row starts
+/// and the bytes from one row to the next; both may be the same rows.
+///
+/// # Safety
+/// Both sides hold the rows.
+pub(crate) unsafe fn widen(format: u32, from: (*const u8, usize), to: (*mut u8, usize), [texels, rows]: [usize; 2]) {
+    for row in 0..rows {
+        // SAFETY: as the caller says. The last texel goes first: in the same
+        // row none is written over before it is read.
+        unsafe {
+            let (from, to) = (from.0.add(row * from.1), to.0.add(row * to.1).cast::<u32>());
+            for i in (0..texels).rev() {
+                to.add(i).write_unaligned(match format {
+                    57 => from.cast::<u16>().add(i).read_unaligned().into(),
+                    59 => i32::from(from.cast::<i16>().add(i).read_unaligned()) as u32,
+                    62 => from.add(i).read().into(),
+                    _ => i32::from(from.cast::<i8>().add(i).read()) as u32,
+                });
+            }
+        }
+    }
+}
+
+/// [`widen`] the other way, into rows apart from the first. A value the
+/// title's format does not hold becomes the nearest it does.
+///
+/// # Safety
+/// Both sides hold the rows.
+pub(crate) unsafe fn narrow(format: u32, from: (*const u8, usize), to: (*mut u8, usize), [texels, rows]: [usize; 2]) {
+    for row in 0..rows {
+        // SAFETY: as the caller says.
+        unsafe {
+            let (from, to) = (from.0.add(row * from.1).cast::<u32>(), to.0.add(row * to.1));
+            for i in 0..texels {
+                let v = from.add(i).read_unaligned();
+                match format {
+                    57 => to.cast::<u16>().add(i).write_unaligned(v.min(u16::MAX.into()) as u16),
+                    59 => to.cast::<i16>().add(i).write_unaligned((v as i32).clamp(i16::MIN.into(), i16::MAX.into()) as i16),
+                    62 => to.add(i).write(v.min(u8::MAX.into()) as u8),
+                    _ => to.cast::<i8>().add(i).write((v as i32).clamp(i8::MIN.into(), i8::MAX.into()) as i8),
+                }
+            }
+        }
+    }
+}
+
 /// The format of a texture the host GPU renders to or writes as unordered
 /// access, for the title's `format`. The console's GPU does both with the
 /// 16-bit colour formats B5G5R5A1 (86) and B4G4R4A4 (115), and
@@ -406,12 +535,18 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// upscaler had nothing to write). There 16-bit float RGBA stands in:
 /// every value of the format is a 16-bit float exactly (nine bits of
 /// mantissa, from 2^-24 to 65408).
+/// Narrow integer formats have a 32-bit stand-in on macOS for their atomics
+/// ([`ATOMIC_STAND_INS`]).
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
+    atomic_stand_in(format).unwrap_or_else(|| color_target_format(format))
+}
+
+fn color_target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
@@ -465,6 +600,353 @@ pub(crate) fn stands_in(this: This) -> bool {
         && host_resource(this)
             // SAFETY: a live resource.
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+}
+
+#[cfg(test)]
+mod stand_in_tests {
+    use super::*;
+
+    /// A target that shaders write too.
+    const FLAGS: u32 = 0xc0_0005;
+
+    fn mask(format: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3, alignment: 0, width: 320, height: 180, depth_or_array_size: 1,
+            mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+        }
+    }
+
+    #[test]
+    fn only_written_narrow_integers_are_widened_and_only_on_macos() {
+        let mac = larp_core::host::on_macos();
+        for (format, wide) in ATOMIC_STAND_INS {
+            assert!(element(format).unwrap().0 < 4);
+            assert_eq!(element(wide), Some((4, 1)));
+            for flags in [1, 4, FLAGS] {
+                assert_eq!(host_desc(&mask(format, flags)).format, if mac { wide } else { format });
+            }
+            assert_eq!(host_desc(&mask(format, 0)).format, format);
+        }
+        // Not integers, of several channels, 32 bits wide or typeless.
+        for format in [28, 30, 39, 41, 42, 43, 48, 50, 52, 53, 54, 56, 60, 61, 63] {
+            assert_eq!(host_desc(&mask(format, FLAGS)).format, format);
+        }
+    }
+
+    #[test]
+    fn a_texture_the_title_placed_keeps_its_format() {
+        for (format, _) in ATOMIC_STAND_INS {
+            for flags in [0, 1, 4, FLAGS] {
+                let words = [3, 0, 0, 0, 320, 0, 180, 1 | 1 << 16, format, 1, 0, 0, flags, 0];
+                assert_eq!(placed_host_desc(&words).unwrap().Format.0 as u32, format);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stand_in_shows_its_familys_views_and_takes_no_cast() {
+        let mac = larp_core::host::on_macos();
+        for (format, wide) in ATOMIC_STAND_INS {
+            let desc = mask(format, FLAGS);
+            let mut out = std::ptr::null();
+            let made = new_address_resource(0, desc, 0, std::ptr::null());
+            assert_eq!(register_resource(made, &RESOURCE_IIDS[0], &mut out), S_OK);
+            let title = Held(out);
+            for view in 53..=65 {
+                let expected = mac && integer_view_family(format, view);
+                assert_eq!(stand_in_shows(title.get(), wide, view), expected, "{format} as {view}");
+                assert!(!stand_in_shows(std::ptr::null(), wide, view));
+            }
+            assert!(casts_of(&desc, &host_desc(&desc), &[]).is_empty());
+            if mac {
+                assert!(casts_of(&desc, &host_desc(&desc), &[format, 67]).is_empty());
+            }
+        }
+        let desc = mask(42, FLAGS);
+        assert_eq!(casts_of(&desc, &host_desc(&desc), &[]), [67]);
+    }
+
+    #[test]
+    fn clear_colours_stay_within_the_titles_format() {
+        let color = [f32::INFINITY, -300.0, 40000.0, 7.0];
+        for (format, held) in [
+            (57, [65535.0, 0.0, 40000.0, 7.0]),
+            (59, [32767.0, -300.0, 32767.0, 7.0]),
+            (62, [255.0, 0.0, 255.0, 7.0]),
+            (64, [127.0, -128.0, 127.0, 7.0]),
+            (42, color),
+            (61, color),
+        ] {
+            let held = if larp_core::host::on_macos() { held } else { color };
+            assert_eq!(clear_color(format, color), held, "{format}");
+        }
+    }
+
+    #[test]
+    fn every_value_widens_in_place_and_narrows_back() {
+        const SIDE: usize = 256;
+        const PITCH: usize = SIDE * 4;
+        for (format, _) in ATOMIC_STAND_INS {
+            let texel = element(format).unwrap().0 as usize;
+            let mut rows = vec![0u8; SIDE * PITCH];
+            for v in 0..SIDE * SIDE {
+                let at = v / SIDE * PITCH + v % SIDE * texel;
+                rows[at..at + texel].copy_from_slice(&(v as u16).to_le_bytes()[..texel]);
+            }
+            let title = rows.clone();
+            let at = rows.as_mut_ptr();
+            // SAFETY: SIDE rows of PITCH bytes, which hold SIDE wide texels.
+            unsafe { widen(format, (at, PITCH), (at, PITCH), [SIDE; 2]) };
+            for (v, wide) in rows.chunks_exact(4).enumerate() {
+                let value = match format {
+                    57 => i32::from(v as u16),
+                    59 => i32::from(v as i16),
+                    62 => i32::from(v as u8),
+                    _ => i32::from(v as i8),
+                };
+                assert_eq!(wide, value.to_le_bytes(), "{format}: {v:#x}");
+            }
+            let mut back = vec![0u8; SIDE * PITCH];
+            // SAFETY: as above, two sides apart.
+            unsafe { narrow(format, (rows.as_ptr(), PITCH), (back.as_mut_ptr(), PITCH), [SIDE; 2]) };
+            assert!(back == title, "{format}");
+        }
+    }
+
+    #[test]
+    fn values_past_the_titles_format_narrow_to_its_nearest() {
+        let wide = [0x1_2345u32, u32::MAX, 7].map(u32::to_le_bytes);
+        for (format, held) in [
+            (57, [0xffffu16, 0xffff, 7]),
+            (59, [0x7fff, 0xffff, 7]), // (u32::MAX is -1)
+            (62, [0xff, 0xff, 7]),
+            (64, [0x7f, 0xff, 7]),
+        ] {
+            let texel = element(format).unwrap().0 as usize;
+            let mut title = [0u8; 6];
+            // SAFETY: a row of three texels on both sides.
+            unsafe { narrow(format, (wide.as_ptr().cast(), 12), (title.as_mut_ptr(), 6), [3, 1]) };
+            let held = held.map(u16::to_le_bytes);
+            for (title, held) in title.chunks(texel).zip(&held) {
+                assert_eq!(*title, held[..texel], "{format}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_footprint_goes_to_the_stand_ins_rows() {
+        let title = PlacedFootprint { offset: 512, format: 62, width: 320, height: 180, depth: 1, row_pitch: 512 };
+        let wide = PlacedFootprint { offset: 0, format: 42, row_pitch: 1280, ..title };
+        let expected = larp_core::host::on_macos().then_some((wide, 1280 * 180));
+        assert_eq!(title.stand_in_rows(62), expected);
+        assert_eq!(title.stand_in_rows(61), None);
+    }
+
+    /// A shader ORs a bit into every texel of a mask like the title's,
+    /// through the title's view. Every texel then holds its own bit in what
+    /// shaders read, through a view of the texture and through one placed at
+    /// its memory, and the texture right behind it in its heap is untouched.
+    #[test]
+    #[ignore = "requires D3DMetal on Apple silicon"]
+    fn mac_shader_or_stays_in_its_texels() {
+        use crate::descriptor::{View, host::HeldViewKind};
+        use crate::host::transition;
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        use windows::core::s;
+
+        const TEXELS: usize = 320 * 180;
+        const BEHIND: usize = 256;
+        assert!(larp_core::host::on_macos());
+        let host = crate::host::host().expect("D3D12");
+        let device = &host.device;
+        let heap = crate::descriptor::test_view_heap();
+        let views = heap.host().expect("a view heap");
+
+        let ranges = [D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV]
+            .map(|kind| D3D12_DESCRIPTOR_RANGE { RangeType: kind, NumDescriptors: 1, ..Default::default() });
+        let [writes, reads] = [0, 1].map(|i| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &ranges[i] },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let output = crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1);
+        let root = crate::host::root_signature_from_params(device, &[writes, reads, output]).unwrap();
+        let pipeline = |names: &str, texel: &str| {
+            let source = format!("{names} [numthreads(8, 4, 1)] void main(uint2 at : SV_DispatchThreadID) {{ {texel} }}");
+            let code = crate::host::compile(&source, s!("main"), s!("cs_5_1")).expect("FXC");
+            // SAFETY: the root signature and the code outlive the call.
+            unsafe {
+                device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+            }
+            .unwrap()
+        };
+        let location = |resource: &ID3D12Resource, place: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| {
+            D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed while the copy is recorded.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Type: if place.is_some() {
+                    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
+                } else {
+                    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place.unwrap_or_default() },
+            }
+        };
+        let words = |buffer: &ID3D12Resource, count: usize| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a read-back buffer of `count` words, written by a list that has run.
+            unsafe {
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                std::slice::from_raw_parts(data.cast::<u32>(), count).to_vec()
+            }
+        };
+        let mut results = Vec::new();
+        for (format, _) in ATOMIC_STAND_INS {
+            let (kind, bits) = match format {
+                57 => ("uint", 16),
+                59 => ("int", 15),
+                62 => ("uint", 8),
+                _ => ("int", 7),
+            };
+            let bit = |i: usize| 1u32 << ((i % 320 + 3 * (i / 320)) % bits);
+            let or = pipeline(
+                &format!("RWTexture2D<{kind}> mask : register(u0);"),
+                &format!("InterlockedOr(mask[at], {kind}(1u << ((at.x + 3 * at.y) % {bits})));"),
+            );
+            let read = pipeline(
+                &format!("Texture2D<{kind}> mask : register(t0); RWByteAddressBuffer seen : register(u1);"),
+                "seen.Store(4 * (at.x + 320 * at.y), uint(mask[at]));",
+            );
+
+            // The title's texture, its host copy placed with another behind it.
+            let memory = vec![0u8; TEXELS * 2];
+            let address = memory.as_ptr() as u64;
+            let desc = mask(format, FLAGS);
+            let mut out = std::ptr::null();
+            let made = new_address_resource(address, desc, 0, std::ptr::null());
+            assert_eq!(register_resource(made, &RESOURCE_IIDS[0], &mut out), S_OK);
+            let title = Held(out);
+            // SAFETY: the description has the host layout.
+            let plain = unsafe { std::ptr::from_ref(&host_desc(&desc)).cast::<D3D12_RESOURCE_DESC>().read() };
+            let other = D3D12_RESOURCE_DESC {
+                Width: BEHIND as u64,
+                Height: BEHIND as u32,
+                Format: DXGI_FORMAT_R32_UINT,
+                ..plain
+            };
+            // SAFETY: plain queries and creations; what they make outlives the list's run.
+            let (texture, behind, _heap) = unsafe {
+                let [size, more] = [plain, other].map(|d| device.GetResourceAllocationInfo(0, &[d]).SizeInBytes);
+                let mut heap: Option<ID3D12Heap> = None;
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: size + more,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+                };
+                device.CreateHeap(&desc, &mut heap).unwrap();
+                let heap = heap.unwrap();
+                let place = |offset, desc: &D3D12_RESOURCE_DESC| {
+                    let mut made: Option<ID3D12Resource> = None;
+                    let state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    device.CreatePlacedResource(&heap, offset, desc, state, None, &mut made).unwrap();
+                    made.unwrap()
+                };
+                (place(0, &plain), place(size, &other), heap)
+            };
+            let copy = HostTexture::new(texture.clone(), crate::barriers::LAYOUT_COMMON, false, None);
+            assert!(resource(title.get()).host.made.set((Arc::new(copy), None)).is_ok());
+
+            let this = title.get() as usize;
+            let shown = [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+            let mut at_memory = [0; 16];
+            at_memory[..10].copy_from_slice(&shown);
+            at_memory[10..12].copy_from_slice(&[address as u32, (address >> 32) as u32]);
+            let first = views.dynamic(3).unwrap();
+            let _held = [
+                View::Unordered(this, 0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
+                View::Shader(this, Some(shown)),
+                View::Placed(false, [3, 0, 0, 0, 320, 0, 180, 0x1_0001, format, 1, 0, 0, 0, 0], at_memory),
+            ]
+            .iter()
+            .zip(first..)
+            .map(|(view, slot)| {
+                let (held, kind) = views.make_held(slot, view).unwrap();
+                assert_eq!(kind, HeldViewKind::Made);
+                held
+            })
+            .collect::<Vec<_>>();
+
+            let bytes = TEXELS as u64 * 4;
+            let seen = host.uav_buffer(Pool::Diagnostics, 2 * bytes).unwrap();
+            let result = host.read_back_buffer(Pool::Diagnostics, 2 * bytes).unwrap();
+            // SAFETY: a list and an allocator of the test's own; everything
+            // they name is alive until the fence is there.
+            let kept = unsafe {
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                // Zeros in the mask. Behind it, words with no low bits set.
+                let _filled = [(&texture, 0), (&behind, 256)].map(|(to, step)| {
+                    let (mut place, mut total) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0);
+                    device.GetCopyableFootprints(&to.GetDesc(), 0, 1, 0, Some(&mut place), None, None, Some(&mut total));
+                    let (buffer, data) = host.upload_buffer(Pool::Diagnostics, total).unwrap();
+                    for i in 0..total as u32 / 4 {
+                        data.cast::<u32>().add(i as usize).write(i * step);
+                    }
+                    list.CopyTextureRegion(&location(to, None), 0, 0, 0, &location(&buffer, Some(place)), None);
+                    buffer
+                });
+                let (written, read_next) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                list.ResourceBarrier(&[
+                    transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, written),
+                    transition(&behind, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRootDescriptorTable(0, views.gpu_handle(first));
+                list.SetPipelineState(&or);
+                list.Dispatch(320 / 8, 180 / 4, 1);
+                list.ResourceBarrier(&[transition(&texture, written, read_next)]);
+                list.SetPipelineState(&read);
+                for view in 0..2 {
+                    list.SetComputeRootDescriptorTable(1, views.gpu_handle(first + 1 + view));
+                    list.SetComputeRootUnorderedAccessView(2, seen.GetGPUVirtualAddress() + u64::from(view) * bytes);
+                    list.Dispatch(320 / 8, 180 / 4, 1);
+                }
+                list.ResourceBarrier(&[transition(&seen, written, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&result, 0, &seen, 0, 2 * bytes);
+                let (kept, _) = crate::capture::read_back(device, &list, &behind).unwrap();
+                list.Close().unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                host.run_own(&list, &fence, 1).unwrap();
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() == 0 {
+                    assert!(start.elapsed().as_secs() < 15, "format {format} timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert_eq!(fence.GetCompletedValue(), 1);
+                kept
+            };
+            views.release(first, 3);
+            let wrong: Vec<_> = words(&result, 2 * TEXELS)
+                .chunks(TEXELS)
+                .map(|seen| seen.iter().enumerate().filter(|&(i, &w)| w != bit(i)).count())
+                .collect();
+            let hit = words(&kept, BEHIND * BEHIND).iter().enumerate().filter(|&(i, &w)| w != i as u32 * 256).count();
+            results.push((format, wrong, hit));
+        }
+        // The texels wrong in each view, and the words changed behind the texture.
+        assert_eq!(results, ATOMIC_STAND_INS.map(|(format, _)| (format, vec![0; 2], 0)));
+    }
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -951,7 +1433,7 @@ impl PlacedFootprint {
         let (element, block) = element(self.format)?;
         let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
         let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        u64::from(self.row_pitch).checked_mul(lines.saturating_sub(1))?.checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -968,7 +1450,42 @@ impl PlacedFootprint {
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// [`Self::host_rows`] of a texture whose host copy is in the 32-bit
+    /// stand-in of the title's `format`: the footprint in the stand-in, and
+    /// the bytes its buffer needs.
+    pub(crate) fn stand_in_rows(&self, format: u32) -> Option<(PlacedFootprint, u64)> {
+        let (texel, _) = element(format)?;
+        if !integer_view_family(format, self.format)
+            || u64::from(self.row_pitch) < u64::from(self.width) * texel
+            || self.width == 0 || self.height == 0 || self.depth == 0
+        {
+            return None;
+        }
+        let wide = PlacedFootprint { format: atomic_stand_in(format)?, ..*self };
+        wide.host_rows().map(|(host, [size, ..])| (host, size))
+    }
+
+    /// The rows written at the start of this footprint by a boxed copy.
+    pub(crate) fn copied_rows(&self, [left, top, front, right, bottom, back]: [u32; 6]) -> Option<Self> {
+        let (width, height, depth) = (right.checked_sub(left)?, bottom.checked_sub(top)?, back.checked_sub(front)?);
+        (width <= self.width && height <= self.height && depth <= self.depth
+            && (depth == 1 || height == self.height))
+            .then_some(Self { width, height, depth, ..*self })
+    }
+
+    /// Widens the texels in this footprint at `from`, in the title's
+    /// `format`, into `to` ([`Self::stand_in_rows`]).
+    ///
+    /// # Safety
+    /// `from` holds this footprint, `to` the one in the stand-in.
+    pub(crate) unsafe fn widen(&self, format: u32, from: *const u8, to: *mut u8) {
+        let Some((wide, _)) = self.stand_in_rows(format) else { return };
+        let size = [self.width as usize, self.height as usize * self.depth.max(1) as usize];
+        // SAFETY: as the caller says.
+        unsafe { widen(format, (from, self.row_pitch as usize), (to, wide.row_pitch as usize), size) };
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -1786,7 +2303,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let (other, pin) = current_target(&targets, r.data() as u64)?;
-    let matches = same_shape(&resource(other).desc, &r.desc);
+    let written = &resource(other).desc;
+    // (A stand-in's texels are not the title's: no copy of them.)
+    let matches = same_shape(written, &r.desc) && target_format(written.format) == written.format;
     drop(targets);
     if !matches {
         return None;
@@ -1821,7 +2340,6 @@ fn same_shape(written: &ResourceDesc, read: &ResourceDesc) -> bool {
         && written.mip_levels == read.mip_levels
         && written.depth_or_array_size == read.depth_or_array_size
         && written.flags & DEPTH == 0
-        && target_format(written.format) == written.format
         && element(written.format).is_some_and(|e| e.1 == 1 && Some(e) == element(read.format))
 }
 
@@ -1843,8 +2361,9 @@ pub(crate) enum Left {
 /// (`crate::formatviews`). `Ok`: that texture and its host copy (made now
 /// if it is not: whether it is castable is known only once it is made),
 /// castable to `format`, of the shape [`alias_of`] takes: the view is a
-/// view of it. `Err`: why the view is left to the copy. `None`: no such
-/// pair at that address.
+/// view of it. So is a view in the title's format of a texture with a 32-bit
+/// stand-in, which no copy could fill ([`ATOMIC_STAND_INS`]). `Err`: why the
+/// view is left to the copy. `None`: no such pair at that address.
 pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
@@ -1853,25 +2372,26 @@ pub(crate) fn cast_at(
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let placed; // Keep a placed target through hosted, dropping outside TARGETS_AT.
-    let written = {
+    let (written, stand_in) = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let (written, pin) = current_target(&targets, address)?;
         placed = pin;
         let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
+        let stand_in = atomic_stand_in(w.format).is_some() && integer_view_family(w.format, format);
+        if !stand_in && !crate::formatviews::pair(w.format, format) {
             return None;
         }
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
         }
-        written
+        (written, stand_in)
     };
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
     match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => {
+        Some((copy, _)) if (stand_in && narrow_format(written, &copy.texture).is_some()) || copy.casts().contains(&format) => {
             if let Some(entry) = placed {
                 texture_at_cache::pin(entry)?;
             }
@@ -2430,7 +2950,7 @@ impl HostTexture {
 
     /// A view in one of its castable formats was made of it: counted once.
     pub(crate) fn note_cast_view(&self) {
-        if !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if !self.casts.is_empty() && !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::formatviews::add(crate::formatviews::N::AliveViewed, 1);
         }
     }
@@ -2668,6 +3188,16 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// The formats the host texture `host` of the title's `desc` is castable to
+/// (`crate::formatviews::casts_for`). The pair table is about what the title
+/// writes: a 32-bit stand-in is not the format it names.
+fn casts_of(desc: &ResourceDesc, host: &ResourceDesc, title: &[u32]) -> Vec<u32> {
+    if atomic_stand_in(desc.format) == Some(host.format) {
+        return Vec::new();
+    }
+    crate::formatviews::casts_for(host.format, host.flags, host.sample_count, title)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2708,7 +3238,13 @@ fn host_texture(
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
         if d.flags & (TARGET | UNORDERED) != 0 {
-            value[0] = target_format(value[0]);
+            if atomic_stand_in(desc.format) == Some(d.format) && integer_view_family(desc.format, value[0]) {
+                let color = clear_color(desc.format, std::array::from_fn(|i| f32::from_bits(value[i + 1])));
+                value[1..].copy_from_slice(&color.map(f32::to_bits));
+                value[0] = d.format;
+            } else {
+                value[0] = color_target_format(value[0]);
+            }
         }
         value
     });
@@ -2748,7 +3284,7 @@ fn host_texture(
         return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
-    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    let mut casts = casts_of(desc, &d, title);
     let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: plain.Dimension,
         Alignment: plain.Alignment,
@@ -3331,7 +3867,7 @@ pub(crate) extern "system" fn create_at_address(
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
+                casts_of(&desc, &d, &[])
             } else {
                 Vec::new()
             };
@@ -3599,12 +4135,25 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     Some(t.planes.first()?.layout.clone())
 }
 
+/// The description `desc` (words) of a texture the title placed. Only copies
+/// of title memory fill its host texture and no shader writes it: without the
+/// flags that ask for one, a narrow integer format gets no 32-bit stand-in
+/// ([`ATOMIC_STAND_INS`]) those copies would not fit.
+fn placed_desc(desc: &[u32; 14]) -> ResourceDesc {
+    const TARGET_UNORDERED: u32 = 0x5;
+    // SAFETY: 56 bytes in the description's layout.
+    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if atomic_stand_in(d.format).is_some() {
+        d.flags &= !TARGET_UNORDERED;
+    }
+    d
+}
+
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
 pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = placed_desc(desc);
     if d.dimension == BUFFER {
         return None;
     }
@@ -3618,10 +4167,8 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
+    host_texture(&placed_desc(desc), COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4007,8 +4554,7 @@ fn texture_at_table_with(
 }
 
 fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = placed_desc(desc);
     if address == 0 || d.dimension == BUFFER {
         return None;
     }

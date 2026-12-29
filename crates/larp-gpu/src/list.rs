@@ -1856,7 +1856,9 @@ pub(super) fn copy_texture_region_snapshot(
         }
         return;
     };
-    if unlike(dst.resource, src.resource) {
+    // (A buffer's texels for a 32-bit stand-in are widened on the CPU, below.)
+    let narrow = (src.kind == FOOTPRINT).then(|| crate::resource::narrow_format(dst.resource, to)).flatten();
+    if narrow.is_none() && unlike(dst.resource, src.resource) {
         return;
     }
     let mut from = src;
@@ -1871,7 +1873,37 @@ pub(super) fn copy_texture_region_snapshot(
             return;
         };
         // Memory the GPU owns: from its host copy, on the card.
-        let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
+        let (buffer, offset) = if let Some(format) = narrow {
+            if crate::regions::owned(data as usize, bytes as usize) {
+                crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+                return;
+            }
+            let Some((wide, size)) = src.footprint.stand_in_rows(format) else {
+                return;
+            };
+            let Some((buffer, staging)) = list.upload(host, size) else {
+                return;
+            };
+            let data = crate::pieces::readable(data as u64, bytes, crate::pieces::Reader::Fill) as usize;
+            if let Some(captured) = snapshot {
+                if captured.len() != bytes as usize {
+                    return;
+                }
+                // SAFETY: the footprint's bytes, and the list's own upload
+                // memory for it in the stand-in.
+                unsafe { src.footprint.widen(format, captured.as_ptr(), staging) };
+            } else {
+                let staging = staging as usize;
+                list.defer_host_read(data as *const u8, bytes as usize, move || {
+                    let mut title = vec![0u8; bytes as usize];
+                    crate::host::copy_mapped(title.as_mut_ptr(), data as *const u8, title.len(), false);
+                    // SAFETY: both allocations hold their footprints.
+                    unsafe { src.footprint.widen(format, title.as_ptr(), staging as *mut u8) };
+                });
+            }
+            from.footprint = wide;
+            (buffer, 0)
+        } else if crate::regions::owned(data as usize, bytes as usize) {
             let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
                 return;
             };
@@ -2026,14 +2058,23 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let narrow = crate::resource::narrow_format(src.resource, texture);
+    let mut copied = dst.footprint;
+    // SAFETY: the title's box is null or holds six coordinates.
+    if narrow.is_some() && let Some(&bounds) = unsafe { source_box.as_ref() } {
+        copied = copied.copied_rows(bounds).ok_or("a source box outside the destination footprint")?;
+    }
+    let (mut footprint, [mut size, row, rows, pitch]) = copied.host_rows().ok_or("an unknown format")?;
+    if let Some(format) = narrow {
+        (footprint, size) = copied.stand_in_rows(format).ok_or("an incompatible footprint")?;
+    }
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
     crate::bufobj::destination(data as usize, bytes as usize);
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     // Memory the GPU owns: straight into its host copy, on the card, where
     // the title's rows are pitched as the host's and the offset suits a
     // placed footprint; else not made (said once).
@@ -2043,7 +2084,8 @@ fn read_back(
         title.offset = 0;
         let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
         let Some(copy) = copy.filter(|c| {
-            title == footprint && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+            narrow.is_none() && title == footprint
+                && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
         }) else {
             crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
@@ -2109,7 +2151,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize], narrow);
     Ok(())
 }
 
@@ -2125,10 +2167,26 @@ pub(crate) fn copy_into_block(
     subresource: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    land: Option<(u32, usize, usize)>,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     let (Some(list), Some(copy)) = (recording_host(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let staging;
+    let target = if let Some((format, data, pitch)) = land {
+        let f = footprint.Footprint;
+        let rows = f.Height as usize * f.Depth.max(1) as usize;
+        let size = u64::from(f.RowPitch) * rows as u64;
+        let Some(readback) = crate::host::host().and_then(|host| host.read_back_buffer(crate::hostmem::Pool::ReadBack, size)) else {
+            return false;
+        };
+        let texel = crate::resource::element(format).unwrap().0 as usize;
+        list.defer_read_back(readback.clone(), data as *mut u8, [f.Width as usize * texel, rows, pitch], Some(format));
+        staging = readback;
+        &staging
+    } else {
+        buffer
     };
     copy.note_drawn();
     let texture = &copy.texture;
@@ -2162,7 +2220,7 @@ pub(crate) fn copy_into_block(
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(buffer),
+            pResource: std::mem::transmute_copy(target),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
@@ -2305,6 +2363,7 @@ extern "system" fn clear_rtv(
     });
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
+    let color = &crate::resource::clear_color_of(record.resource, *color);
     const RENDER_TARGET: u32 = 0x4;
     if clear_uint_rtv_as_uav(this, list, host, texture, &record, color, rects) {
         return;
@@ -4020,6 +4079,158 @@ mod legacy_tests {
             assert!(weak.upgrade().is_none());
         }
         list.close();
+    }
+}
+
+#[cfg(test)]
+mod stand_in_tests {
+    use super::*;
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+
+    /// A title object described by `desc` at `memory`.
+    fn title_at(memory: &mut [u8], desc: D3D12_RESOURCE_DESC) -> This {
+        let mut out = std::ptr::null();
+        let (at, desc) = (memory.as_mut_ptr() as u64, (&raw const desc).cast());
+        let null = std::ptr::null();
+        assert_eq!(crate::resource::create_at_address(null, at, desc, 0, null.cast(), &PAGEABLE_IIDS[0], &mut out), S_OK);
+        out
+    }
+
+    /// A mask shaders write, its host copy in a 32-bit stand-in. The title
+    /// fills it by a lock, copies a buffer over its right half, clears a
+    /// corner to more than its format holds, and reads it by a copy into a
+    /// buffer and by a read Map: both hold the title's texels in its rows.
+    #[test]
+    #[ignore = "requires D3DMetal on Apple silicon"]
+    fn mac_cpu_sees_narrow_texels_of_a_stand_in() {
+        use crate::copyback::buffers::{Case, item_block, item_copy, item_free, texture_buffer};
+        const OFFSET: usize = 512;
+        assert!(larp_core::host::on_macos());
+        let host = crate::host::host().expect("D3D12");
+        for (format, texel, most, width, height, flags, case) in [
+            (DXGI_FORMAT_R8_UINT, 1, 0xffu16, 320usize, 180usize, 0xc00005, Case::ReadMap),
+            (DXGI_FORMAT_R8_SINT, 1, 0x7f, 320, 180, 5, Case::ReadMap),
+            (DXGI_FORMAT_R16_UINT, 2, 0xffff, 320, 180, 5, Case::ReadMap),
+            (DXGI_FORMAT_R16_SINT, 2, 0x7fff, 320, 180, 5, Case::ReadMap),
+            (DXGI_FORMAT_R8_UINT, 1, 0xff, 2048, 128, 0x300005, Case::WaterTarget),
+        ] {
+            let pitch = (width * texel).next_multiple_of(256);
+            let bytes = |seed: usize, len| (0..len).map(|i| ((i + seed) * 37 / 8) as u8).collect::<Vec<_>>();
+            let most = most.to_le_bytes();
+            let mut own = bytes(1, pitch * height);
+            let mut from = bytes(2, OFFSET + pitch * height);
+            let mut to = vec![0xee; from.len()];
+            let mut partial = vec![0xee; from.len()];
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: from.len() as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mask = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width as u64,
+                Height: height as u32,
+                Format: format,
+                Flags: D3D12_RESOURCE_FLAGS(flags),
+                ..buffer
+            };
+            let (mask, source, target, region) = (
+                title_at(&mut own, mask), title_at(&mut from, buffer),
+                title_at(&mut to, buffer), title_at(&mut partial, buffer),
+            );
+            let mapped = texture_buffer(mask as usize, case).unwrap();
+            let item = item_block(mask as usize, 0, 0, pitch as u32, (pitch * height) as u32).unwrap();
+            const WRITE_LOCK: u8 = 2;
+            crate::texevents::unlocking(Some(WRITE_LOCK));
+            crate::texevents::object_unmapped(mask);
+            crate::texevents::unlocking(None);
+
+            let rows = |buffer| CopyLocation {
+                resource: buffer,
+                kind: COPY_FOOTPRINT,
+                // SAFETY: the same layout.
+                footprint: unsafe {
+                    std::mem::transmute::<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, _>(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: OFFSET as u64,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: width as u32,
+                            Height: height as u32,
+                            Depth: 1,
+                            RowPitch: pitch as u32,
+                        },
+                    })
+                },
+            };
+            // SAFETY: subresource 0.
+            let texels = CopyLocation { resource: mask, kind: 0, footprint: unsafe { std::mem::zeroed() } };
+            let mut slot = [0u64; 14];
+            let view = slot.as_mut_ptr() as u64;
+            crate::descriptor::create_rtv(std::ptr::null(), mask, &[format.0 as u32, 4, 0, 0, 0, 0], view);
+            const COMMON: u32 = 0;
+            const RENDER_TARGET: u32 = 0x4;
+            let mut list = boxed(0, std::ptr::null(), Made::Title);
+            let this: This = (&raw mut *list).cast_const().cast();
+            let turn = |before: u32, after: u32| {
+                let all = u64::from(u32::MAX) | u64::from(before) << 32;
+                barrier(this, 1, &Barrier { kind: 0, flags: 0, first: mask, second: all, last: after.into() });
+            };
+            let half = [width as u32 / 2, 0, 0, width as u32, height as u32, 1];
+            copy_texture_region(this, &texels, half[0], 0, 0, &rows(source), &half);
+            turn(COMMON, RENDER_TARGET);
+            clear_rtv(this, view, &[1e6; 4], 1, &Rect { left: 0, top: 0, right: 32, bottom: 16 });
+            turn(RENDER_TARGET, COMMON);
+            copy_texture_region(this, &rows(target), 0, 0, 0, &texels, std::ptr::null());
+            let clipped = [5, 6, 0, 42, 16, 1];
+            copy_texture_region(this, &rows(region), 0, 0, 0, &texels, &clipped);
+            assert!(item_copy(this as usize, item));
+            assert_eq!(close(this), S_OK);
+            let closed = host_list(this).unwrap();
+            host.execute(&[&*closed]);
+
+            // SAFETY: the texture's rows, mapped until it is released.
+            let mapped = unsafe { std::slice::from_raw_parts(mapped as *const u8, pitch * height) };
+            // SAFETY: the item has the same row layout and is still live.
+            let item_rows = unsafe { std::slice::from_raw_parts(item as *const u8, pitch * height) };
+            for (seen, way) in [(&to[OFFSET..], "a copy"), (mapped, "a read Map"), (item_rows, "an item")] {
+                for i in 0..width * height {
+                    let (x, y) = (i % width, i / width);
+                    let at = y * pitch + x * texel..y * pitch + (x + 1) * texel;
+                    let expected = match x {
+                        ..32 if y < 16 => &most[..texel],
+                        _ if x < width / 2 => &own[at.clone()],
+                        _ => &from[OFFSET..][at.clone()],
+                    };
+                    assert_eq!(&seen[at], expected, "{format:?} at {x}, {y} by {way}");
+                }
+            }
+            // Nothing between the title's rows or ahead of them.
+            assert!(to[..OFFSET].iter().all(|&b| b == 0xee));
+            assert!(to[OFFSET..].chunks(pitch).all(|row| row[width * texel..].iter().all(|&b| b == 0xee)));
+            assert!(partial[..OFFSET].iter().all(|&b| b == 0xee));
+            for (y, row) in partial[OFFSET..].chunks_exact(pitch).enumerate() {
+                let bytes = 37 * texel;
+                if y < 10 {
+                    let at = OFFSET + (y + 6) * pitch + 5 * texel;
+                    assert_eq!(&row[..bytes], &to[at..at + bytes]);
+                    assert!(row[bytes..].iter().all(|&b| b == 0xee));
+                } else {
+                    assert!(row.iter().all(|&b| b == 0xee));
+                }
+            }
+            assert!(item_free(item));
+            drop((closed, list));
+            for title in [mask, source, target, region] {
+                // SAFETY: a live object of ours; slot 2 is its Release.
+                let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*title).table().add(2)) };
+                assert_eq!(release(title), 0);
+            }
+        }
     }
 }
 

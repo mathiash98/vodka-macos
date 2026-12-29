@@ -5062,6 +5062,18 @@ fn feed_made(
                 }
                 continue;
             }
+            // (Of a 32-bit stand-in: the title's texels, widened in place.)
+            if let Some(format) = crate::resource::narrow_format(resource, &host.texture) {
+                for p in &f.parts {
+                    let d = p.footprint.Footprint;
+                    let (pitch, size) = (d.RowPitch as usize, [d.Width, p.rows * d.Depth].map(|n| n as usize));
+                    // SAFETY: the upload memory holds every part's footprint.
+                    unsafe {
+                        let at = data.add(p.footprint.Offset as usize);
+                        crate::resource::widen(format, (at, pitch), (at, pitch), size);
+                    }
+                }
+            }
             let copies = f
                 .parts
                 .iter()

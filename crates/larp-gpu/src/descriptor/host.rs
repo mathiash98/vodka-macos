@@ -4889,7 +4889,13 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+fn fits(
+    resource: crate::object::This,
+    d: &D3D12_RESOURCE_DESC,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    casts: &[u32],
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
@@ -4928,7 +4934,7 @@ fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
-    if view != own && crate::resource::target_format(view) == own {
+    if crate::resource::stand_in_shows(resource, own, view) {
         if let Some(format) = format {
             *format = d.Format;
         }
@@ -5204,7 +5210,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                if !fits(resource, &shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return Ok(None);
                 }
                 if let Some(d) = &desc
@@ -5277,7 +5283,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             };
             // SAFETY: the selected texture or its twin is live.
             let shape = unsafe { texture.GetDesc() };
-            if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            if !fits(resource, &shape, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return Ok(None);
             }
             if let Some(d) = &desc
@@ -5545,7 +5551,7 @@ fn event_srv(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER
     let mut desc = srv_desc(words);
     // SAFETY: the hosted texture stays live through descriptor construction.
     let shape = unsafe { texture.GetDesc() };
-    (fits(&shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(&shape, &view_words(&desc), 4, false))
+    (fits(std::ptr::null(), &shape, Some(&mut desc.Format), false, &[]) && in_texture_desc(&shape, &view_words(&desc), 4, false))
         .then_some(desc)
 }
 
@@ -6837,7 +6843,7 @@ mod tests {
             ..Default::default()
         };
         let mut format = shape.Format;
-        assert!(fits(&shape, Some(&mut format), false, &[]));
+        assert!(fits(std::ptr::null(), &shape, Some(&mut format), false, &[]));
         let mut srv = [0; 10];
         srv[1] = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
         srv[4..8].copy_from_slice(&[2, 2, 1, 2]);
@@ -6856,7 +6862,7 @@ mod tests {
         uav[2] = 4;
         assert!(!in_texture_desc(&shape, &uav, 2, true));
         shape.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-        assert!(!fits(&shape, Some(&mut format), false, &[]));
+        assert!(!fits(std::ptr::null(), &shape, Some(&mut format), false, &[]));
     }
 
     #[test]
