@@ -4044,12 +4044,19 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some(now) = crate::watch::writes_guarded_marked_into(
-                from,
-                to,
-                skip.then_some(&mut *marks),
-                &mut written,
-            ) {
+            // Never place PAGE_READONLY guards inside the streaming arena
+            // (unwatched under LARP_STREAM_WATCH=0): DirectStorage / ReadFile
+            // writes into arena pages would fail with ERROR_NOACCESS on a
+            // read-only guard. Placed chunks already take the `finals` fast
+            // path above; rare unplaced buffers fall through to `NOT_WATCHED`.
+            if !crate::pager::in_arena(from, to.saturating_sub(from))
+                && let Some(now) = crate::watch::writes_guarded_marked_into(
+                    from,
+                    to,
+                    skip.then_some(&mut *marks),
+                    &mut written,
+                )
+            {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {

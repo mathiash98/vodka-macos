@@ -1106,6 +1106,17 @@ fn pager_globals() -> &'static PagerGlobals {
 /// the range of the pieces' addresses (`larp_gpu::pieces`), of the
 /// same size: reserved, never backed. 0 if the windows are set already, or
 /// the arena cannot be reserved (said).
+fn stream_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_STREAM_WATCH").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        // On macOS/Wine, MEM_WRITE_WATCH is emulated via 4 KiB SIGSEGV faults.
+        // Omit it on the streaming arena by default (inspired by larp-macos patch 0105).
+        _ => !larp_core::host::on_macos(),
+    })
+}
+
 extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let g = pager_globals();
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
@@ -1117,15 +1128,26 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
     const MEM_RESERVE: u32 = 0x2000;
     const PAGE_READWRITE: u32 = 4;
-    let arena =
-        larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+    let watch = stream_watch();
+    let alloc = |sz| {
+        if watch {
+            larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), sz, MEM_RESERVE, 0x21, PAGE_READWRITE)
+        } else {
+            larp_hle::modules::xmem::virtual_alloc_unwatched(std::ptr::null_mut(), sz, MEM_RESERVE, 0x21, PAGE_READWRITE)
+        }
+    };
+    let arena = alloc(size);
     if arena.is_null() {
         larp_hle::pager::not_reserved(size);
         return 0;
     }
+    if !watch {
+        tracing::info!(
+            "streamed memory: reserved without write watch (LARP_STREAM_WATCH=1 to enable)"
+        );
+    }
     larp_hle::pager::open(arena as usize, size);
-    let pieces =
-        larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+    let pieces = alloc(size);
     if pieces.is_null() {
         larp_hle::pieces::not_reserved(size);
     } else {

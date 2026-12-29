@@ -634,6 +634,10 @@ def main(argv=None):
                 "LARP_SHARPER_TEXTURES", "LARP_SUN_SHADOW_DISTANCE", "LARP_SUN_SHADOW_SHARPNESS",
                 "LARP_HIT_RECORD_ENDS", "LARP_SHADER_REPLACE", "LARP_TEQUILA_SHADERS", "LARP_FIDELITY_SHADERS",
                 "LARP_ANTI_LAG", "LARP_INPUT_FRESH",
+                "LARP_METALFX_FG_REPAIR", "LARP_DSTORAGE_STAGING_MB", "LARP_STREAM_WATCH",
+                "LARP_WATCH_HOT", "LARP_HOT_WINDOW_MS", "LARP_GUARD_HOT",
+                "LARP_TITLE_PRIORITY", "LARP_FRAME_PACING", "LARP_ASYNC_COMPUTE",
+                "LARP_SWAPCHAIN_BUFFERS", "LARP_OWNED",
             ):
                 env[key] = value
         if not args.benchmark:

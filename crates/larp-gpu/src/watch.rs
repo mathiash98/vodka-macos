@@ -773,9 +773,216 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     ask_run(b, covered);
 }
 
+/// Opt-in hot write-watch tracking (`LARP_WATCH_HOT=1`, inspired by larp-macos
+/// patch 0036): 64 KiB pages found dirty 3 times within `LARP_HOT_WINDOW_MS`
+/// (default 1000 ms) skip `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for 10 s so
+/// Wine stops calling `mprotect(PROT_READ)` and faulting every frame on dynamic
+/// buffers. Re-probed after 10 s so buffers that become idle cool back down.
+mod hot_watch {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    const SHARDS: usize = super::WW_SHARDS;
+    const STRIPE_SHIFT: usize = super::JOURNAL_PAGE_STRIPE_SHIFT;
+    const COOL_REPROBE_MS: u64 = 10_000;
+
+    struct PageState {
+        hits: u8,
+        window_start_ms: u64,
+        hot_until_ms: u64,
+    }
+
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static CONFIG: OnceLock<Option<u64>> = OnceLock::new();
+    static SHARDS_MAP: [Mutex<Option<HashMap<usize, PageState>>>; SHARDS] =
+        [const { Mutex::new(None) }; SHARDS];
+
+    pub(super) fn window_ms() -> Option<u64> {
+        *CONFIG.get_or_init(|| {
+            let on = std::env::var("LARP_WATCH_HOT")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            if !on {
+                return None;
+            }
+            let win = std::env::var("LARP_HOT_WINDOW_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(1000, |ms| ms.clamp(20, 10_000));
+            tracing::info!(
+                window_ms = win,
+                reprobe_ms = COOL_REPROBE_MS,
+                "write watch: hot pages stay writable without per-frame reset (LARP_WATCH_HOT=1)"
+            );
+            Some(win)
+        })
+    }
+
+    #[inline]
+    pub(super) fn now_ms() -> u64 {
+        ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    fn shard_idx(page: usize) -> usize {
+        (page >> STRIPE_SHIFT) & (SHARDS - 1)
+    }
+
+    /// Splits `[first, last)` into cold sub-ranges (to pass to `GetWriteWatch`)
+    /// and currently hot pages (to report dirty without resetting).
+    pub(super) fn split_range(first: usize, last: usize, now: u64) -> (Vec<(usize, usize)>, Vec<usize>) {
+        let mut hot = Vec::new();
+        let s0 = first >> STRIPE_SHIFT;
+        let s1 = (last - 1) >> STRIPE_SHIFT;
+        for stripe in s0..=s1 {
+            let lo = first.max(stripe << STRIPE_SHIFT);
+            let hi = last.min((stripe + 1) << STRIPE_SHIFT);
+            let guard = SHARDS_MAP[stripe & (SHARDS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = guard.as_ref() else { continue };
+            if map.is_empty() {
+                continue;
+            }
+            for page in lo..hi {
+                if let Some(st) = map.get(&page)
+                    && st.hot_until_ms > now
+                {
+                    hot.push(page);
+                }
+            }
+        }
+        if hot.is_empty() {
+            return (vec![(first, last)], hot);
+        }
+        let mut cold = Vec::new();
+        let mut cur = first;
+        for &hp in &hot {
+            if cur < hp {
+                cold.push((cur, hp));
+            }
+            cur = hp + 1;
+        }
+        if cur < last {
+            cold.push((cur, last));
+        }
+        (cold, hot)
+    }
+
+    /// Notes cold pages that came back dirty from `GetWriteWatch`, promoting any
+    /// page hit 3 times within `window_ms` to hot for `COOL_REPROBE_MS`.
+    pub(super) fn note_dirty(pages: &[(usize, u16)], now: u64, window: u64) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < pages.len() {
+            let idx = shard_idx(pages[i].0);
+            let mut j = i + 1;
+            while j < pages.len() && shard_idx(pages[j].0) == idx {
+                j += 1;
+            }
+            let mut guard = SHARDS_MAP[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(HashMap::new);
+            for &(page, _) in &pages[i..j] {
+                let entry = map.entry(page).or_insert(PageState {
+                    hits: 0,
+                    window_start_ms: now,
+                    hot_until_ms: 0,
+                });
+                if entry.hot_until_ms > 0 && now.saturating_sub(entry.hot_until_ms) <= window {
+                    // Re-probe confirmed still hot: extend another cooldown window.
+                    entry.hot_until_ms = now + COOL_REPROBE_MS;
+                    entry.hits = 0;
+                    entry.window_start_ms = now;
+                } else if now.saturating_sub(entry.window_start_ms) <= window {
+                    entry.hits = entry.hits.saturating_add(1);
+                    if entry.hits >= 3 {
+                        entry.hot_until_ms = now + COOL_REPROBE_MS;
+                        entry.hits = 0;
+                        entry.window_start_ms = now;
+                    }
+                } else {
+                    entry.hits = 1;
+                    entry.window_start_ms = now;
+                    entry.hot_until_ms = 0;
+                }
+            }
+            i = j;
+        }
+    }
+
+    pub(super) fn clear_range(at: usize, len: usize) {
+        if len == 0 || CONFIG.get().copied().flatten().is_none() {
+            return;
+        }
+        let first = at / super::PAGE;
+        let last = at.saturating_add(len).div_ceil(super::PAGE);
+        if first >= last {
+            return;
+        }
+        let s0 = first >> STRIPE_SHIFT;
+        let s1 = (last - 1) >> STRIPE_SHIFT;
+        for stripe in s0..=s1 {
+            let lo = first.max(stripe << STRIPE_SHIFT);
+            let hi = last.min((stripe + 1) << STRIPE_SHIFT);
+            let mut guard = SHARDS_MAP[stripe & (SHARDS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut() {
+                if hi - lo <= map.len() {
+                    for p in lo..hi {
+                        map.remove(&p);
+                    }
+                } else {
+                    map.retain(|&p, _| p < lo || p >= hi);
+                }
+            }
+        }
+    }
+}
+
 /// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
 /// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
 fn query_write_watch_locked(
+    first: usize,
+    last: usize,
+    site: u8,
+) -> Option<Vec<(usize, u16)>> {
+    if first >= last {
+        return Some(Vec::new());
+    }
+    if let Some(window) = hot_watch::window_ms() {
+        let now = hot_watch::now_ms();
+        let (cold_ranges, hot_pages) = hot_watch::split_range(first, last, now);
+        let mut cold_dirty: Vec<(usize, u16)> = Vec::new();
+        for (c_first, c_last) in cold_ranges {
+            let sub = query_write_watch_raw(c_first, c_last, site)?;
+            cold_dirty.extend(sub);
+        }
+        hot_watch::note_dirty(&cold_dirty, now, window);
+        if hot_pages.is_empty() {
+            return Some(cold_dirty);
+        }
+        // Merge sorted `cold_dirty` and sorted `hot_pages` in ascending page order.
+        let mut merged = Vec::with_capacity(cold_dirty.len() + hot_pages.len());
+        let (mut ci, mut hi) = (0, 0);
+        while ci < cold_dirty.len() && hi < hot_pages.len() {
+            if cold_dirty[ci].0 < hot_pages[hi] {
+                merged.push(cold_dirty[ci]);
+                ci += 1;
+            } else {
+                merged.push((hot_pages[hi], u16::MAX));
+                hi += 1;
+            }
+        }
+        merged.extend_from_slice(&cold_dirty[ci..]);
+        for &hp in &hot_pages[hi..] {
+            merged.push((hp, u16::MAX));
+        }
+        return Some(merged);
+    }
+    query_write_watch_raw(first, last, site)
+}
+
+fn query_write_watch_raw(
     first: usize,
     last: usize,
     site: u8,
@@ -3275,6 +3482,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
+    hot_watch::clear_range(at, len);
     unguarded(at, len);
 }
 

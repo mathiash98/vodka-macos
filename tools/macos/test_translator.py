@@ -186,6 +186,10 @@ class Comparison(unittest.TestCase):
                 LARP_DEPTH16_BIAS="1", LARP_CONSERVATIVE_GRID="hybrid", LARP_WIRE_FIX="1",
                 LARP_FULL_SUN_SHADOWS="1", LARP_SHARPER_TEXTURES="1",
                 LARP_ANTI_LAG="1", LARP_INPUT_FRESH="1",
+                LARP_METALFX_FG_REPAIR="1", LARP_DSTORAGE_STAGING_MB="256", LARP_STREAM_WATCH="0",
+                LARP_WATCH_HOT="1", LARP_HOT_WINDOW_MS="1000", LARP_GUARD_HOT="200",
+                LARP_TITLE_PRIORITY="flat", LARP_FRAME_PACING="0", LARP_ASYNC_COMPUTE="0",
+                LARP_SWAPCHAIN_BUFFERS="3", LARP_OWNED="TEST_ENTITLEMENT",
                 LARP_ANISOTROPY="16", LARP_PHOTO_DIR="/Volumes/Example/My Photos", LARP_RAIN_FIX="1",
             )
             with patch.dict(os.environ, overrides):

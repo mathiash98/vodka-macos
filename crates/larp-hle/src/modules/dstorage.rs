@@ -242,7 +242,14 @@ extern "system" fn create_queue(
 
 /// Adapted from VGLALALA/vodka-rdna#80 (@ddxsuperman) and
 /// VictoryX-dev/Revive#107. Keep the console budget for low or unknown RAM.
+/// `LARP_DSTORAGE_STAGING_MB` overrides the floor in MiB (up to 4096 MiB).
 fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    if let Some(mb) = std::env::var("LARP_DSTORAGE_STAGING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return mb.min(4096) << 20;
+    }
     match ram_gib {
         Some(20..) => 96 << 20,
         Some(14..) => 64 << 20,
@@ -253,7 +260,15 @@ fn staging_floor(ram_gib: Option<u64>) -> u64 {
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = u64::from(size).max(staging_floor(total_ram_gib()));
-    tracing::debug!(size, effective, "dstorage: staging buffer size");
+    if effective > u64::from(size) {
+        tracing::info!(
+            requested_mb = size >> 20,
+            effective_mb = effective >> 20,
+            "dstorage: raised staging buffer cap (LARP_DSTORAGE_STAGING_MB)"
+        );
+    } else {
+        tracing::debug!(size, effective, "dstorage: staging buffer size");
+    }
     if let Some(scheduler) = scheduler() {
         scheduler.set_staging(effective);
     }
