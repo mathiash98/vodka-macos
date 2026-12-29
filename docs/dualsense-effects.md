@@ -388,3 +388,13 @@ verified over Bluetooth in earlier sessions.
   phase sequence, crash sweep bounds, step pulse shape and footstep boost.
   `cargo check --locked -p larp-hle --tests --target x86_64-pc-windows-gnu`
   passes.
+
+## Controller speaker
+
+`LARP_PADSPEAKER=1` plays the police scanner, GPS and phone calls on the
+DualSense's speaker, as the PS5 version does. It is off by default until it
+has been tried in the game with a controller. The pad must be on a USB cable, or on
+Bluetooth with [dualsense-mac-bluetooth](https://github.com/TxCsOffc/dualsense-mac-bluetooth)
+on a Mac. The sounds stay on the main mix too. Add `LARP_PADSPEAKER_MOVE=1`
+to take them off it while the pad plays them. By @TxCsOffc in
+[#15](https://github.com/mathiash98/vodka-macos/pull/15).

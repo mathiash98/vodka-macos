@@ -192,6 +192,7 @@ class Comparison(unittest.TestCase):
                 LARP_SWAPCHAIN_BUFFERS="3", LARP_OWNED="TEST_ENTITLEMENT",
                 LARP_SUBRENDER_LPT="dynamic", LARP_HOST_QUERIES="1",
                 LARP_ANISOTROPY="16", LARP_PHOTO_DIR="/Volumes/Example/My Photos", LARP_RAIN_FIX="1",
+                LARP_PADSPEAKER="0", LARP_PADSPEAKER_MOVE="1",
             )
             with patch.dict(os.environ, overrides):
                 t.main(["rosetta", "--thread-qos", "--run", "test"])
