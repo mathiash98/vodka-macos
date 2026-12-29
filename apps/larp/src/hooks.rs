@@ -1098,14 +1098,7 @@ fn pager_globals() -> &'static PagerGlobals {
     PAGER_GLOBALS.get().expect("set before the replacements are placed")
 }
 
-/// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
-/// layer's allocator, of the window's size (the prereserved window's, which
-/// overrides the argument as in the title's code), in the title's window's
-/// address range (XMem flags 0x21: from 4 GiB to 2^40), published as both
-/// windows; no pool, no pool view, no queue. Beside it, by the same call,
-/// the range of the pieces' addresses (`larp_gpu::pieces`), of the
-/// same size: reserved, never backed. 0 if the windows are set already, or
-/// the arena cannot be reserved (said).
+/// Whether the streaming arena keeps a write watch (`LARP_STREAM_WATCH`).
 fn stream_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_STREAM_WATCH").ok().as_deref().map(str::trim) {
@@ -1117,6 +1110,14 @@ fn stream_watch() -> bool {
     })
 }
 
+/// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
+/// layer's allocator, of the window's size (the prereserved window's, which
+/// overrides the argument as in the title's code), in the title's window's
+/// address range (XMem flags 0x21: from 4 GiB to 2^40), published as both
+/// windows; no pool, no pool view, no queue. Beside it, by the same call,
+/// the range of the pieces' addresses (`larp_gpu::pieces`), of the
+/// same size: reserved, never backed. 0 if the windows are set already, or
+/// the arena cannot be reserved (said).
 extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let g = pager_globals();
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
