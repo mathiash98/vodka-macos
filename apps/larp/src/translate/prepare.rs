@@ -149,19 +149,45 @@ fn adapter_identity(luid: u64) -> Option<AdapterIdentity> {
     })
 }
 
+/// What the driver's own cache of these pipelines depends on.
+enum Driver {
+    Adapter(AdapterIdentity),
+    /// Wine has no D3DKMT driver version, so name D3DMetal and macOS instead.
+    Mac(String),
+}
+
+impl Driver {
+    fn now(luid: u64) -> Option<Self> {
+        if larp_core::host::on_macos() {
+            // Metal 3 and Metal 4 keep separate pipelines.
+            let metal = std::env::var("D3DM_MTL4").unwrap_or_default();
+            return Some(Self::Mac(format!("{} {metal}", larp_gpu::pipeline::d3dmetal())));
+        }
+        adapter_identity(luid).map(Self::Adapter)
+    }
+}
+
 // The LUID selects the device for this boot only. Persist PCI location to
 // distinguish identical cards. Bump the version for pipeline layout changes.
-fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, aniso16: bool, stub_ps: &[u8]) -> blake3::Hash {
+fn warm_bucket(driver: &Driver, console: &str, wave32: bool, aniso16: bool, stub_ps: &[u8]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     // v2: the static samplers filter at 16x or at the title's own level.
     hash.update(b"offline-pipelines-v2");
-    for part in [id.vendor, id.device, id.sub_vendor, id.subsystem, id.revision]
-        .into_iter()
-        .chain(id.pci)
-    {
-        hash.update(&part.to_le_bytes());
+    match driver {
+        Driver::Adapter(id) => {
+            for part in [id.vendor, id.device, id.sub_vendor, id.subsystem, id.revision]
+                .into_iter()
+                .chain(id.pci)
+            {
+                hash.update(&part.to_le_bytes());
+            }
+            hash.update(&id.umd.to_le_bytes());
+        }
+        Driver::Mac(name) => {
+            hash.update(b"mac");
+            hash.update(blake3::hash(name.as_bytes()).as_bytes());
+        }
     }
-    hash.update(&id.umd.to_le_bytes());
     hash.update(blake3::hash(stub_ps).as_bytes());
     hash.update(&[u8::from(wave32), u8::from(aniso16)]);
     hash.update(console.as_bytes());
@@ -221,6 +247,13 @@ impl WarmedPipelines {
             driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
             observed: Mutex::default(),
         }
+    }
+
+    /// Reuse the record without timing the driver first. Metal's cache can drop
+    /// these stand-in pipelines for the title's own, which the loading screen
+    /// builds anyway. Checking them again would then push those out in turn.
+    fn trust_record(&mut self) {
+        self.driver = Mutex::new(DriverCache::Warm);
     }
 
     // Always let recovery veto the exact container/stage/output before reuse.
@@ -711,9 +744,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         .map(|luid| super::journal::Journal::offline(&cache_dir, crate::BUILD_ID, luid, &crash_log))
         .transpose()?;
     let warmed = adapter.zip(device.as_ref()).and_then(|(luid, (_, stub_ps))| {
-        let identity = adapter_identity(luid)?;
+        let driver = Driver::now(luid)?;
         let bucket = warm_bucket(
-            identity,
+            &driver,
             larp_gpu::console::current().name(),
             emit::host_uses_wave32(),
             larp_gpu::sampler_options().1,
@@ -721,7 +754,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         );
         let force = std::env::var("LARP_PREPARE_FORCE_PIPELINES").ok();
         let proof = evidence.is_some() || std::env::var_os("LARP_EVIDENCE_TELEMETRY").is_some();
-        Some(WarmedPipelines::open(&cache_dir, bucket, force.as_deref(), proof))
+        let mut warmed = WarmedPipelines::open(&cache_dir, bucket, force.as_deref(), proof);
+        if matches!(driver, Driver::Mac(_)) {
+            warmed.trust_record();
+        }
+        Some(warmed)
     });
     let mesh_support = device
         .as_ref()
@@ -979,7 +1016,7 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("offline-warm-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        (dir, warm_bucket(GPU, "X", true, true, b"stub"))
+        (dir, warm_bucket(&Driver::Adapter(GPU), "X", true, true, b"stub"))
     }
 
     fn attempt(cache: &WarmedPipelines, id: u8, success: bool, millis: u64) -> PipelineCheck {
@@ -1001,7 +1038,7 @@ mod tests {
     fn bucket_survives_reboot_but_tracks_pci_driver_settings_and_stub() {
         // The boot-specific handle is only used to look up the stable identity.
         let resolve = |_luid: u64| GPU;
-        let key = |gpu| warm_bucket(gpu, "X", true, true, b"stub");
+        let key = |gpu| warm_bucket(&Driver::Adapter(gpu), "X", true, true, b"stub");
         let bucket = key(resolve(1));
         assert_eq!(bucket, key(resolve(99)));
         for other in [
@@ -1017,15 +1054,40 @@ mod tests {
         ] {
             assert_ne!(bucket, key(other));
         }
-        assert_ne!(bucket, warm_bucket(GPU, "S", true, true, b"stub"));
-        assert_ne!(bucket, warm_bucket(GPU, "X", false, true, b"stub"));
-        assert_ne!(bucket, warm_bucket(GPU, "X", true, true, b"stuB"));
+        assert_ne!(bucket, warm_bucket(&Driver::Adapter(GPU), "S", true, true, b"stub"));
+        assert_ne!(bucket, warm_bucket(&Driver::Adapter(GPU), "X", false, true, b"stub"));
+        assert_ne!(bucket, warm_bucket(&Driver::Adapter(GPU), "X", true, true, b"stuB"));
+    }
+
+    #[test]
+    fn a_mac_reuses_its_record_without_the_driver_until_the_driver_changes() {
+        let key = |name: &str| warm_bucket(&Driver::Mac(name.into()), "X", true, true, b"stub");
+        let (dir, adapter) = warm_fixture();
+        let bucket = key("macOS 27.2");
+        assert!(bucket != adapter && bucket != key("macOS 27.3"));
+        seeded(&dir, bucket);
+        let open = |bucket| {
+            let mut cache = WarmedPipelines::open(&dir, bucket, None, false);
+            cache.trust_record();
+            cache
+        };
+        let cache = open(bucket);
+        for id in 0..12 {
+            let hit = WarmedPipelines::check(Some(&cache), HwStage::Cs, &[id], || panic!("driver called"));
+            assert_eq!(hit, PipelineCheck::Reused);
+        }
+        // A new shader is still made, and everything stays in the record.
+        assert_eq!(attempt(&cache, 12, true, 100), PipelineCheck::Attempted(true));
+        cache.save();
+        assert_eq!(open(bucket).prior.len(), 13);
+        assert_eq!(attempt(&open(key("macOS 27.3")), 0, true, 1), PipelineCheck::Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_change_of_anisotropic_filtering_checks_the_pipelines_again() {
         let (dir, on) = warm_fixture();
-        let off = warm_bucket(GPU, "X", true, false, b"stub");
+        let off = warm_bucket(&Driver::Adapter(GPU), "X", true, false, b"stub");
         assert_ne!(on, off);
         let warm = |bucket| {
             let cache = WarmedPipelines::open(&dir, bucket, None, false);

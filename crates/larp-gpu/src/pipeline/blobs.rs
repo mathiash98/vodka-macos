@@ -98,6 +98,15 @@ fn d3dmetal_folder(host: &str, version: &str, setting: impl Fn(&str) -> Option<S
     format!("blobs-d3dmetal-{}", &key.finalize().to_hex()[..16])
 }
 
+/// This Mac's D3DMetal, macOS and driver settings, as [`d3dmetal_folder`] names them.
+pub fn d3dmetal() -> String {
+    d3dmetal_folder(
+        &larp_core::host::describe(),
+        &std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default(),
+        |name| std::env::var(name).ok(),
+    )
+}
+
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
@@ -113,11 +122,7 @@ fn entries() -> Option<&'static Path> {
                 } else if larp_core::host::on_macos() {
                     // D3DMetal has no vkd3d-proton blob header. Partition
                     // even custom cache roots by runtime and driver version.
-                    dir.join(d3dmetal_folder(
-                        &larp_core::host::describe(),
-                        &std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default(),
-                        |name| std::env::var(name).ok(),
-                    ))
+                    dir.join(d3dmetal())
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
                 } else {

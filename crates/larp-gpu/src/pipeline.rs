@@ -2954,6 +2954,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) mod evidence;
+pub use blobs::d3dmetal;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
 mod depth16_bias;
