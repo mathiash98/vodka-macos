@@ -1173,9 +1173,14 @@ mod tests {
         let (dir, bucket) = warm_fixture();
         let _ = seeded(&dir, bucket);
         for (force, evidence) in [(Some("1"), false), (None, true)] {
-            let cache = WarmedPipelines::open(&dir, bucket, force, evidence);
-            for id in 0..12 {
-                assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+            for mac in [false, true] {
+                let mut cache = WarmedPipelines::open(&dir, bucket, force, evidence);
+                if mac {
+                    cache.trust_record();
+                }
+                for id in 0..12 {
+                    assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+                }
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

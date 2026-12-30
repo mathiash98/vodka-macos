@@ -28,6 +28,7 @@ KERNELS = ROOT / "target/macos/arm64ec/vodka_arm64ec.dll"
 # Install a known host independently of Cargo's output. A private renderer
 # experiment built under target/ must never replace a player's launch binary.
 EC_HOST = KERNELS.with_name("vodka.exe")
+CACHE_DIR = 65538  # _CS_DARWIN_USER_CACHE_DIR
 EC_MARKER = b"ARM64EC host executable, x64 guest hooks"
 DLL = "libcrossarchitecture.dll"
 SETTINGS = dict(D3DM_MTL4="0", D3DM_ENABLE_METALFX="1", D3DM_SUPPORT_DXR="1",
@@ -48,6 +49,12 @@ RAM_PROFILES = {
     "24": dict(card_mib=12288, stream_mib=3072, kept_mips_mib=192),
     "full": {},
 }
+
+
+def driver_cache_missing(root=None):
+    """Whether macOS has cleared the pipelines D3DMetal and Metal keep for vodka.exe."""
+    cache = Path(root or os.confstr(CACHE_DIR))/"d3dm/vodka.exe/shaders.cache"
+    return not all(any(cache.glob(f"*/{name}")) for name in ("stage_cache.bin", "functions.data"))
 
 
 def series_s_memory(profile):
@@ -721,10 +728,13 @@ def main(argv=None):
             print("Prewarming shaders and pipelines before launch. This can take a long time.", flush=True)
             # The prewarm subcommand includes this prefix's captured shader containers.
             # Run it with the same executable, device, settings and cache as play.
+            warm = env.copy()
+            if driver_cache_missing():
+                warm["LARP_PREPARE_FORCE_PIPELINES"] = "1"
             with prewarm_progress.display() as stdout:
                 subprocess.run(["sh", "tools/macos/vodka.sh", "prewarm", str(game.parent),
                                 "--console", "series-x" if args.series_x else "series-s"],
-                               env=env.copy(), cwd=ROOT, stdout=stdout, check=True)
+                               env=warm, cwd=ROOT, stdout=stdout, check=True)
             env["LARP_LAZY_PIPELINES"] = "0"
             print("Shader preparation finished. Starting with full pipeline preloading.", flush=True)
         else:

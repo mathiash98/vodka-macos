@@ -547,7 +547,7 @@ class Comparison(unittest.TestCase):
                             LARP_STREAMED_DISCARD="0", LARP_EXIT_GAME="0", LARP_DS_CRASH_FLOOR="0.6",
                             LARP_RGB32_RAW="1", VODKA_KEEP_AWAKE="0", **overrides)
             probed.clear()
-            with patch.dict(os.environ, controls):
+            with patch.dict(os.environ, controls), patch.object(t, "driver_cache_missing", return_value=False):
                 t.main(args)
             for key, value in controls.items():
                 self.assertNotIn(key, probed)
@@ -566,6 +566,12 @@ class Comparison(unittest.TestCase):
             self.assertEqual(game_env["LARP_VSYNC"], "1")
             self.assertNotIn("LARP_MACOS_WARM_REQUEST", game_env)
             self.assertNotIn("LARP_MACOS_OVERLAP_PREWARM", game_env)
+            run.reset_mock()
+            with patch.object(t, "driver_cache_missing", return_value=True):
+                t.main(args)
+            warm, launch = run.call_args_list
+            self.assertEqual(warm.kwargs["env"]["LARP_PREPARE_FORCE_PIPELINES"], "1")
+            self.assertNotIn("LARP_PREPARE_FORCE_PIPELINES", launch.kwargs["env"])
             for flags, budget, size, scale in [
                 (["--low-memory"], ["--card-budget", "8192", "--stream-budget", "2048"], "1920x1080", "0.66666667"),
                 (["--no-framegen", "--output", "qhd"], [], "2560x1440", "0.5"),
@@ -681,6 +687,16 @@ class Comparison(unittest.TestCase):
                 with self.subTest(flags=flags), self.assertRaises(Reached):
                     t.main(["crossarch", "--output", "1080p", "--play", "--benchmark", "--thread-qos", "--arm64ec",
                             "--rush-hour", "--series-x", "--vsync", *flags])
+
+    def test_a_cleared_driver_cache_is_noticed(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(t.driver_cache_missing(root))
+            cache = Path(root)/"d3dm/vodka.exe/shaders.cache"
+            for file in ("MTLGPUFamily/stage_cache.bin", "1_2/functions.data"):
+                self.assertTrue(t.driver_cache_missing(root))
+                (cache/file).parent.mkdir(parents=True)
+                (cache/file).touch()
+            self.assertFalse(t.driver_cache_missing(root))
 
     def test_prewarm_requires_play(self):
         with patch("sys.stderr"), patch.object(t, "probe") as probe:
