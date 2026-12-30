@@ -36,8 +36,11 @@ CrossArch play options
       auto and WIDTHxHEIGHT render natively at the selected output size.
       Named sizes render at 720p, or natively with --series-x. --render-scale is a
       ratio of the output size and overrides either default.
-  --play [--fps uncapped|0|1..1000] [--vsync | --no-vsync] [--borderless]
+  --play [--fps uncapped|0|1..1000] [--vsync | --no-vsync] [--borderless] [--retina-display]
       Uncapped by default. Use --vsync to sync to the display independently.
+      --retina-display enables the opt-in Retina Display Toggle (native Retina resolution
+      scaling with ~0 FPS cost and smooth pacing on 60 Hz and 120 Hz Apple displays; works
+      with Redstone 2x/3x/4x, MetalFX 2x, and --no-framegen).
   --play --series-s [--ram-profile auto|16|24|full] [--draw-distance 70|80|90|100]
                                            720p to 1080p by default, hardware RT, no frame generation
   --play --4k                              Series S, 720p to 3840x2160 (16:9)
@@ -171,6 +174,7 @@ if [ "${1:-}" = --play ]; then
     mode=--play
     fps=
     borderless=
+    retina_display=
     low_memory=
     no_framegen=
     option=
@@ -280,6 +284,10 @@ if [ "${1:-}" = --play ]; then
                 borderless=--borderless
                 shift
                 continue ;;
+            --retina-display)
+                retina_display=--retina-display
+                shift
+                continue ;;
         esac
         if [ -n "$option" ]; then echo "Choose one of --4k, --qhd, --selective, --check or --probe." >&2; exit 2; fi
         option=$1
@@ -306,8 +314,8 @@ if [ "${1:-}" = --play ]; then
         echo "--low-memory requires Series S play. --no-framegen requires --play without a frame generator." >&2
         exit 2
     fi
-    if [ -n "$fps$borderless$sized$scale$vsync" ] && [ "$mode" != --play ]; then
-        echo "Omit --fps, --borderless, --output, --render-scale and VSync options for a check or probe." >&2
+    if [ -n "$fps$borderless$retina_display$sized$scale$vsync" ] && [ "$mode" != --play ]; then
+        echo "Omit --fps, --borderless, --retina-display, --output, --render-scale and VSync options for a check or probe." >&2
         exit 2
     fi
     if [ -n "$sized" ] && { [ -n "$wide" ] || [ "$output" != 1080p ]; }; then
@@ -380,6 +388,7 @@ if [ "${1:-}" = --play ]; then
         if [ -n "$no_framegen" ]; then set -- "$@" --no-framegen; fi
         if [ -n "$fps" ]; then set -- "$@" --fps "$fps"; fi
         if [ -n "$borderless" ]; then set -- "$@" --borderless; fi
+        if [ -n "$retina_display" ]; then set -- "$@" --retina-display; fi
         history="${LARP_MACOS_HOME:-$HOME/.cache/vodka-macos}/cache/d3dmetal-4.0b3/pipelines"
         case "$output" in
             4k|qhd)

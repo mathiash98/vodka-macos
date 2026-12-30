@@ -1,0 +1,1902 @@
+diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
+index 9645e15..abe1ea5 100644
+--- a/hook/anr_metalfx.mm
++++ b/hook/anr_metalfx.mm
+@@ -13,6 +13,7 @@
+ #include "../src/anr/anr_live.h"
+ #include "../src/redstone/redstone_live.h"
+ #include "../src/common/fsr4_fg_settings.h"
++#include "fsr4_pro_display.h"
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -670,7 +671,7 @@ static void hookedQueue4SignalDrawable(id self, SEL sel, id drawable) {
+             auto it = g_origQueue4SignalDrawable.find(c);
+             if (it != g_origQueue4SignalDrawable.end()) orig = it->second;
+         }
+-        if (!g_inExtraPresent && is3xMode(selectedMode.load(std::memory_order_relaxed)) && drawable) {
++        if (!g_inExtraPresent && (is3xMode(selectedMode.load(std::memory_order_relaxed)) || fsr4_pro::enabled()) && drawable) {
+             id<MTL4CommandQueue> q4 = self;
+             g_drawableQueue4[(uintptr_t)(__bridge void *)drawable] = q4;
+             if (q4.device) {
+@@ -835,6 +836,8 @@ static bool copyDrawableMetal4ForAne(id<MTLDevice> device, id<MTL4CommandQueue>
+     return true;
+ }
+ 
++static std::map<uintptr_t, fsr4_pro::M3Pending> g_m3ProPending;
++
+ } // namespace
+ 
+ extern "C" int fsr4_pro_ane_enabled(void) {
+@@ -845,6 +848,20 @@ static bool copyDrawableMetal4ForAne(id<MTLDevice> device, id<MTL4CommandQueue>
+                                     unsigned long fmt, void **outState, int *outSlotIdx,
+                                     void **outDstTex, void **outEvent, uint64_t *outSigVal) {
+     if (!device || !gameLayer || !outState || !outSlotIdx || !outDstTex || !outEvent || !outSigVal) return 0;
++    if (fsr4_pro::enabled()) {
++        fsr4_pro::AneTarget t;
++        if (fsr4_pro::acquire_ane_target((__bridge id<MTLDevice>)device,
++                                         (__bridge CAMetalLayer *)gameLayer,
++                                         w, h, (MTLPixelFormat)fmt, &t)) {
++            *outState = t.st;
++            *outSlotIdx = t.slotIdx;
++            *outDstTex = (__bridge_retained void *)t.dstTex;
++            *outEvent = (__bridge_retained void *)t.event;
++            *outSigVal = t.signalValue;
++            return 1;
++        }
++        return 0;
++    }
+     AneDirectState *st = ane_direct_state((__bridge id<MTLDevice>)device, (__bridge CAMetalLayer *)gameLayer);
+     if (!st || !st->event || !st->displayQueue || !st->presentQueue) return 0;
+     if (dispatch_semaphore_wait(st->ringFree, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC))) return 0;
+@@ -890,6 +907,16 @@ static bool copyDrawableMetal4ForAne(id<MTLDevice> device, id<MTL4CommandQueue>
+ 
+ extern "C" void fsr4_pro_ane_commit(void *state, int slotIdx, uint64_t sigVal, int frameKind,
+                                     void (*onComplete)(void *, int), void *ctx) {
++    if (fsr4_pro::enabled()) {
++        fsr4_pro::AneTarget t;
++        t.st = static_cast<fsr4_pro::State *>(state);
++        t.slotIdx = slotIdx;
++        t.signalValue = sigVal;
++        void (^blk)(int) = nil;
++        if (onComplete) blk = ^(int ok) { onComplete(ctx, ok); };
++        fsr4_pro::commit_ane_target(t, static_cast<fsr4_pro::FrameKind>(frameKind), blk);
++        return;
++    }
+     AneDirectState *st = static_cast<AneDirectState *>(state);
+     if (!st || slotIdx < 0 || slotIdx >= (int)kAneRingSlots) return;
+     dispatch_async(st->presentQueue, ^{
+@@ -985,6 +1012,13 @@ static bool copyDrawableMetal4ForAne(id<MTLDevice> device, id<MTL4CommandQueue>
+ }
+ 
+ extern "C" void fsr4_pro_ane_abort(void *state, int slotIdx) {
++    if (fsr4_pro::enabled()) {
++        fsr4_pro::AneTarget t;
++        t.st = static_cast<fsr4_pro::State *>(state);
++        t.slotIdx = slotIdx;
++        fsr4_pro::abort_ane_target(t);
++        return;
++    }
+     ane_direct_release_slot(static_cast<AneDirectState *>(state), slotIdx);
+ }
+ 
+@@ -997,7 +1031,9 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         }
+     };
+ 
+-    if (g_inExtraPresent || !is3xMode(selectedMode.load(std::memory_order_relaxed))) {
++    const bool mode3x = is3xMode(selectedMode.load(std::memory_order_relaxed));
++    const bool proOn = fsr4_pro::enabled();
++    if (g_inExtraPresent || (!mode3x && !proOn)) {
+         callOriginal(hasDuration, duration);
+         return;
+     }
+@@ -1035,8 +1071,10 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+     double stepSec = 0.0;
+     double extraStepSec = 0.0;
+     uint64_t ticket = 0;
+-    const int event = onPresentEvent4xForMode((__bridge void *)dev, &extraRaw, &extraRaw2, &interRaw,
+-                                              &stepSec, &extraStepSec, &ticket);
++    const int event = mode3x
++        ? onPresentEvent4xForMode((__bridge void *)dev, &extraRaw, &extraRaw2, &interRaw,
++                                  &stepSec, &extraStepSec, &ticket)
++        : 0;
+     if (event == 7 && ticket) {
+         SEL layerSel = @selector(layer);
+         id gameLayer = [self respondsToSelector:layerSel]
+@@ -1055,12 +1093,18 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+             && dstRaw && evRaw) {
+             id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
+             id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
+-            const bool ok = copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
++            const bool ok = proOn
++                ? fsr4_pro::copy_drawable_mtl4(dev, q4, self, tex, dstTex, ev, sigVal)
++                : copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
+             fsr4_redstone_ane_kick(ticket, 0, ok ? 1 : 0);
+             if (ok) return;
+         } else {
+             fsr4_redstone_ane_kick(ticket, 0, 0);
+         }
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::Single, nil)) {
++            return;
++        }
+         callOriginal(hasDuration, duration);
+         return;
+     }
+@@ -1070,12 +1114,18 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         if (fsr4_redstone_ane_submit_real(ticket, &dstRaw, &evRaw, &sigVal) && dstRaw && evRaw) {
+             id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
+             id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
+-            const bool ok = copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
++            const bool ok = proOn
++                ? fsr4_pro::copy_drawable_mtl4(dev, q4, self, tex, dstTex, ev, sigVal)
++                : copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
+             fsr4_redstone_ane_kick(ticket, 1, ok ? 1 : 0);
+             if (ok) return;
+         } else {
+             fsr4_redstone_ane_kick(ticket, 1, 0);
+         }
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::Single, nil)) {
++            return;
++        }
+         callOriginal(hasDuration, duration);
+         return;
+     }
+@@ -1083,32 +1133,95 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         id<MTLTexture> extraTex1 = (__bridge_transfer id<MTLTexture>)extraRaw;  // t = 0.50
+         id<MTLTexture> extraTex2 = (__bridge_transfer id<MTLTexture>)extraRaw2; // t = 0.75
+         id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+-        // Present I_0.25 with step1, then submit & present I_0.50 and I_0.75 with HUD preservation.
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::QuadT1, nil)) {
++            id<MTLRenderPipelineState> uiPSO = nil;
++            const bool wantProUI = interTex != nil && tex != nil
++                && (tex.usage & MTLTextureUsageShaderRead) != 0
++                && (interTex.usage & MTLTextureUsageShaderRead) != 0
++                && (extraTex1.usage & MTLTextureUsageShaderRead) != 0
++                && (extraTex2.usage & MTLTextureUsageShaderRead) != 0
++                && tex.width == interTex.width && tex.height == interTex.height
++                && extraTex1.width == interTex.width && extraTex1.height == interTex.height;
++            if (wantProUI) {
++                std::lock_guard<std::mutex> lock(presentMutex);
++                auto &res = g_presentRes[(uintptr_t)(__bridge void *)dev];
++                uiPSO = getPresentUIPSO(dev, extraTex1.pixelFormat, res);
++            }
++            const uint64_t tkt = ticket;
++            (void)fsr4_pro::present_mtl4_frame(dev, q4, self, extraTex1, tex, interTex, uiPSO,
++                                               fsr4_pro::FrameKind::QuadT2, nil);
++            if (!fsr4_pro::present_mtl4_frame(dev, q4, self, extraTex2, tex, interTex, uiPSO,
++                                              fsr4_pro::FrameKind::QuadT3, ^(int ok) {
++                                                  releaseExtraTicketForMode(tkt, ok);
++                                              })) {
++                releaseExtraTicketForMode(tkt, 0);
++            }
++            return;
++        }
++        // Fallback if Retina Display off or layer not ready yet: present on gameLayer.
+         const double pace = stepSec > 0.0 ? stepSec : duration;
+         callOriginal(pace > 0.0, pace);
+         submitExtraMetal4(dev, q4, self, tex, extraTex1, interTex, extraStepSec, 0);
+         submitExtraMetal4(dev, q4, self, tex, extraTex2, interTex, extraStepSec, ticket);
+         return;
+     }
+-    if (event == 6 && stepSec > 0.0) {
+-        callOriginal(true, stepSec);
+-        return;
++    if (event == 6) {
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::QuadReal, nil)) {
++            return;
++        }
++        if (stepSec > 0.0) {
++            callOriginal(true, stepSec);
++            return;
++        }
+     }
+     if (event == 1 && extraRaw) {
+         id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
+         id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+-        // Present I_{1/3} with step1, then immediately submit & present I_{2/3} with step2.
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::TripleT1, nil)) {
++            id<MTLRenderPipelineState> uiPSO = nil;
++            const bool wantProUI = interTex != nil && tex != nil
++                && (tex.usage & MTLTextureUsageShaderRead) != 0
++                && (interTex.usage & MTLTextureUsageShaderRead) != 0
++                && (extraTex.usage & MTLTextureUsageShaderRead) != 0
++                && tex.width == interTex.width && tex.height == interTex.height
++                && extraTex.width == interTex.width && extraTex.height == interTex.height;
++            if (wantProUI) {
++                std::lock_guard<std::mutex> lock(presentMutex);
++                auto &res = g_presentRes[(uintptr_t)(__bridge void *)dev];
++                uiPSO = getPresentUIPSO(dev, extraTex.pixelFormat, res);
++            }
++            const uint64_t tkt = ticket;
++            if (!fsr4_pro::present_mtl4_frame(dev, q4, self, extraTex, tex, interTex, uiPSO,
++                                              fsr4_pro::FrameKind::TripleT2, ^(int ok) {
++                                                  releaseExtraTicketForMode(tkt, ok);
++                                              })) {
++                releaseExtraTicketForMode(tkt, 0);
++            }
++            return;
++        }
+         const double pace = stepSec > 0.0 ? stepSec : duration;
+         callOriginal(pace > 0.0, pace);
+         submitExtraMetal4(dev, q4, self, tex, extraTex, interTex, extraStepSec, ticket);
+         return;
+     }
+-    if (event == 2 && stepSec > 0.0) {
+-        // OutputReal (R_n) following inserted I_{2/3}: pace with stepSec.
+-        callOriginal(true, stepSec);
+-        return;
++    if (event == 2) {
++        if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                                  fsr4_pro::FrameKind::TripleReal, nil)) {
++            return;
++        }
++        if (stepSec > 0.0) {
++            callOriginal(true, stepSec);
++            return;
++        }
+     }
+     fsr4_redstone_ane_drain((__bridge void *)dev);
++    if (proOn && fsr4_pro::present_mtl4_frame(dev, q4, self, tex, nil, nil, nil,
++                                              fsr4_pro::FrameKind::Single, nil)) {
++        return;
++    }
+     callOriginal(hasDuration, duration);
+ }
+ 
+@@ -1144,7 +1257,9 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
+         }
+     };
+ 
+-    if (g_inExtraPresent || !is3xMode(selectedMode.load(std::memory_order_relaxed)) || !drawable) {
++    const bool mode3x = is3xMode(selectedMode.load(std::memory_order_relaxed));
++    const bool proOn = fsr4_pro::enabled();
++    if (g_inExtraPresent || (!mode3x && !proOn) || !drawable) {
+         callOriginal(hasDuration, duration);
+         return;
+     }
+@@ -1154,25 +1269,34 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
+     id<MTLDevice> dev = cb.device;
+     id<MTLTexture> d1Tex = [drawable respondsToSelector:@selector(texture)]
+         ? ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(drawable, @selector(texture)) : nil;
+-    void *extraRaw = nullptr;
+-    void *interRaw = nullptr;
+-    double stepSec = 0.0;
+-    double extraStepSec = 0.0;
+-    uint64_t ticket = 0;
+-    const int event = onPresentEvent3xForMode((__bridge void *)dev, &extraRaw, &interRaw,
+-                                              &stepSec, &extraStepSec, &ticket);
+-    if (event == 1 && extraRaw) {
+-        id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
+-        id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+-        const double pace = stepSec > 0.0 ? stepSec : duration;
+-        callOriginal(pace > 0.0, pace);
+-        std::lock_guard<std::mutex> lock(presentMutex);
+-        g_m3PendingCommit[(uintptr_t)(__bridge void *)self] = {drawable, d1Tex, extraTex, interTex, extraStepSec, ticket};
+-        return;
+-    }
+-    if (event == 2 && stepSec > 0.0) {
+-        callOriginal(true, stepSec);
+-        return;
++    if (mode3x) {
++        void *extraRaw = nullptr;
++        void *interRaw = nullptr;
++        double stepSec = 0.0;
++        double extraStepSec = 0.0;
++        uint64_t ticket = 0;
++        const int event = onPresentEvent3xForMode((__bridge void *)dev, &extraRaw, &interRaw,
++                                                  &stepSec, &extraStepSec, &ticket);
++        if (event == 1 && extraRaw) {
++            id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
++            id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
++            const double pace = stepSec > 0.0 ? stepSec : duration;
++            callOriginal(pace > 0.0, pace);
++            std::lock_guard<std::mutex> lock(presentMutex);
++            g_m3PendingCommit[(uintptr_t)(__bridge void *)self] = {drawable, d1Tex, extraTex, interTex, extraStepSec, ticket};
++            return;
++        }
++        if (event == 2 && stepSec > 0.0) {
++            callOriginal(true, stepSec);
++            return;
++        }
++    } else if (proOn && dev && d1Tex) {
++        fsr4_pro::M3Pending proM3 = {};
++        if (fsr4_pro::prepare_mtl3_frame(dev, cb, drawable, d1Tex, fsr4_pro::FrameKind::Single, &proM3)) {
++            std::lock_guard<std::mutex> lock(presentMutex);
++            g_m3ProPending[(uintptr_t)(__bridge void *)self] = proM3;
++            return;
++        }
+     }
+     callOriginal(hasDuration, duration);
+ }
+@@ -1189,6 +1313,8 @@ static void hookedCB3Commit(id self, SEL sel) {
+     IMP orig = NULL;
+     Metal3PendingCommit pending = {};
+     bool hasPending = false;
++    fsr4_pro::M3Pending proPending = {};
++    bool hasProPending = false;
+     {
+         std::lock_guard<std::mutex> lock(presentMutex);
+         orig = findCB3Orig(g_origCB3Commit, self);
+@@ -1198,8 +1324,17 @@ static void hookedCB3Commit(id self, SEL sel) {
+             hasPending = true;
+             g_m3PendingCommit.erase(it);
+         }
++        auto pit = g_m3ProPending.find((uintptr_t)(__bridge void *)self);
++        if (pit != g_m3ProPending.end()) {
++            proPending = pit->second;
++            hasProPending = true;
++            g_m3ProPending.erase(pit);
++        }
+     }
+     if (orig) ((void(*)(id, SEL))orig)(self, sel);
++    if (hasProPending) {
++        fsr4_pro::commit_mtl3_frame(proPending);
++    }
+     if (hasPending) {
+         id<MTLCommandBuffer> cb = self;
+         submitExtraMetal3(cb.commandQueue, pending.drawable1, pending.d1Tex, pending.extraTex, pending.interTex,
+@@ -1207,8 +1342,26 @@ static void hookedCB3Commit(id self, SEL sel) {
+     }
+ }
+ 
++static void hookCB3ClassLocked(Class cbCls) {
++    if (!cbCls || g_origCB3Commit.count(cbCls)) return;
++    auto hookM = [&](SEL s, IMP repl, std::map<Class, IMP> &store) {
++        Method m = class_getInstanceMethod(cbCls, s);
++        if (m && method_getImplementation(m) != repl) {
++            IMP orig = method_getImplementation(m);
++            store[cbCls] = orig;
++            class_addMethod(cbCls, s, orig, method_getTypeEncoding(m));
++            method_setImplementation(class_getInstanceMethod(cbCls, s), repl);
++        }
++    };
++    hookM(@selector(presentDrawable:), (IMP)hookedCB3Present, g_origCB3Present);
++    hookM(@selector(presentDrawable:afterMinimumDuration:), (IMP)hookedCB3PresentAfter, g_origCB3PresentAfter);
++    hookM(@selector(commit), (IMP)hookedCB3Commit, g_origCB3Commit);
++    logHook("Metal 3 commandBuffer present hook ready on", cbCls);
++}
++
+ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
+-    if (!is3xMode(selectedMode.load(std::memory_order_acquire)) || !device) return;
++    const bool proOn = fsr4_pro::enabled();
++    if ((!is3xMode(selectedMode.load(std::memory_order_acquire)) && !proOn) || !device) return;
+     std::lock_guard<std::mutex> lock(presentMutex);
+ 
+     if (!g_drawableHooked.load(std::memory_order_relaxed)) {
+@@ -1225,13 +1378,14 @@ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
+                 method_setImplementation(m2, (IMP)hookedDrawablePresentAfter);
+             }
+             g_drawableHooked.store(true, std::memory_order_release);
+-            logHook("3x presentation hook ready on", dCls);
++            logHook("presentation hook ready on", dCls);
+         }
+     }
+ 
+-    const bool isM4 = commandBuffer && [commandBuffer respondsToSelector:@selector(useResidencySet:)]
+-        && ![commandBuffer respondsToSelector:@selector(addCompletedHandler:)];
+-    if (isM4) {
++    const bool wantM4 = (!commandBuffer && proOn)
++        || (commandBuffer && [commandBuffer respondsToSelector:@selector(useResidencySet:)]
++            && ![commandBuffer respondsToSelector:@selector(addCompletedHandler:)]);
++    if (wantM4) {
+         if ([device respondsToSelector:@selector(newMTL4CommandQueue)]) {
+             id<MTL4CommandQueue> probeQ4 = [device newMTL4CommandQueue];
+             if (probeQ4) {
+@@ -1244,33 +1398,30 @@ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
+                         g_origQueue4SignalDrawable[q4Cls] = orig;
+                         class_addMethod(q4Cls, sigSel, orig, method_getTypeEncoding(ms));
+                         method_setImplementation(class_getInstanceMethod(q4Cls, sigSel), (IMP)hookedQueue4SignalDrawable);
+-                        logHook("3x Metal 4 queue hook ready on", q4Cls);
++                        logHook("Metal 4 queue present hook ready on", q4Cls);
+                     }
+                 }
+             }
+         }
+-    } else if (commandBuffer) {
+-        Class cbCls = object_getClass(commandBuffer);
+-        if (cbCls && !g_origCB3Commit.count(cbCls)) {
+-            auto hookM = [&](SEL s, IMP repl, std::map<Class, IMP> &store) {
+-                Method m = class_getInstanceMethod(cbCls, s);
+-                if (m && method_getImplementation(m) != repl) {
+-                    IMP orig = method_getImplementation(m);
+-                    store[cbCls] = orig;
+-                    class_addMethod(cbCls, s, orig, method_getTypeEncoding(m));
+-                    method_setImplementation(class_getInstanceMethod(cbCls, s), repl);
+-                }
+-            };
+-            hookM(@selector(presentDrawable:), (IMP)hookedCB3Present, g_origCB3Present);
+-            hookM(@selector(presentDrawable:afterMinimumDuration:), (IMP)hookedCB3PresentAfter, g_origCB3PresentAfter);
+-            hookM(@selector(commit), (IMP)hookedCB3Commit, g_origCB3Commit);
+-            logHook("3x Metal 3 commandBuffer hook ready on", cbCls);
+-        }
++    }
++    if (commandBuffer && !wantM4) {
++        hookCB3ClassLocked(object_getClass(commandBuffer));
++    } else if (!commandBuffer && proOn && g_origCB3Commit.empty()) {
++        // Also hook Metal 3 command buffers when called from CAMetalLayer::setDevice/nextDrawable
++        // so Retina works on Metal 3 (--no-framegen / MetalFX 2x / D3DM_MTL4=0) too.
++        id<MTLCommandQueue> probeQ3 = [device newCommandQueue];
++        id<MTLCommandBuffer> probeCB3 = probeQ3 ? [probeQ3 commandBuffer] : nil;
++        if (probeCB3) hookCB3ClassLocked(object_getClass(probeCB3));
+     }
+ }
+ 
+ // ---------- Mode & Settings Control ----------
+ 
++extern "C" void fsr4_anr_ensure_pro_present_hooks(void *device) {
++    if (!device || !fsr4_pro::enabled()) return;
++    ensurePresentHooks((__bridge id<MTLDevice>)device, nil);
++}
++
+ extern "C" int fsr4_anr_in_extra_present(void) {
+     return g_inExtraPresent ? 1 : 0;
+ }
+diff --git a/hook/fsr4_display_hook.mm b/hook/fsr4_display_hook.mm
+index f199cc7..daa7f92 100644
+--- a/hook/fsr4_display_hook.mm
++++ b/hook/fsr4_display_hook.mm
+@@ -28,6 +28,24 @@
+ extern "C" int fsr4_anr_in_extra_present(void) __attribute__((weak_import));
+ extern "C" int fsr4_anr_is_3x_active(void) __attribute__((weak_import));
+ extern "C" int fsr4_redstone_is_3x_active(void) __attribute__((weak_import));
++extern "C" const void *fsr4_pro_retina_tag_key(void) __attribute__((weak_import));
++extern "C" void fsr4_anr_ensure_pro_present_hooks(void *device) __attribute__((weak_import));
++
++static inline bool pro_display_env_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *r = getenv("FSR4_RETINA_UPSCALE");
++        const char *p = getenv("FSR4_PRESENT_AT_TIME");
++        on = ((r && (!strcmp(r, "1") || !strcmp(r, "on") || !strcmp(r, "true")))
++              || (p && (!strcmp(p, "1") || !strcmp(p, "on") || !strcmp(p, "true")))) ? 1 : 0;
++    }
++    return on != 0;
++}
++
++static inline bool is_pro_retina_layer(CAMetalLayer *layer) {
++    if (!layer || !fsr4_pro_retina_tag_key) return false;
++    return objc_getAssociatedObject(layer, fsr4_pro_retina_tag_key()) != nil;
++}
+ 
+ namespace {
+ 
+@@ -182,6 +200,7 @@ @interface Fsr4LayerPacer : NSObject {
+     uint64_t lastSampleNs;
+     double emaPresentPeriodSec;
+     BOOL deviceAttached;
++    BOOL proHooksEnsured;
+ }
+ @end
+ 
+@@ -196,6 +215,7 @@ - (instancetype)init {
+         lastSampleNs = 0;
+         emaPresentPeriodSec = 0.0;
+         deviceAttached = NO;
++        proHooksEnsured = NO;
+     }
+     return self;
+ }
+@@ -295,6 +315,10 @@ void pace_before_next_drawable(CAMetalLayer *layer, Fsr4LayerPacer *st) {
+ 
+ void hooked_setDisplaySyncEnabled(id self, SEL _cmd, BOOL enabled) {
+     CAMetalLayer *layer = self;
++    if (is_pro_retina_layer(layer)) {
++        if (g_origSetDisplaySync) ((void(*)(id, SEL, BOOL))g_origSetDisplaySync)(self, _cmd, enabled);
++        return;
++    }
+     Fsr4LayerPacer *st = layer_state(layer);
+     st->gameRequestedSync = enabled;
+     st->hasGameRequest = YES;
+@@ -307,20 +331,38 @@ void hooked_setDisplaySyncEnabled(id self, SEL _cmd, BOOL enabled) {
+ 
+ void hooked_setDevice(id self, SEL _cmd, id<MTLDevice> device) {
+     if (g_origSetDevice) ((void(*)(id, SEL, id))g_origSetDevice)(self, _cmd, device);
+-    if (device) {
++    CAMetalLayer *layer = self;
++    if (device && !is_pro_retina_layer(layer)) {
+         attach_sampler_hook(device);
+         Fsr4LayerPacer *st = layer_state(self);
+         st->deviceAttached = YES;
++        if (pro_display_env_on() && fsr4_anr_ensure_pro_present_hooks) {
++            fsr4_anr_ensure_pro_present_hooks((__bridge void *)device);
++            st->proHooksEnsured = YES;
++        }
+     }
+ }
+ 
+ id hooked_nextDrawable(id self, SEL _cmd) {
+     CAMetalLayer *layer = self;
++    if (is_pro_retina_layer(layer)) {
++        return g_origNextDrawable ? ((id(*)(id, SEL))g_origNextDrawable)(self, _cmd) : nil;
++    }
+     Fsr4LayerPacer *st = layer_state(layer);
+     if (!st->deviceAttached && layer.device) {
+         attach_sampler_hook(layer.device);
+         st->deviceAttached = YES;
+     }
++    if (pro_display_env_on()) {
++        if (!st->proHooksEnsured && layer.device && fsr4_anr_ensure_pro_present_hooks) {
++            fsr4_anr_ensure_pro_present_hooks((__bridge void *)layer.device);
++            st->proHooksEnsured = YES;
++        }
++        const CGSize sz = layer.drawableSize;
++        if (sz.width >= 640.0 && sz.height >= 360.0 && layer.framebufferOnly) {
++            layer.framebufferOnly = NO;
++        }
++    }
+     apply_sync_if_needed(layer, st);
+     pace_before_next_drawable(layer, st);
+     return g_origNextDrawable ? ((id(*)(id, SEL))g_origNextDrawable)(self, _cmd) : nil;
+diff --git a/hook/fsr4_pro_display.h b/hook/fsr4_pro_display.h
+new file mode 100644
+index 0000000..3993d36
+--- /dev/null
++++ b/hook/fsr4_pro_display.h
+@@ -0,0 +1,1361 @@
++// SPDX-License-Identifier: MIT
++// Opt-in Retina Display Toggle for FSR4Mac / VODKA on macOS (Metal 4 & Metal 3):
++//   1. FSR4_RETINA_UPSCALE=1  : Native Retina 2x CAMetalLayer sublayer + selectable filter
++//                               (FSR4_RETINA_FILTER=catmull|spatial|linear, default catmull:
++//                                single-pass anti-ringing 5-tap Catmull-Rom bicubic with zero
++//                                wire pixelation and ~0.15 ms GPU cost)
++//                               + optional 10-bit PQ10 XDR headroom cap (FSR4_HDR_XDR_CAP=1).
++//   2. FSR4_PRESENT_AT_TIME=1 : Decoupled QOS_CLASS_USER_INTERACTIVE pacing queue using
++//                               FG3Clock absolute wall-clock `presentDrawable:atTime:`
++//                               (eliminating presentAfterMinimumDuration ProMotion rounding judder).
++// Works across Redstone 2x, 3x, 4x (GPU MPP & ANE), MetalFX 2x, and --no-framegen.
++#pragma once
++#import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
++#import <QuartzCore/QuartzCore.h>
++#import <dispatch/dispatch.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++#import <os/lock.h>
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++
++// Associated-object tag so fsr4_display_hook.mm never paces or alters our Retina sublayer.
++extern "C" const void *fsr4_pro_retina_tag_key(void);
++
++namespace fsr4_pro {
++
++static inline bool env_flag_on(const char *name) {
++    const char *e = getenv(name);
++    return e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true") || !strcmp(e, "yes"));
++}
++
++static inline bool retina_upscale_on() {
++    static int on = -1;
++    if (on < 0) on = env_flag_on("FSR4_RETINA_UPSCALE") ? 1 : 0;
++    return on != 0;
++}
++
++static inline bool present_at_time_on() {
++    static int on = -1;
++    if (on < 0) on = env_flag_on("FSR4_PRESENT_AT_TIME") ? 1 : 0;
++    return on != 0;
++}
++
++static inline bool hdr_xdr_cap_on() {
++    static int on = -1;
++    if (on < 0) on = env_flag_on("FSR4_HDR_XDR_CAP") ? 1 : 0;
++    return on != 0;
++}
++
++// Optional hard output refresh cap (Hz).
++// FSR4_LOCK_60=1 locks output to 60.0 Hz (16.667 ms ticks = exact 2 ticks on 120 Hz ProMotion,
++// and native 60 Hz on 60 Hz Apple displays). FSR4_OUTPUT_CAP=<hz> supports any 30..240 Hz target.
++static inline double output_cap_hz() {
++    static double cached = -1.0;
++    if (cached < 0.0) {
++        cached = 0.0;
++        if (const char *e = getenv("FSR4_OUTPUT_CAP"); e && *e) {
++            double v = strtod(e, nullptr);
++            if (std::isfinite(v) && v >= 30.0 && v <= 240.0) cached = v;
++        }
++        if (cached <= 0.0 && env_flag_on("FSR4_LOCK_60")) {
++            cached = 60.0;
++        }
++    }
++    return cached;
++}
++
++enum class RetinaFilter : uint8_t {
++    Catmull = 0, // Single-pass anti-ringing 5-tap Catmull-Rom (crisp edges/HUD, clean wires, ~0.15 ms)
++    Spatial = 1, // Apple MTLFXSpatialScaler (2-pass edge-sharpened)
++    Linear = 2,  // Pure bilinear hardware sampler
++};
++
++static inline RetinaFilter retina_filter() {
++    static int cached = -1;
++    if (cached < 0) {
++        const char *e = getenv("FSR4_RETINA_FILTER");
++        if (e && (!strcmp(e, "spatial") || !strcmp(e, "metalfx"))) cached = (int)RetinaFilter::Spatial;
++        else if (e && !strcmp(e, "linear")) cached = (int)RetinaFilter::Linear;
++        else cached = (int)RetinaFilter::Catmull;
++    }
++    return static_cast<RetinaFilter>(cached);
++}
++
++static inline const char *retina_filter_name(RetinaFilter f) {
++    switch (f) {
++        case RetinaFilter::Spatial: return "spatial";
++        case RetinaFilter::Linear: return "linear";
++        default: return "catmull";
++    }
++}
++
++static inline bool enabled() {
++    return retina_upscale_on() || present_at_time_on();
++}
++
++// ---------- FG3Clock: Exact absolute-time 2x/3x/4x cadence (ported from WinMac fg-triple-clock.h) ----------
++struct Clock {
++    double next = 0.0;
++    double step = 0.0;
++    double lastDue = 0.0;
++    double pendingRealDue = 0.0;
++    double pendingStep = 0.0;
++    double emaDt = 1.0 / 30.0;
++    double lastFrameSec = 0.0;
++    // Periodic telemetry for lock-Hz verification (owned by presentQueue)
++    double statWindowStart = 0.0;
++    double statPrevDue = 0.0;
++    double statMinGapMs = 999.0;
++    double statMaxGapMs = 0.0;
++    uint32_t statPresented = 0;
++    uint32_t statPairs = 0;
++    uint32_t statTriples = 0;
++    uint32_t statStaleDrops = 0;
++};
++
++static constexpr double kLeadSec = 0.006;
++static constexpr double kSlackSec = 0.003;
++
++static inline void plan_clock(Clock &c, double ready, double dt, int count, double *due) {
++    if (!(dt > 0.004)) dt = 0.004;
++    if (dt > 0.125) dt = 0.125;
++    if (count < 1) count = 1;
++    const double soonest = ready + kLeadSec;
++    const double capHz = output_cap_hz();
++    if (capHz > 0.0) {
++        const double capStep = 1.0 / capHz;
++        const double step = (dt > (double)count * capStep) ? (dt / (double)count) : capStep;
++        const double cushion = (dt > 2.04 * capStep && dt < 2.96 * capStep) ? (0.5 * capStep) : 0.0;
++        const double anchor = soonest + cushion;
++        const double minStart = (c.lastDue > 0.0) ? std::max(soonest, c.lastDue + capStep) : anchor;
++        double start = c.next;
++        if (!(start > minStart)) {
++            start = minStart;
++        } else if (start > soonest + 0.12) {
++            start = minStart;
++        } else if (start > anchor + capStep * 1.5) {
++            const double excess = start - (anchor + capStep * 1.5);
++            start = std::max(minStart, start - excess * 0.25);
++        }
++        for (int i = 0; i < count; ++i) due[i] = start + i * step;
++        c.next = start + count * step;
++        c.step = step;
++        return;
++    }
++    double start = c.next;
++    const double step = dt / (double)count;
++    if (!(start > soonest)) {
++        start = soonest;
++    } else if (start > soonest + 0.5) {
++        start = soonest;
++    } else if (start > soonest + kSlackSec) {
++        const double more = start - soonest - kSlackSec;
++        start -= more > step ? (c.step > 0.0 && c.step < step ? c.step : step) / 3.0 : more / 30.0;
++    }
++    for (int i = 0; i < count; ++i) due[i] = start + i * step;
++    c.next = start + count * step;
++    c.step = step;
++}
++
++static inline bool is_stale(double now, double due, double step) {
++    return step > 0.0 && now > due + step;
++}
++
++static inline double note_real_interval(Clock &c, double nowSec) {
++    if (c.lastFrameSec > 0.0 && nowSec > c.lastFrameSec) {
++        const double raw = nowSec - c.lastFrameSec;
++        if (raw > 0.25) {
++            c.emaDt = 1.0 / 30.0;
++            c.next = 0.0;
++        } else {
++            const double clamped = std::clamp(raw, 1.0 / 120.0, 0.125);
++            c.emaDt = 0.85 * c.emaDt + 0.15 * clamped;
++        }
++    }
++    c.lastFrameSec = nowSec;
++    return c.emaDt;
++}
++
++// Exact centered 16:9 (or source-aspect) viewport inside Retina drawable.
++static inline MTLViewport aspect_viewport(NSUInteger dstW, NSUInteger dstH, NSUInteger srcW, NSUInteger srcH) {
++    if (!dstW || !dstH || !srcW || !srcH) {
++        return {0.0, 0.0, (double)dstW, (double)dstH, 0.0, 1.0};
++    }
++    double vpW = (double)dstW;
++    double vpH = (double)dstH;
++    if (dstW * srcH > dstH * srcW) {
++        vpW = std::floor((double)dstH * (double)srcW / (double)srcH + 0.5);
++    } else if (dstW * srcH < dstH * srcW) {
++        vpH = std::floor((double)dstW * (double)srcH / (double)srcW + 0.5);
++    }
++    vpW = std::clamp(vpW, 1.0, (double)dstW);
++    vpH = std::clamp(vpH, 1.0, (double)dstH);
++    const double ox = std::floor(((double)dstW - vpW) * 0.5);
++    const double oy = std::floor(((double)dstH - vpH) * 0.5);
++    return {ox, oy, vpW, vpH, 0.0, 1.0};
++}
++
++// Query backingScaleFactor and XDR headroom on main thread via ObjC runtime (no AppKit link required).
++static inline void query_screen_metrics_main(CAMetalLayer *gameLayer, double *outScale, float *outHeadroom) {
++    double scale = 2.0;
++    float headroom = 1.0f;
++    Class screenCls = objc_getClass("NSScreen");
++    id targetScreen = nil;
++    Class appCls = objc_getClass("NSApplication");
++    if (appCls) {
++        id app = ((id(*)(id, SEL))objc_msgSend)(appCls, @selector(sharedApplication));
++        NSArray *wins = app && [app respondsToSelector:@selector(windows)]
++            ? ((NSArray *(*)(id, SEL))objc_msgSend)(app, @selector(windows)) : nil;
++        for (id win in wins) {
++            id cv = [win respondsToSelector:@selector(contentView)]
++                ? ((id(*)(id, SEL))objc_msgSend)(win, @selector(contentView)) : nil;
++            CALayer *root = cv && [cv respondsToSelector:@selector(layer)]
++                ? ((CALayer *(*)(id, SEL))objc_msgSend)(cv, @selector(layer)) : nil;
++            for (CALayer *cur = gameLayer; cur; cur = cur.superlayer) {
++                if (cur == root) {
++                    if ([win respondsToSelector:@selector(backingScaleFactor)]) {
++                        scale = ((double(*)(id, SEL))objc_msgSend)(win, @selector(backingScaleFactor));
++                    }
++                    if ([win respondsToSelector:@selector(screen)]) {
++                        targetScreen = ((id(*)(id, SEL))objc_msgSend)(win, @selector(screen));
++                    }
++                    break;
++                }
++            }
++            if (targetScreen) break;
++        }
++    }
++    if (!targetScreen && screenCls && [screenCls respondsToSelector:@selector(mainScreen)]) {
++        targetScreen = ((id(*)(id, SEL))objc_msgSend)(screenCls, @selector(mainScreen));
++    }
++    if (targetScreen) {
++        if ([targetScreen respondsToSelector:@selector(backingScaleFactor)]) {
++            double s = ((double(*)(id, SEL))objc_msgSend)(targetScreen, @selector(backingScaleFactor));
++            if (s >= 1.0 && s <= 4.0) scale = s;
++        }
++        SEL edrSel = @selector(maximumExtendedDynamicRangeColorComponentValue);
++        if ([targetScreen respondsToSelector:edrSel]) {
++            double h = ((double(*)(id, SEL))objc_msgSend)(targetScreen, edrSel);
++            if (std::isfinite(h) && h >= 1.0) headroom = (float)h;
++        }
++    }
++    if (!(scale >= 1.0 && scale <= 4.0)) scale = 2.0;
++    *outScale = scale;
++    *outHeadroom = headroom;
++}
++
++static constexpr unsigned kRingSlots = 12u; // Holds up to 3 full 4x quads in flight
++static constexpr unsigned kCopySlots = 16u; // Dedicated Metal 4 copy allocators on q4
++
++struct RingSlot {
++    id<MTLTexture> tex = nil;
++    NSUInteger w = 0, h = 0;
++    MTLPixelFormat fmt = MTLPixelFormatInvalid;
++    std::atomic<bool> busy{false};
++};
++
++struct CopySlot {
++    id<MTL4CommandAllocator> alloc = nil;
++    id<MTL4CommandBuffer> cb = nil;
++    id<MTL4ArgumentTable> argTable = nil;
++    id<MTLResidencySet> res = nil;
++    MTL4RenderPassDescriptor *rpd = nil;
++    std::array<uintptr_t, 5> resKey = {};
++    uint64_t signalValue = 0;
++    id keepD = nil;
++    id<MTLTexture> keepSrc = nil;
++    id<MTLTexture> keepInter = nil;
++    bool inFlight = false;
++};
++
++struct State {
++    id<MTLDevice> device = nil;
++    __weak CAMetalLayer *gameLayer = nil;
++    CAMetalLayer *retinaLayer = nil;
++    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++
++    // Tracked geometry/HDR state for main-thread layer sync
++    double lastBoundsW = 0.0, lastBoundsH = 0.0;
++    double backingScale = 2.0;
++    float xdrHeadroom = 1.0f;
++    MTLPixelFormat lastFmt = MTLPixelFormatInvalid;
++    BOOL lastEdr = NO;
++    BOOL syncPending = NO;
++    std::atomic<bool> retinaReady{false};
++    std::atomic<bool> loggedActive{false};
++    std::atomic<int> queuedPresents{0};
++
++    // Offscreen 12-slot ring
++    RingSlot ring[kRingSlots];
++    dispatch_semaphore_t ringFree = nil;
++
++    // Separate per-queue MTLSharedEvents so one GPU queue can NEVER jump
++    // signaledValue ahead of another queue and reset an in-flight allocator.
++    CopySlot copies[kCopySlots];
++    unsigned nextCopy = 0;
++    id<MTLSharedEvent> copyEvent = nil;   // Strictly monotonic on D3DMetal's Metal 4 q4
++    id<MTLSharedEvent> m3Event = nil;     // Strictly monotonic on Metal 3 command buffers
++    id<MTLSharedEvent> aneEvent = nil;    // Strictly monotonic on ANE worker display queue
++    MTLSharedEventListener *eventListener = nil;
++    uint64_t nextCopySignal = 1;
++    uint64_t nextM3Signal = 1;
++    uint64_t nextAneSignal = 1;
++
++    // Dedicated Metal 3 display + MTLFXSpatialScaler queue
++    dispatch_queue_t presentQueue = nil;
++    id<MTLCommandQueue> displayQueue = nil;
++    id<MTLFXSpatialScaler> scaler = nil;
++    id<MTLTexture> fxOut = nil;
++    NSUInteger fxInW = 0, fxInH = 0, fxOutW = 0, fxOutH = 0;
++    MTLPixelFormat fxFmt = MTLPixelFormatInvalid;
++    bool scalerFailed = false;
++
++    // Blit render pipelines (linear / anti-ringing Catmull-Rom, with optional 10-bit PQ10 XDR cap)
++    id<MTLLibrary> blitLib = nil;
++    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> blitPSOs;
++    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> blitCapPSOs;
++    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> blitCatmullPSOs;
++    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> blitCatmullCapPSOs;
++
++    // Absolute-time pacing state (owned exclusively by presentQueue)
++    Clock clock;
++};
++
++static const void *kLayerStateKey = &kLayerStateKey;
++static const void *kRetinaTagKey = &kRetinaTagKey;
++
++static NSString *const kBlitMetalSource =
++    @"#include <metal_stdlib>\n"
++    @"using namespace metal;\n"
++    @"struct VOut { float4 pos [[position]]; float2 uv; };\n"
++    @"vertex VOut pro_blit_vs(uint vid [[vertex_id]]) {\n"
++    @"    float2 p = float2(vid == 1u ? 3.0f : -1.0f, vid == 2u ? 3.0f : -1.0f);\n"
++    @"    return VOut{ float4(p, 0.0f, 1.0f), float2(p.x * 0.5f + 0.5f, 0.5f - p.y * 0.5f) };\n"
++    @"}\n"
++    @"static inline float3 sample_catmull_clamped(texture2d<float, access::sample> tex, float2 uv) {\n"
++    @"    constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);\n"
++    @"    const float2 dim = float2(float(tex.get_width()), float(tex.get_height()));\n"
++    @"    const float2 inv = 1.0f / dim;\n"
++    @"    const float2 pos = uv * dim;\n"
++    @"    const float2 center = floor(pos - 0.5f) + 0.5f;\n"
++    @"    const float2 f = pos - center;\n"
++    @"    const float2 f2 = f * f;\n"
++    @"    const float2 f3 = f2 * f;\n"
++    @"    // Catmull-Rom 4-tap weights collapsed into 5 bilinear taps (zero extra pass).\n"
++    @"    const float2 w0 = -0.5f * f3 + f2 - 0.5f * f;\n"
++    @"    const float2 w1 =  1.5f * f3 - 2.5f * f2 + 1.0f;\n"
++    @"    const float2 w2 = -1.5f * f3 + 2.0f * f2 + 0.5f * f;\n"
++    @"    const float2 w3 =  0.5f * f3 - 0.5f * f2;\n"
++    @"    const float2 w12 = w1 + w2;\n"
++    @"    const float2 tc0 = (center - 1.0f) * inv;\n"
++    @"    const float2 tc12 = (center + w2 / max(w12, float2(1e-5f))) * inv;\n"
++    @"    const float2 tc3 = (center + 2.0f) * inv;\n"
++    @"    const float3 c0 = tex.sample(lin, float2(tc12.x, tc0.y), level(0.0f)).rgb;\n"
++    @"    const float3 c1 = tex.sample(lin, float2(tc0.x, tc12.y), level(0.0f)).rgb;\n"
++    @"    const float3 c2 = tex.sample(lin, tc12, level(0.0f)).rgb;\n"
++    @"    const float3 c3 = tex.sample(lin, float2(tc3.x, tc12.y), level(0.0f)).rgb;\n"
++    @"    const float3 c4 = tex.sample(lin, float2(tc12.x, tc3.y), level(0.0f)).rgb;\n"
++    @"    const float s0 = w12.x * w0.y;\n"
++    @"    const float s1 = w0.x  * w12.y;\n"
++    @"    const float s2 = w12.x * w12.y;\n"
++    @"    const float s3 = w3.x  * w12.y;\n"
++    @"    const float s4 = w12.x * w3.y;\n"
++    @"    float3 cr = (c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) / (s0 + s1 + s2 + s3 + s4);\n"
++    @"    // Anti-ringing clamp to local 2x2 neighborhood: keeps HUD/edges crisp while preventing\n"
++    @"    // dark/bright halo ringing and pixelation on thin 1px overhead wires against bright sky.\n"
++    @"    const int2 i0 = clamp(int2(floor(pos - 0.5f)), int2(0), int2(int(tex.get_width()) - 1, int(tex.get_height()) - 1));\n"
++    @"    const int2 i1 = min(i0 + int2(1, 1), int2(int(tex.get_width()) - 1, int(tex.get_height()) - 1));\n"
++    @"    const float3 n00 = tex.read(uint2(i0.x, i0.y)).rgb;\n"
++    @"    const float3 n10 = tex.read(uint2(i1.x, i0.y)).rgb;\n"
++    @"    const float3 n01 = tex.read(uint2(i0.x, i1.y)).rgb;\n"
++    @"    const float3 n11 = tex.read(uint2(i1.x, i1.y)).rgb;\n"
++    @"    const float3 lo = min(min(n00, n10), min(n01, n11));\n"
++    @"    const float3 hi = max(max(n00, n10), max(n01, n11));\n"
++    @"    return clamp(cr, lo, hi);\n"
++    @"}\n"
++    @"fragment float4 pro_blit_fs(VOut in [[stage_in]], texture2d<float, access::sample> tex [[texture(0)]]) {\n"
++    @"    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
++    @"    return float4(tex.sample(s, in.uv).rgb, 1.0f);\n"
++    @"}\n"
++    @"fragment float4 pro_blit_catmull_fs(VOut in [[stage_in]], texture2d<float, access::sample> tex [[texture(0)]]) {\n"
++    @"    return float4(sample_catmull_clamped(tex, in.uv), 1.0f);\n"
++    @"}\n"
++    @"static inline float3 pq_to_nits(float3 v) {\n"
++    @"    v = pow(clamp(v, 0.0f, 1.0f), 1.0f / 78.84375f);\n"
++    @"    return 10000.0f * pow(max(v - 0.8359375f, 0.0f) / max(18.8515625f - 18.6875f * v, 1e-6f), 1.0f / 0.1593017578125f);\n"
++    @"}\n"
++    @"static inline float3 nits_to_pq(float3 nits) {\n"
++    @"    float3 y = pow(clamp(nits / 10000.0f, 0.0f, 1.0f), 0.1593017578125f);\n"
++    @"    return pow((0.8359375f + 18.8515625f * y) / (1.0f + 18.6875f * y), 78.84375f);\n"
++    @"}\n"
++    @"static inline float3 apply_xdr_cap(float3 pq, float capNits) {\n"
++    @"    if (capNits <= 1.0f) return pq;\n"
++    @"    float3 nits = pq_to_nits(pq);\n"
++    @"    float peak = max(nits.r, max(nits.g, nits.b));\n"
++    @"    if (peak > capNits) {\n"
++    @"        nits *= (capNits / peak);\n"
++    @"        pq = nits_to_pq(nits);\n"
++    @"    }\n"
++    @"    return pq;\n"
++    @"}\n"
++    @"fragment float4 pro_blit_xdr_cap_fs(VOut in [[stage_in]], texture2d<float, access::sample> tex [[texture(0)]],\n"
++    @"                                    constant float &capNits [[buffer(0)]]) {\n"
++    @"    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
++    @"    return float4(apply_xdr_cap(tex.sample(s, in.uv).rgb, capNits), 1.0f);\n"
++    @"}\n"
++    @"fragment float4 pro_blit_catmull_xdr_cap_fs(VOut in [[stage_in]], texture2d<float, access::sample> tex [[texture(0)]],\n"
++    @"                                            constant float &capNits [[buffer(0)]]) {\n"
++    @"    return float4(apply_xdr_cap(sample_catmull_clamped(tex, in.uv), capNits), 1.0f);\n"
++    @"}\n";
++
++static id<MTLRenderPipelineState> get_blit_pso(State *st, MTLPixelFormat fmt, bool catmull, bool xdrCap) {
++    auto &cache = catmull ? (xdrCap ? st->blitCatmullCapPSOs : st->blitCatmullPSOs)
++                          : (xdrCap ? st->blitCapPSOs : st->blitPSOs);
++    auto it = cache.find(fmt);
++    if (it != cache.end()) return it->second;
++    if (!st->blitLib) {
++        NSError *err = nil;
++        st->blitLib = [st->device newLibraryWithSource:kBlitMetalSource options:nil error:&err];
++        if (!st->blitLib) {
++            fprintf(stderr, "[fsr4-pro] blit library compile failed: %s\n",
++                    err ? err.localizedDescription.UTF8String : "unknown");
++            return nil;
++        }
++    }
++    NSString *fsName = catmull ? (xdrCap ? @"pro_blit_catmull_xdr_cap_fs" : @"pro_blit_catmull_fs")
++                               : (xdrCap ? @"pro_blit_xdr_cap_fs" : @"pro_blit_fs");
++    id<MTLFunction> vs = [st->blitLib newFunctionWithName:@"pro_blit_vs"];
++    id<MTLFunction> fs = [st->blitLib newFunctionWithName:fsName];
++    if (!vs || !fs) return nil;
++    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
++    rpd.vertexFunction = vs;
++    rpd.fragmentFunction = fs;
++    rpd.colorAttachments[0].pixelFormat = fmt;
++    NSError *err = nil;
++    id<MTLRenderPipelineState> pso = [st->device newRenderPipelineStateWithDescriptor:rpd error:&err];
++    if (pso) cache[fmt] = pso;
++    return pso;
++}
++
++static id<MTLFXSpatialScaler> ensure_spatial_scaler(State *st, NSUInteger inW, NSUInteger inH,
++                                                    NSUInteger outW, NSUInteger outH, MTLPixelFormat fmt) {
++    if (st->scalerFailed || !retina_upscale_on()) return nil;
++    if (outW <= inW && outH <= inH) return nil;
++    if (st->scaler && st->fxInW == inW && st->fxInH == inH && st->fxOutW == outW && st->fxOutH == outH && st->fxFmt == fmt) {
++        return st->scaler;
++    }
++    if (![MTLFXSpatialScalerDescriptor supportsDevice:st->device]) {
++        st->scalerFailed = true;
++        return nil;
++    }
++    MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
++    sd.inputWidth = inW;
++    sd.inputHeight = inH;
++    sd.outputWidth = outW;
++    sd.outputHeight = outH;
++    sd.colorTextureFormat = fmt;
++    sd.outputTextureFormat = fmt;
++    sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++    id<MTLFXSpatialScaler> sc = [sd newSpatialScalerWithDevice:st->device];
++    if (!sc) {
++        st->scalerFailed = true;
++        fprintf(stderr, "[fsr4-pro] MTLFXSpatialScaler refused %lux%lu -> %lux%lu fmt=%lu\n",
++                (unsigned long)inW, (unsigned long)inH, (unsigned long)outW, (unsigned long)outH, (unsigned long)fmt);
++        return nil;
++    }
++    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:outW height:outH mipmapped:NO];
++    od.storageMode = MTLStorageModePrivate;
++    od.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
++    id<MTLTexture> outTex = [st->device newTextureWithDescriptor:od];
++    if (!outTex) {
++        st->scalerFailed = true;
++        return nil;
++    }
++    st->scaler = sc;
++    st->fxOut = outTex;
++    st->fxInW = inW;
++    st->fxInH = inH;
++    st->fxOutW = outW;
++    st->fxOutH = outH;
++    st->fxFmt = fmt;
++    fprintf(stderr, "[fsr4-pro] MTLFXSpatialScaler ready: %lux%lu -> %lux%lu (fmt=%lu, perceptual)\n",
++            (unsigned long)inW, (unsigned long)inH, (unsigned long)outW, (unsigned long)outH, (unsigned long)fmt);
++    return sc;
++}
++
++static bool ensure_events_locked(State *st) {
++    if (!st->copyEvent) st->copyEvent = [st->device newSharedEvent];
++    if (!st->m3Event) st->m3Event = [st->device newSharedEvent];
++    if (!st->aneEvent) st->aneEvent = [st->device newSharedEvent];
++    if (!st->eventListener) {
++        static dispatch_queue_t q = dispatch_queue_create("org.fsr4mac.pro-copy-retire", DISPATCH_QUEUE_SERIAL);
++        st->eventListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
++    }
++    return st->copyEvent != nil && st->m3Event != nil && st->aneEvent != nil && st->eventListener != nil;
++}
++
++static bool ensure_copy_resources_locked(State *st) {
++    if (!ensure_events_locked(st)) return false;
++    for (auto &c : st->copies) {
++        if (c.alloc) continue;
++        NSError *err = nil;
++        c.alloc = [st->device newCommandAllocator];
++        c.cb = [st->device newCommandBuffer];
++        MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
++        td.maxTextureBindCount = 4;
++        c.argTable = [st->device newArgumentTableWithDescriptor:td error:&err];
++        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
++        rd.initialCapacity = 8;
++        c.res = [st->device newResidencySetWithDescriptor:rd error:&err];
++        c.rpd = [MTL4RenderPassDescriptor new];
++        c.rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++        c.rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++        if (!c.alloc || !c.cb || !c.argTable || !c.res || !c.rpd) return false;
++    }
++    return true;
++}
++
++static void retire_copies_locked(State *st) {
++    if (!st->copyEvent) return;
++    const uint64_t done = st->copyEvent.signaledValue;
++    for (auto &c : st->copies) {
++        if (c.inFlight && done >= c.signalValue) {
++            c.inFlight = false;
++            c.keepD = nil;
++            c.keepSrc = nil;
++            c.keepInter = nil;
++        }
++    }
++}
++
++static void schedule_layer_sync(State *st, CAMetalLayer *gameLayer) {
++    if (!st || !gameLayer) return;
++    const CGRect b = gameLayer.bounds;
++    const MTLPixelFormat fmt = gameLayer.pixelFormat;
++    const BOOL edr = gameLayer.wantsExtendedDynamicRangeContent;
++    if (b.size.width < 64.0 || b.size.height < 64.0) return;
++
++    bool needSync = false;
++    os_unfair_lock_lock(&st->lock);
++    if (!st->syncPending) {
++        if (!st->retinaLayer
++            || std::fabs(b.size.width - st->lastBoundsW) > 0.5
++            || std::fabs(b.size.height - st->lastBoundsH) > 0.5
++            || fmt != st->lastFmt
++            || edr != st->lastEdr) {
++            st->syncPending = YES;
++            needSync = true;
++        }
++    }
++    os_unfair_lock_unlock(&st->lock);
++    if (!needSync) return;
++
++    __weak CAMetalLayer *weakGame = gameLayer;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        @autoreleasepool {
++            CAMetalLayer *gl = weakGame;
++            if (!gl || !gl.superlayer) {
++                os_unfair_lock_lock(&st->lock);
++                st->syncPending = NO;
++                os_unfair_lock_unlock(&st->lock);
++                return;
++            }
++            double scale = 2.0;
++            float headroom = 1.0f;
++            query_screen_metrics_main(gl, &scale, &headroom);
++            const CGRect gb = gl.bounds;
++            if (gb.size.width < 64.0 || gb.size.height < 64.0) {
++                os_unfair_lock_lock(&st->lock);
++                st->syncPending = NO;
++                os_unfair_lock_unlock(&st->lock);
++                return;
++            }
++            const double useScale = retina_upscale_on() ? scale : 1.0;
++            const CGSize targetPx = CGSizeMake(std::max(64.0, std::round(gb.size.width * useScale)),
++                                               std::max(64.0, std::round(gb.size.height * useScale)));
++            const MTLPixelFormat gfmt = gl.pixelFormat;
++            const BOOL gedr = gl.wantsExtendedDynamicRangeContent;
++            CGColorSpaceRef gcs = gl.colorspace;
++            CAEDRMetadata *gedrMeta = gl.EDRMetadata;
++
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            CAMetalLayer *rl = st->retinaLayer;
++            if (!rl) {
++                rl = [CAMetalLayer layer];
++                objc_setAssociatedObject(rl, kRetinaTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                rl.device = st->device;
++                rl.framebufferOnly = YES;
++                rl.displaySyncEnabled = YES;
++                rl.maximumDrawableCount = 3;
++                rl.allowsNextDrawableTimeout = YES;
++                rl.opaque = YES;
++                rl.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++                rl.zPosition = 1000.0;
++                rl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
++                [gl addSublayer:rl];
++            }
++            rl.frame = gb;
++            rl.contentsScale = useScale;
++            rl.drawableSize = targetPx;
++            rl.pixelFormat = gfmt;
++            if (gcs) rl.colorspace = gcs;
++            rl.wantsExtendedDynamicRangeContent = gedr;
++            if (gedrMeta) rl.EDRMetadata = gedrMeta;
++            [CATransaction commit];
++
++            os_unfair_lock_lock(&st->lock);
++            st->retinaLayer = rl;
++            st->lastBoundsW = gb.size.width;
++            st->lastBoundsH = gb.size.height;
++            st->backingScale = useScale;
++            st->xdrHeadroom = headroom;
++            st->lastFmt = gfmt;
++            st->lastEdr = gedr;
++            st->syncPending = NO;
++            os_unfair_lock_unlock(&st->lock);
++            st->retinaReady.store(true, std::memory_order_release);
++        }
++    });
++}
++
++} // namespace fsr4_pro
++
++@interface Fsr4ProStateBox : NSObject {
++@public
++    fsr4_pro::State st;
++}
++@end
++@implementation Fsr4ProStateBox
++@end
++
++extern "C" const void *fsr4_pro_retina_tag_key(void) {
++    return fsr4_pro::kRetinaTagKey;
++}
++
++namespace fsr4_pro {
++
++static State *state_for_layer(CAMetalLayer *gameLayer, id<MTLDevice> device) {
++    if (!gameLayer || !device) return nullptr;
++    if (objc_getAssociatedObject(gameLayer, kRetinaTagKey)) return nullptr;
++    static std::mutex g_stateCreateMutex;
++    std::lock_guard<std::mutex> lock(g_stateCreateMutex);
++    Fsr4ProStateBox *box = objc_getAssociatedObject(gameLayer, kLayerStateKey);
++    if (!box) {
++        box = [Fsr4ProStateBox new];
++        box->st.device = device;
++        box->st.gameLayer = gameLayer;
++        box->st.ringFree = dispatch_semaphore_create(kRingSlots);
++        box->st.presentQueue = dispatch_queue_create(
++            "org.fsr4mac.pro-present",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        box->st.displayQueue = [device newCommandQueue];
++        objc_setAssociatedObject(gameLayer, kLayerStateKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    return &box->st;
++}
++
++enum class FrameKind : uint8_t {
++    Single = 0,     // Menus, loading, FG off, Redstone 2x, MetalFX 2x
++    TripleT1 = 1,   // t = 1/3 interpolated frame (starts a 3-slot interval)
++    TripleT2 = 2,   // t = 2/3 interpolated frame (paired with TripleT1)
++    TripleReal = 3, // t = 1.0 real frame (ends a 3-slot interval)
++    PairMid = 4,    // t = 0.5 pure native Redstone ML frame (starts a 2-slot interval)
++    PairReal = 5,   // t = 1.0 real frame (ends a 2-slot interval)
++    QuadT1 = 6,     // t = 0.25 interpolated frame (starts a 4-slot recursive interval)
++    QuadT2 = 7,     // t = 0.50 interpolated frame
++    QuadT3 = 8,     // t = 0.75 interpolated frame
++    QuadReal = 9,   // t = 1.00 real frame (ends a 4-slot recursive interval)
++};
++
++static inline bool is_generated_kind(FrameKind kind) {
++    return kind == FrameKind::TripleT1 || kind == FrameKind::TripleT2 || kind == FrameKind::PairMid
++        || kind == FrameKind::QuadT1 || kind == FrameKind::QuadT2 || kind == FrameKind::QuadT3;
++}
++
++static int acquire_ring_slot(State *st, NSUInteger w, NSUInteger h, MTLPixelFormat fmt, bool isGenerated) {
++    // Keep D3DMetal's present thread bounded under heavy WindowServer/system load:
++    // drop generated frames quickly (5 ms) rather than stalling the game, and cap real frames at 32 ms.
++    const int64_t waitMs = isGenerated ? 5 : 32;
++    if (dispatch_semaphore_wait(st->ringFree, dispatch_time(DISPATCH_TIME_NOW, waitMs * NSEC_PER_MSEC))) {
++        return -1;
++    }
++    int idx = -1;
++    for (unsigned i = 0; i < kRingSlots; ++i) {
++        bool expected = false;
++        if (st->ring[i].busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++            idx = (int)i;
++            break;
++        }
++    }
++    if (idx < 0) {
++        dispatch_semaphore_signal(st->ringFree);
++        return -1;
++    }
++    RingSlot &slot = st->ring[idx];
++    if (!slot.tex || slot.w != w || slot.h != h || slot.fmt != fmt) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
++        slot.tex = [st->device newTextureWithDescriptor:td];
++        slot.w = w;
++        slot.h = h;
++        slot.fmt = fmt;
++        if (!slot.tex) {
++            slot.busy.store(false, std::memory_order_release);
++            dispatch_semaphore_signal(st->ringFree);
++            return -1;
++        }
++    }
++    return idx;
++}
++
++static void release_ring_slot(State *st, int idx) {
++    if (idx < 0 || idx >= (int)kRingSlots) return;
++    st->ring[idx].busy.store(false, std::memory_order_release);
++    dispatch_semaphore_signal(st->ringFree);
++}
++
++// Enqueue one ready offscreen ring texture onto the dedicated Retina + FG3Clock pacing thread.
++static void enqueue_present(State *st, id<MTLSharedEvent> waitEv, int slotIdx, uint64_t waitVal,
++                            FrameKind kind, double dueOverride, double staleStep, void (^onComplete)(int ok)) {
++    st->queuedPresents.fetch_add(1, std::memory_order_relaxed);
++    dispatch_async(st->presentQueue, ^{
++        @autoreleasepool {
++            const int remainingAfter = st->queuedPresents.fetch_sub(1, std::memory_order_relaxed) - 1;
++            const bool isGenerated = is_generated_kind(kind);
++
++            // Under heavy Mac/WindowServer load, shed excess queued generated frames BEFORE
++            // waiting on the event or calling nextDrawable (which can block up to 1 s each).
++            if (isGenerated && remainingAfter >= 3) {
++                st->clock.statStaleDrops++;
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(1);
++                return;
++            }
++
++            const bool readyOk = waitEv && [waitEv waitUntilSignaledValue:waitVal timeoutMS:250];
++            if (!readyOk) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++
++            const double readyNow = CACurrentMediaTime();
++            const double capHz = output_cap_hz();
++            const double capStep = (capHz > 0.0) ? (1.0 / capHz) : 0.0;
++            double due = 0.0;
++            double stepForStale = staleStep;
++            if (present_at_time_on()) {
++                if (kind == FrameKind::TripleT1) {
++                    const double dt = note_real_interval(st->clock, readyNow);
++                    double tripleDue[3];
++                    plan_clock(st->clock, readyNow, dt, 3, tripleDue);
++                    due = tripleDue[0];
++                    st->clock.pendingRealDue = tripleDue[2];
++                    st->clock.pendingStep = st->clock.step;
++                    stepForStale = st->clock.pendingStep;
++                    st->clock.statTriples++;
++                } else if (kind == FrameKind::TripleT2) {
++                    due = st->clock.pendingRealDue - st->clock.pendingStep;
++                    if (capStep > 0.0 && st->clock.lastDue > 0.0) {
++                        due = std::max(due, st->clock.lastDue + capStep);
++                    }
++                    stepForStale = st->clock.pendingStep;
++                } else if (kind == FrameKind::PairMid) {
++                    const double dt = note_real_interval(st->clock, readyNow);
++                    double pairDue[2];
++                    plan_clock(st->clock, readyNow, dt, 2, pairDue);
++                    due = pairDue[0];
++                    st->clock.pendingRealDue = pairDue[1];
++                    st->clock.pendingStep = st->clock.step;
++                    stepForStale = st->clock.pendingStep;
++                    st->clock.statPairs++;
++                } else if (kind == FrameKind::QuadT1) {
++                    const double dt = note_real_interval(st->clock, readyNow);
++                    double quadDue[4];
++                    plan_clock(st->clock, readyNow, dt, 4, quadDue);
++                    due = quadDue[0];
++                    st->clock.pendingRealDue = quadDue[3];
++                    st->clock.pendingStep = st->clock.step;
++                    stepForStale = st->clock.pendingStep;
++                } else if (kind == FrameKind::QuadT2) {
++                    due = st->clock.pendingRealDue - 2.0 * st->clock.pendingStep;
++                    if (capStep > 0.0 && st->clock.lastDue > 0.0) {
++                        due = std::max(due, st->clock.lastDue + capStep);
++                    }
++                    stepForStale = st->clock.pendingStep;
++                } else if (kind == FrameKind::QuadT3) {
++                    due = st->clock.pendingRealDue - st->clock.pendingStep;
++                    if (capStep > 0.0 && st->clock.lastDue > 0.0) {
++                        due = std::max(due, st->clock.lastDue + capStep);
++                    }
++                    stepForStale = st->clock.pendingStep;
++                } else if (kind == FrameKind::TripleReal || kind == FrameKind::PairReal || kind == FrameKind::QuadReal) {
++                    due = std::max(st->clock.pendingRealDue, readyNow + kLeadSec);
++                    if (capStep > 0.0 && st->clock.lastDue > 0.0) {
++                        due = std::max(due, st->clock.lastDue + capStep);
++                    }
++                    if (st->clock.step > 0.0) {
++                        st->clock.next = std::max(st->clock.next, due + st->clock.step);
++                    }
++                    stepForStale = 0.0; // never drop the real frame
++                } else {
++                    // Single frame (Redstone 2x, MetalFX 2x, FG off, menus): reset adaptive clock; honor capHz if set.
++                    st->clock.next = 0.0;
++                    if (capStep > 0.0) {
++                        due = std::max(readyNow + kLeadSec,
++                                       st->clock.lastDue > 0.0 ? st->clock.lastDue + capStep : 0.0);
++                        if (due > readyNow + 0.06) due = readyNow + kLeadSec;
++                    } else {
++                        due = dueOverride;
++                    }
++                }
++            }
++
++            if (isGenerated && due > 0.0 && is_stale(readyNow, due, stepForStale)) {
++                st->clock.statStaleDrops++;
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(1);
++                return;
++            }
++
++            CAMetalLayer *rl = nil;
++            float xdrHeadroom = 1.0f;
++            BOOL isEdr = NO;
++            os_unfair_lock_lock(&st->lock);
++            rl = st->retinaLayer;
++            xdrHeadroom = st->xdrHeadroom;
++            isEdr = st->lastEdr;
++            os_unfair_lock_unlock(&st->lock);
++
++            if (!rl) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++
++            id<CAMetalDrawable> d = [rl nextDrawable];
++            if (!d) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++            if (isGenerated && due > 0.0 && is_stale(CACurrentMediaTime(), due, stepForStale)) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(1);
++                return;
++            }
++
++            id<MTLTexture> dst = d.texture;
++            id<MTLTexture> src = st->ring[slotIdx].tex;
++            if (!dst || !src) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++
++            const MTLViewport vp = aspect_viewport(dst.width, dst.height, src.width, src.height);
++            const NSUInteger vpW = (NSUInteger)vp.width;
++            const NSUInteger vpH = (NSUInteger)vp.height;
++            const bool letterboxed = (vpW != dst.width || vpH != dst.height);
++
++            const RetinaFilter filt = retina_upscale_on() ? retina_filter() : RetinaFilter::Linear;
++            const bool needScale = (vpW > src.width || vpH > src.height);
++            id<MTLFXSpatialScaler> sc = (filt == RetinaFilter::Spatial && needScale)
++                ? ensure_spatial_scaler(st, src.width, src.height, vpW, vpH, dst.pixelFormat)
++                : nil;
++            const bool useCatmull = (filt == RetinaFilter::Catmull && needScale && !sc);
++            id<MTLTexture> blitSrc = src;
++
++            const bool useXdrCap = hdr_xdr_cap_on() && isEdr
++                && (dst.pixelFormat == MTLPixelFormatRGB10A2Unorm || dst.pixelFormat == MTLPixelFormatBGR10A2Unorm);
++            id<MTLRenderPipelineState> pso = get_blit_pso(st, dst.pixelFormat, useCatmull, useXdrCap);
++            if (!pso) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++
++            id<MTLCommandBuffer> cb = [st->displayQueue commandBuffer];
++            if (!cb) {
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(0);
++                return;
++            }
++
++            if (sc && st->fxOut && src.pixelFormat == dst.pixelFormat) {
++                sc.colorTexture = src;
++                sc.outputTexture = st->fxOut;
++                sc.inputContentWidth = src.width;
++                sc.inputContentHeight = src.height;
++                [sc encodeToCommandBuffer:cb];
++                sc.colorTexture = nil;
++                sc.outputTexture = nil;
++                blitSrc = st->fxOut;
++            }
++
++            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++            rpd.colorAttachments[0].texture = dst;
++            rpd.colorAttachments[0].loadAction = letterboxed ? MTLLoadActionClear : MTLLoadActionDontCare;
++            if (letterboxed) rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
++            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
++            [enc setViewport:vp];
++            [enc setScissorRect:(MTLScissorRect){(NSUInteger)vp.originX, (NSUInteger)vp.originY, vpW, vpH}];
++            [enc setRenderPipelineState:pso];
++            [enc setFragmentTexture:blitSrc atIndex:0];
++            if (useXdrCap) {
++                const float capNits = std::clamp(203.0f * xdrHeadroom, 203.0f, 1600.0f);
++                [enc setFragmentBytes:&capNits length:sizeof(capNits) atIndex:0];
++            }
++            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            [enc endEncoding];
++
++            id<MTLTexture> keepBlitSrc = blitSrc;
++            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++                (void)keepBlitSrc;
++                release_ring_slot(st, slotIdx);
++                if (onComplete) onComplete(done.status == MTLCommandBufferStatusCompleted ? 1 : 0);
++            }];
++
++            if (!st->loggedActive.exchange(true, std::memory_order_relaxed)) {
++                fprintf(stderr,
++                        "[fsr4-pro] ACTIVE: %lux%lu -> Retina %lux%lu (vp=%lux%lu, filter=%s, spatial=%d, presentAtTime=%d, lockHz=%.0f, xdrCap=%d, edr=%d, headroom=%.2f, fmt=%lu)\n",
++                        (unsigned long)src.width, (unsigned long)src.height,
++                        (unsigned long)dst.width, (unsigned long)dst.height,
++                        (unsigned long)vpW, (unsigned long)vpH,
++                        retina_filter_name(filt),
++                        sc ? 1 : 0, present_at_time_on() ? 1 : 0, capHz, useXdrCap ? 1 : 0,
++                        isEdr ? 1 : 0, xdrHeadroom, (unsigned long)dst.pixelFormat);
++            }
++
++            if (due > 0.0) {
++                if (st->clock.statPrevDue > 0.0 && due > st->clock.statPrevDue) {
++                    const double gapMs = (due - st->clock.statPrevDue) * 1000.0;
++                    if (gapMs < st->clock.statMinGapMs) st->clock.statMinGapMs = gapMs;
++                    if (gapMs > st->clock.statMaxGapMs) st->clock.statMaxGapMs = gapMs;
++                }
++                st->clock.statPrevDue = due;
++                st->clock.lastDue = due;
++                [cb presentDrawable:d atTime:due];
++            } else {
++                [cb presentDrawable:d];
++            }
++            [cb commit];
++
++            if (capHz > 0.0) {
++                st->clock.statPresented++;
++                if (st->clock.statWindowStart <= 0.0) {
++                    st->clock.statWindowStart = readyNow;
++                } else if (readyNow - st->clock.statWindowStart >= 5.0) {
++                    const double elapsed = readyNow - st->clock.statWindowStart;
++                    const double outFps = (double)st->clock.statPresented / elapsed;
++                    const double realFps = (st->clock.emaDt > 1e-4) ? (1.0 / st->clock.emaDt) : 0.0;
++                    fprintf(stderr,
++                            "[fsr4-pro] lock%.0f: out=%.1f fps (real=%.1f, 2x=%u, 3x=%u, stale=%u, gap=%.1f..%.1f ms)\n",
++                            capHz, outFps, realFps,
++                            st->clock.statPairs, st->clock.statTriples, st->clock.statStaleDrops,
++                            st->clock.statMinGapMs < 900.0 ? st->clock.statMinGapMs : 0.0,
++                            st->clock.statMaxGapMs);
++                    st->clock.statWindowStart = readyNow;
++                    st->clock.statPresented = 0;
++                    st->clock.statPairs = 0;
++                    st->clock.statTriples = 0;
++                    st->clock.statStaleDrops = 0;
++                    st->clock.statMinGapMs = 999.0;
++                    st->clock.statMaxGapMs = 0.0;
++                }
++            }
++        }
++    });
++}
++
++// Submit a Metal 4 copy (or UI-preserving composite) from D3DMetal's q4 into a private ring texture,
++// then hand off to the decoupled Retina + FG3Clock presenter. Returns true if handled.
++// Note: `onCopyDone` fires as soon as q4 finishes reading srcTex/d1Tex/interTex (in <1 ms),
++// decoupling upstream ExtraSlot3x ticket recycling from WindowServer nextDrawable latency.
++static bool present_mtl4_frame(
++    id<MTLDevice> device,
++    id<MTL4CommandQueue> q4,
++    id gameDrawable,
++    id<MTLTexture> srcTex,
++    id<MTLTexture> d1Tex,
++    id<MTLTexture> interTex,
++    id<MTLRenderPipelineState> uiPSO,
++    FrameKind kind,
++    void (^onCopyDone)(int ok))
++{
++    if (!enabled() || !device || !q4 || !gameDrawable || !srcTex) return false;
++    // Only intercept real game swapchains (skip tiny Wine / HUD helper windows like 340x617).
++    if (srcTex.width < 640 || srcTex.height < 360) return false;
++    SEL layerSel = @selector(layer);
++    if (![gameDrawable respondsToSelector:layerSel]) return false;
++    CAMetalLayer *gameLayer = ((CAMetalLayer *(*)(id, SEL))objc_msgSend)(gameDrawable, layerSel);
++    if (!gameLayer || objc_getAssociatedObject(gameLayer, kRetinaTagKey)) return false;
++
++    State *st = state_for_layer(gameLayer, device);
++    if (!st) return false;
++    schedule_layer_sync(st, gameLayer);
++    if (!st->retinaReady.load(std::memory_order_acquire)) return false;
++    if (gameLayer.framebufferOnly) return false;
++
++    const int slotIdx = acquire_ring_slot(st, srcTex.width, srcTex.height, srcTex.pixelFormat, is_generated_kind(kind));
++    if (slotIdx < 0) return false;
++    id<MTLTexture> dstTex = st->ring[slotIdx].tex;
++
++    const bool useUI = (uiPSO != nil && d1Tex != nil && interTex != nil
++                        && (d1Tex.usage & MTLTextureUsageShaderRead) != 0
++                        && (interTex.usage & MTLTextureUsageShaderRead) != 0
++                        && (srcTex.usage & MTLTextureUsageShaderRead) != 0);
++    if (kind == FrameKind::TripleT2 || kind == FrameKind::QuadT2) {
++        static std::atomic<bool> loggedUi{false};
++        if (!loggedUi.exchange(true, std::memory_order_relaxed)) {
++            fprintf(stderr, "[fsr4-pro] %s HUD preservation %s (uiPSO=%d d1=%d inter=%d)\n",
++                    kind == FrameKind::QuadT2 ? "4x" : "3x",
++                    useUI ? "ACTIVE" : "inactive", uiPSO != nil ? 1 : 0, d1Tex != nil ? 1 : 0, interTex != nil ? 1 : 0);
++        }
++    }
++
++    id<MTL4CommandBuffer> cb = nil;
++    id<MTLSharedEvent> ev = nil;
++    MTLSharedEventListener *evListener = nil;
++    uint64_t sigVal = 0;
++
++    os_unfair_lock_lock(&st->lock);
++    if (!ensure_copy_resources_locked(st)) {
++        os_unfair_lock_unlock(&st->lock);
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++    retire_copies_locked(st);
++    CopySlot *cs = nullptr;
++    for (unsigned i = 0; i < kCopySlots; ++i) {
++        auto &cand = st->copies[(st->nextCopy + i) % kCopySlots];
++        if (!cand.inFlight) {
++            cs = &cand;
++            st->nextCopy = (st->nextCopy + i + 1) % kCopySlots;
++            break;
++        }
++    }
++    if (!cs) {
++        os_unfair_lock_unlock(&st->lock);
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++
++    const std::array<uintptr_t, 5> nextKey = {
++        (uintptr_t)(__bridge void *)srcTex,
++        (uintptr_t)(__bridge void *)dstTex,
++        useUI ? (uintptr_t)(__bridge void *)d1Tex : 0u,
++        useUI ? (uintptr_t)(__bridge void *)interTex : 0u,
++        useUI ? 1u : 0u,
++    };
++    if (cs->resKey != nextKey) {
++        [cs->res removeAllAllocations];
++        [cs->res addAllocation:srcTex];
++        [cs->res addAllocation:dstTex];
++        if (useUI) {
++            [cs->res addAllocation:d1Tex];
++            [cs->res addAllocation:interTex];
++        }
++        [cs->res commit];
++        cs->resKey = nextKey;
++    }
++
++    [cs->alloc reset];
++    [cs->cb beginCommandBufferWithAllocator:cs->alloc];
++    [cs->cb useResidencySet:cs->res];
++
++    bool encoded = false;
++    if (useUI) {
++        cs->rpd.colorAttachments[0].texture = dstTex;
++        id<MTL4RenderCommandEncoder> renc = [cs->cb renderCommandEncoderWithDescriptor:cs->rpd];
++        if (renc) {
++            [renc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment
++                        visibilityOptions:MTL4VisibilityOptionDevice];
++            [renc setRenderPipelineState:uiPSO];
++            [cs->argTable setTexture:srcTex.gpuResourceID atIndex:0];
++            [cs->argTable setTexture:d1Tex.gpuResourceID atIndex:1];
++            [cs->argTable setTexture:interTex.gpuResourceID atIndex:2];
++            [renc setArgumentTable:cs->argTable atStages:MTLRenderStageFragment];
++            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            [renc endEncoding];
++            encoded = true;
++        }
++    } else {
++        id<MTL4ComputeCommandEncoder> cenc = [cs->cb computeCommandEncoder];
++        if (cenc) {
++            [cenc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
++                        visibilityOptions:MTL4VisibilityOptionDevice];
++            [cenc copyFromTexture:srcTex toTexture:dstTex];
++            [cenc endEncoding];
++            encoded = true;
++        }
++    }
++    [cs->cb endCommandBuffer];
++    if (!encoded) {
++        os_unfair_lock_unlock(&st->lock);
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++
++    sigVal = st->nextCopySignal++;
++    cs->signalValue = sigVal;
++    cs->keepD = gameDrawable;
++    cs->keepSrc = srcTex;
++    cs->keepInter = useUI ? interTex : nil;
++    cs->inFlight = true;
++    cb = cs->cb;
++    ev = st->copyEvent;
++    evListener = st->eventListener;
++    os_unfair_lock_unlock(&st->lock);
++
++    // Hold gameDrawable & source textures until q4 finishes copying out of them, then release
++    // immediately (and notify caller so ExtraSlot3x tickets never block on WindowServer).
++    id keepD = gameDrawable;
++    id<MTLTexture> keepSrc = srcTex;
++    id<MTLTexture> keepInter = useUI ? interTex : nil;
++    [ev notifyListener:evListener atValue:sigVal block:^(id<MTLSharedEvent>, uint64_t) {
++        (void)keepD;
++        (void)keepSrc;
++        (void)keepInter;
++        if (onCopyDone) onCopyDone(1);
++    }];
++
++    id<MTL4CommandBuffer> cbs[] = { cb };
++    [q4 commit:cbs count:1];
++    [q4 signalEvent:ev value:sigVal];
++
++    enqueue_present(st, ev, slotIdx, sigVal, kind, 0.0, 0.0, nil);
++    return true;
++}
++
++// ---------- Metal 3 Present Support (D3DM_MTL4=0: MetalFX 2x, --no-framegen, Redstone 2x on M3) ----------
++struct M3Pending {
++    State *st = nullptr;
++    id<MTLSharedEvent> ev = nil;
++    int slotIdx = -1;
++    uint64_t sigVal = 0;
++    FrameKind kind = FrameKind::Single;
++};
++
++static bool prepare_mtl3_frame(
++    id<MTLDevice> device,
++    id<MTLCommandBuffer> cb,
++    id gameDrawable,
++    id<MTLTexture> srcTex,
++    FrameKind kind,
++    M3Pending *out)
++{
++    if (!enabled() || !device || !cb || !gameDrawable || !srcTex || !out) return false;
++    if (srcTex.width < 640 || srcTex.height < 360) return false;
++    SEL layerSel = @selector(layer);
++    if (![gameDrawable respondsToSelector:layerSel]) return false;
++    CAMetalLayer *gameLayer = ((CAMetalLayer *(*)(id, SEL))objc_msgSend)(gameDrawable, layerSel);
++    if (!gameLayer || objc_getAssociatedObject(gameLayer, kRetinaTagKey)) return false;
++
++    State *st = state_for_layer(gameLayer, device);
++    if (!st) return false;
++    schedule_layer_sync(st, gameLayer);
++    if (!st->retinaReady.load(std::memory_order_acquire)) return false;
++    if (gameLayer.framebufferOnly) return false;
++
++    const int slotIdx = acquire_ring_slot(st, srcTex.width, srcTex.height, srcTex.pixelFormat, is_generated_kind(kind));
++    if (slotIdx < 0) return false;
++    id<MTLTexture> dstTex = st->ring[slotIdx].tex;
++
++    id<MTLSharedEvent> ev = nil;
++    uint64_t sigVal = 0;
++    os_unfair_lock_lock(&st->lock);
++    if (!ensure_events_locked(st)) {
++        os_unfair_lock_unlock(&st->lock);
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++    ev = st->m3Event;
++    sigVal = st->nextM3Signal++;
++    os_unfair_lock_unlock(&st->lock);
++
++    id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
++    if (!benc) {
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++    [benc copyFromTexture:srcTex toTexture:dstTex];
++    [benc endEncoding];
++    [cb encodeSignalEvent:ev value:sigVal];
++
++    id keepD = gameDrawable;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++        (void)keepD;
++    }];
++
++    out->st = st;
++    out->ev = ev;
++    out->slotIdx = slotIdx;
++    out->sigVal = sigVal;
++    out->kind = kind;
++    return true;
++}
++
++static void commit_mtl3_frame(const M3Pending &p) {
++    if (!p.st || !p.ev || p.slotIdx < 0) return;
++    enqueue_present(p.st, p.ev, p.slotIdx, p.sigVal, p.kind, 0.0, 0.0, nil);
++}
++
++// ---------- Opt-in ANE Async Recursive 4x Presenter Bridge ----------
++// Uses its own dedicated `st->aneEvent` so ANE signals never race with q4's `st->copyEvent`.
++struct AneTarget {
++    State *st = nullptr;
++    id<MTLSharedEvent> event = nil;
++    int slotIdx = -1;
++    id<MTLTexture> dstTex = nil;
++    uint64_t signalValue = 0;
++};
++
++static bool acquire_ane_target(id<MTLDevice> device, CAMetalLayer *gameLayer,
++                               NSUInteger w, NSUInteger h, MTLPixelFormat fmt, AneTarget *out) {
++    if (!enabled() || !device || !gameLayer || !out) return false;
++    if (objc_getAssociatedObject(gameLayer, kRetinaTagKey)) return false;
++    State *st = state_for_layer(gameLayer, device);
++    if (!st) return false;
++    schedule_layer_sync(st, gameLayer);
++    if (!st->retinaReady.load(std::memory_order_acquire)) return false;
++    const int slotIdx = acquire_ring_slot(st, w, h, fmt, false);
++    if (slotIdx < 0) return false;
++
++    uint64_t sigVal = 0;
++    id<MTLSharedEvent> ev = nil;
++    os_unfair_lock_lock(&st->lock);
++    if (!ensure_events_locked(st)) {
++        os_unfair_lock_unlock(&st->lock);
++        release_ring_slot(st, slotIdx);
++        return false;
++    }
++    sigVal = st->nextAneSignal++;
++    ev = st->aneEvent;
++    os_unfair_lock_unlock(&st->lock);
++
++    out->st = st;
++    out->slotIdx = slotIdx;
++    out->dstTex = st->ring[slotIdx].tex;
++    out->event = ev;
++    out->signalValue = sigVal;
++    return true;
++}
++
++static void commit_ane_target(const AneTarget &t, FrameKind kind, void (^onComplete)(int ok)) {
++    if (!t.st || t.slotIdx < 0) return;
++    enqueue_present(t.st, t.event ? t.event : t.st->aneEvent, t.slotIdx, t.signalValue, kind, 0.0, 0.0, onComplete);
++}
++
++static void abort_ane_target(const AneTarget &t) {
++    if (!t.st || t.slotIdx < 0) return;
++    release_ring_slot(t.st, t.slotIdx);
++}
++
++// Fast 0.05 ms Metal 4 copy of a game swapchain drawable into an ANE job's private texture
++// on D3DMetal's own q4, signaling `signalEvent = signalValue` and releasing the drawable cleanly.
++static bool copy_drawable_mtl4(id<MTLDevice> device, id<MTL4CommandQueue> q4, id gameDrawable,
++                               id<MTLTexture> srcTex, id<MTLTexture> dstTex,
++                               id<MTLSharedEvent> signalEvent, uint64_t signalValue) {
++    if (!enabled() || !device || !q4 || !gameDrawable || !srcTex || !dstTex || !signalEvent) return false;
++    if (srcTex.width != dstTex.width || srcTex.height != dstTex.height || srcTex.pixelFormat != dstTex.pixelFormat)
++        return false;
++    SEL layerSel = @selector(layer);
++    if (![gameDrawable respondsToSelector:layerSel]) return false;
++    CAMetalLayer *gameLayer = ((CAMetalLayer *(*)(id, SEL))objc_msgSend)(gameDrawable, layerSel);
++    if (!gameLayer || objc_getAssociatedObject(gameLayer, kRetinaTagKey)) return false;
++
++    State *st = state_for_layer(gameLayer, device);
++    if (!st) return false;
++    schedule_layer_sync(st, gameLayer);
++    if (!st->retinaReady.load(std::memory_order_acquire)) return false;
++    if (gameLayer.framebufferOnly) return false;
++
++    id<MTL4CommandBuffer> cb = nil;
++    id<MTLSharedEvent> retireEv = nil;
++    MTLSharedEventListener *evListener = nil;
++    uint64_t retireSig = 0;
++
++    os_unfair_lock_lock(&st->lock);
++    if (!ensure_copy_resources_locked(st)) {
++        os_unfair_lock_unlock(&st->lock);
++        return false;
++    }
++    retire_copies_locked(st);
++    CopySlot *cs = nullptr;
++    for (unsigned i = 0; i < kCopySlots; ++i) {
++        auto &cand = st->copies[(st->nextCopy + i) % kCopySlots];
++        if (!cand.inFlight) {
++            cs = &cand;
++            st->nextCopy = (st->nextCopy + i + 1) % kCopySlots;
++            break;
++        }
++    }
++    if (!cs) {
++        os_unfair_lock_unlock(&st->lock);
++        return false;
++    }
++    const std::array<uintptr_t, 5> nextKey = {
++        (uintptr_t)(__bridge void *)srcTex,
++        (uintptr_t)(__bridge void *)dstTex,
++        0u, 0u, 2u,
++    };
++    if (cs->resKey != nextKey) {
++        [cs->res removeAllAllocations];
++        [cs->res addAllocation:srcTex];
++        [cs->res addAllocation:dstTex];
++        [cs->res commit];
++        cs->resKey = nextKey;
++    }
++    [cs->alloc reset];
++    [cs->cb beginCommandBufferWithAllocator:cs->alloc];
++    [cs->cb useResidencySet:cs->res];
++    id<MTL4ComputeCommandEncoder> cenc = [cs->cb computeCommandEncoder];
++    if (!cenc) {
++        [cs->cb endCommandBuffer];
++        os_unfair_lock_unlock(&st->lock);
++        return false;
++    }
++    [cenc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
++    [cenc copyFromTexture:srcTex toTexture:dstTex];
++    [cenc endEncoding];
++    [cs->cb endCommandBuffer];
++
++    retireSig = st->nextCopySignal++;
++    cs->signalValue = retireSig;
++    cs->keepD = gameDrawable;
++    cs->keepSrc = srcTex;
++    cs->keepInter = dstTex;
++    cs->inFlight = true;
++    cb = cs->cb;
++    retireEv = st->copyEvent;
++    evListener = st->eventListener;
++    os_unfair_lock_unlock(&st->lock);
++
++    id keepD = gameDrawable;
++    [retireEv notifyListener:evListener atValue:retireSig block:^(id<MTLSharedEvent>, uint64_t) {
++        (void)keepD;
++    }];
++
++    id<MTL4CommandBuffer> cbs[] = { cb };
++    [q4 commit:cbs count:1];
++    [q4 signalEvent:retireEv value:retireSig];
++    [q4 signalEvent:signalEvent value:signalValue];
++    return true;
++}
++
++} // namespace fsr4_pro

@@ -15,7 +15,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent / "redstone"
 PATCHES = [Path(__file__).resolve().parent / "patches" / name
-           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch", "fsr4-redstone-4x.patch")]
+           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch",
+                        "fsr4-redstone-4x.patch", "fsr4-retina-display.patch")]
 HOOK = "libfsr4hook.dylib"
 FILES_OF = (HOOK, "build/anr_helpers.metal", "network/redstone.json", "network/plan.json")
 RECEIPT = "redstone-installed"
@@ -205,7 +206,9 @@ def launch_env(folder: Path, environ, *, upscaler: bool) -> dict[str, str]:
     if not upscaler:
         # The hook needs a root to load. Tell it to leave MetalFX's upscaler alone.
         env.update(FSR4_ROOT=str(folder), FSR4_REPLACE="0", FSR4_SETTINGS="none", FSR4_PANEL="0")
-    for key in ("FSR4_REDSTONE_4X", "FSR4_REDSTONE_ANE", "FSR4_REDSTONE_ENGINE_LIB", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP"):
+    for key in ("FSR4_REDSTONE_4X", "FSR4_REDSTONE_ANE", "FSR4_REDSTONE_ENGINE_LIB",
+                "FSR4_RETINA_UPSCALE", "FSR4_RETINA_FILTER", "FSR4_PRESENT_AT_TIME",
+                "FSR4_HDR_XDR_CAP", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP"):
         if environ.get(key):
             env[key] = environ[key]
     return env
