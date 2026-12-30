@@ -50,7 +50,7 @@ Every single generated frame (`I_0.25`, `I_0.50`, `I_0.75`) receives full neural
 
 4. **HUD Preservation & Flicker-Free In-World Prompts Across All 4 Frames:**
    - `redstone_live.mm` exports `I_0.25` to the primary output, `I_0.50` to `slot.extraOut`, `I_0.75` to `slot.extraOut2`, and snapshots `I_0.25` into `slot.interOut` for HUD/UI extraction.
-   - `anr_metalfx.mm` (`fsr4_redstone_on_present_event_4x`, events `5`/`6`) presents `I_0.25 → I_0.50 → I_0.75 → Real` in order, stamping clean UI onto both `I_0.50` and `I_0.75` via an upgraded single-pass `anr_present_ui_fs` (exact 1:1 texel diff, tight `0.0012–0.0040` 10-bit PQ threshold, 8-way + 2 px stroke fill to stop thin in-world prompt flickering, and dark-translucent alpha recovery so the 3D scene moves smoothly behind translucent HUD boxes).
+   - `anr_metalfx.mm` (`fsr4_redstone_on_present_event_4x`, events `5`/`6`) presents `I_0.25 → I_0.50 → I_0.75 → Real` in order, stamping clean UI onto both `I_0.50` and `I_0.75` via an upgraded single-pass `anr_present_ui_fs` (exact 1:1 texel diff, tight `0.0012–0.0040` 10-bit PQ threshold, and 8-way + 2 px stroke fill to stop thin in-world prompt flickering while keeping opaque HUD 100% solid).
    - For full 83-minute M5 Pro telemetry, thermal stability, and visual notes (including very minor remaining artifacts such as base-FPS minimap cadence and slight high-speed ghosting), see [docs/macos-redstone-4x-performance.md](macos-redstone-4x-performance.md).
 
 5. **Zero-Regression Opt-In Isolation:**

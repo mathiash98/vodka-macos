@@ -62,14 +62,13 @@ Even in **Automatic power mode**, sustained real FPS drifted by only **~7% (`~1.
 
 ## Visual Quality, HUD Flicker Fix & Minor Remaining Artifacts
 
-### Fixed in This PR: In-World UI Prompt Flicker & Translucent HUD Backing Stutter
-During long-run testing, panning across bright sky or asphalt occasionally caused thin 1–2 px in-world prompts to flicker and froze the `t = 0.25` 3D background inside semi-transparent dark HUD backings across `I_0.50` / `I_0.75`.
+### Fixed in This PR: In-World UI Prompt Flicker
+During long-run testing, panning across bright sky or asphalt occasionally caused thin 1–2 px in-world prompts to flicker on `I_0.50` / `I_0.75`.
 
 **Root cause & single-pass fix (`src/anr/anr_helpers.metal` — `anr_present_ui_fs`):**
 1. **Exact 1:1 texel diff + tight 10-bit PQ threshold (`0.0012–0.0040`):** The previous `0.004–0.014` linear-sampled threshold corresponded to up to ~15% luminance in 10-bit HDR10 PQ, dropping subtle prompt strokes whenever they crossed matching backgrounds. Switching to exact `tex.read(gid)` (when dimensions match 1:1) with a `0.0012–0.0040` threshold eliminates coincidence dropouts.
-2. **8-way + 2 px stroke interior fill:** Extends opposite-neighbor interior fill to diagonals and 2-texel spans so thin in-world icons and letters stay solid while keeping a `0 px` outer halo.
-3. **Dark translucent backing alpha recovery:** Where HUD uniformly darkens the background (`d = (1 - a) * i`), recovers exact transmission `(1 - a)` and applies `e * (1 - a)` onto `I_0.50` / `I_0.75` so the 3D scene moves smoothly at 80+ FPS behind translucent prompt pills and compass bars.
-4. **Zero extra overhead:** Fused directly into the existing `anr_present_ui_fs` pass (`0` extra textures, `0` extra VRAM, `0` extra GPU passes).
+2. **8-way + 2 px stroke interior fill:** Extends opposite-neighbor interior fill to diagonals and 2-texel spans so thin in-world icons and letters stay solid while keeping a `0 px` outer halo and keeping opaque HUD (such as the minimap over bright sunlit concrete) 100% solid.
+3. **Zero extra overhead:** Fused directly into the existing `anr_present_ui_fs` pass (`0` extra textures, `0` extra VRAM, `0` extra GPU passes).
 
 ### Very Minor Remaining Artifacts
 Overall image quality is remarkably clean and stable; the only remaining visual artifacts observed across 83 minutes are **very minor**:
