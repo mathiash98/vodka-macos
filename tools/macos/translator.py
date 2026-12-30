@@ -270,6 +270,10 @@ def main(argv=None):
                         help="game frame-rate cap for --play (CrossArch default uncapped). Rosetta accepts 20, 30, 40 or 60")
     parser.add_argument("--borderless", action="store_true",
                         help="start the --play window borderless fullscreen instead of windowed")
+    parser.add_argument("--retina-display", action="store_true",
+                        help="opt-in Retina Display Toggle: native Retina presentation with anti-ringing "
+                             "Catmull-Rom scaling and smooth pacing (~0 FPS cost; works on 60 Hz and 120 Hz "
+                             "Apple displays across Redstone 2x/3x/4x, MetalFX 2x, and --no-framegen)")
     parser.add_argument("--prewarm", action="store_true",
                         help="with --play, prepare all shaders first and preload all pipelines during startup")
     parser.add_argument("--draw-history", type=Path, metavar="DIR",
@@ -317,8 +321,8 @@ def main(argv=None):
     if args.low_memory or args.no_framegen:
         if not args.play or args.benchmark or args.series_x and (args.low_memory or args.framegen):
             parser.error("--low-memory requires normal Series S play. --no-framegen requires normal play without a frame generator.")
-    if (args.fps or args.borderless) and (not args.play or args.benchmark):
-        parser.error("--fps and --borderless are only available for normal play")
+    if (args.fps or args.borderless or args.retina_display) and (not args.play or args.benchmark):
+        parser.error("--fps, --borderless and --retina-display are only available for normal play")
     if (args.ram_profile or args.draw_distance) and not args.series_s:
         parser.error("--ram-profile and --draw-distance require --series-s")
     if args.series_s and (not args.play or not args.arm64ec or args.series_x
@@ -383,6 +387,9 @@ def main(argv=None):
         else:
             args.redstone = "2x"
     if args.redstone:
+        fsr4_env = {**fsr4_env, "VODKA_REDSTONE_HOME": str(HOME)}
+    elif args.retina_display and redstone_setup.installed(HOME) is not None:
+        # Load the patched hook dylib for Retina Display Toggle without enabling Redstone FG.
         fsr4_env = {**fsr4_env, "VODKA_REDSTONE_HOME": str(HOME)}
     if args.prewarm and not args.play:
         parser.error("--prewarm requires --play")
@@ -541,6 +548,16 @@ def main(argv=None):
         print(f"Output {picture['LARP_RESOLUTION']} • render scale {picture['LARP_UPSCALER_SCALE']} • {cap}", flush=True)
     if args.borderless:
         overrides["LARP_DISPLAY_MODE"] = "borderless"
+    if args.retina_display:
+        overrides.update(
+            FSR4_RETINA_UPSCALE="1",
+            FSR4_PRESENT_AT_TIME="1",
+            FSR4_RETINA_FILTER=os.environ.get("FSR4_RETINA_FILTER") or "catmull",
+            FSR4_HDR_XDR_CAP=os.environ.get("FSR4_HDR_XDR_CAP") or "0",
+            LARP_MACOS_PACING="0",
+        )
+        if not args.redstone:
+            overrides["FSR4_FG"] = "metalfx"
     if launch:
         if native_host:
             overrides["VODKA_PROFILE"] = "release"
@@ -598,11 +615,11 @@ def main(argv=None):
     env["VODKA_FXC"] = str(fxc)
     if args.play:
         env.update(fsr4_env)
-        # Metal 3 has the steadier frame times. FSR 4 encoded inline and Redstone 4x need Metal 4.
+        # Metal 3 has the steadier frame times. FSR 4 encoded inline, Redstone 4x, and Retina Display Toggle prefer Metal 4.
         metal4 = os.environ.get("D3DM_MTL4")
         if metal4 in ("0", "1"):
             env["D3DM_MTL4"] = metal4
-        elif os.environ.get("LARP_MACOS_FSR4_INLINE") == "1" or args.redstone == "4x":
+        elif os.environ.get("LARP_MACOS_FSR4_INLINE") == "1" or args.redstone == "4x" or args.retina_display:
             env["D3DM_MTL4"] = "1"
         # On Metal 3 the MetalFX interpolator fails with 0xbad00000 without a real output.
         if env.get("D3DM_MTL4") == "0":
@@ -630,6 +647,7 @@ def main(argv=None):
                 "FSR4_FG", "FSR4_REDSTONE_ROOT", "FSR4_REDSTONE_WAY",
                 "FSR4_ANR_PACING", "FSR4_REDSTONE3X_HAIR_GUARD",
                 "FSR4_REDSTONE_4X", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP",
+                "FSR4_RETINA_UPSCALE", "FSR4_RETINA_FILTER", "FSR4_PRESENT_AT_TIME", "FSR4_HDR_XDR_CAP",
                 "FSR4_ANR_WHITE_NITS", "FSR4_ANR_RUNTIME",
                 "LARP_TEMPO_RT", "LARP_TEMPO_PACK", "LARP_TEMPO_REFLECT_RAYS",
                 "LARP_RT_LIGHT_HISTORY", "LARP_RT_HIT_LIGHT", "LARP_RT_REFLECTION_HISTORY",

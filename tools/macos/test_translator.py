@@ -304,6 +304,24 @@ class Comparison(unittest.TestCase):
                     x = run.call_args.kwargs["env"]
                     self.assertEqual(ready4x.call_args.args[2:], ("1920x1080", "4x"))
                     self.assertEqual((x["FSR4_FG"], x["FSR4_REDSTONE_4X"], x["D3DM_MTL4"]), ("redstone3x", "1", "1"))
+                    # Retina Display Toggle works with Redstone 4x, Redstone 2x, MetalFX 2x, and --no-framegen
+                    t.main(["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--redstone4x", "--retina-display"])
+                    x = run.call_args.kwargs["env"]
+                    self.assertEqual((x["FSR4_RETINA_UPSCALE"], x["FSR4_PRESENT_AT_TIME"], x["FSR4_RETINA_FILTER"],
+                                      x["FSR4_HDR_XDR_CAP"], x["LARP_MACOS_PACING"], x["D3DM_MTL4"], x["FSR4_FG"]),
+                                     ("1", "1", "catmull", "0", "0", "1", "redstone3x"))
+                redstone2x = {"VODKA_REDSTONE_HOME": "/rs", "FSR4_FG": "redstone"}
+                with patch.object(t.redstone_setup, "settings", return_value=redstone2x):
+                    t.main(["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--redstone", "--retina-display"])
+                    x = run.call_args.kwargs["env"]
+                    self.assertEqual((x["FSR4_FG"], x["FSR4_RETINA_UPSCALE"], x["D3DM_MTL4"]), ("redstone", "1", "1"))
+                with patch.object(t.redstone_setup, "installed", return_value=self.root / "redstone-test"):
+                    for extra in (["--series-x", "--framegen"], ["--series-x", "--no-framegen"]):
+                        t.main(["crossarch", "--wine", "arm", "--output", "1080p", *extra, "--play", "--retina-display"])
+                        x = run.call_args.kwargs["env"]
+                        self.assertEqual((x["VODKA_REDSTONE_HOME"], x["FSR4_FG"], x["FSR4_RETINA_UPSCALE"],
+                                          x["FSR4_PRESENT_AT_TIME"], x["D3DM_MTL4"]),
+                                         (str(self.root), "metalfx", "1", "1", "1"))
                 with patch.object(t.redstone_setup, "settings", return_value=redstone) as ready:
                     for series, size, output in ((["--series-x"], "1080p", "1920x1080"), ([], "4k", "3840x2160"),
                                                  (["--series-x", "--1440p"], "1080p", "2304x1440"), ([], "qhd", "2560x1440")):

@@ -8,7 +8,7 @@ import sys
 
 def prepare_graphics(python, args):
     """Set up what this launch uses by default. Benchmarks only get what they name."""
-    redstone = any(flag in args for flag in ("--auto-redstone", "--redstone", "--redstone3x", "--redstone4x"))
+    redstone = any(flag in args for flag in ("--auto-redstone", "--redstone", "--redstone3x", "--redstone4x", "--retina-display"))
     if "--benchmark" in args:
         fsr4 = "--fsr4" in args and args[args.index("--fsr4") + 1:][:1] == ["full-rg"] and "--fsr4-src" not in args
     else:
