@@ -94,7 +94,8 @@ class Pressure(unittest.TestCase):
 
         def row(seconds, heat, swap, pressure):
             return json.dumps(dict(utc=utc(seconds), heat=heat, pressure=pressure,
-                                   swap_in=None, swap_out=swap * 2**20, compressed=2**30)) + "\n"
+                                   swap_in=None, swap_out=swap * 2**20, compressed=2**30,
+                                   decompressions=swap * 2**21)) + "\n"
 
         hitches = [dict(when=utc(s)) for s in (1.5, 2.5, 3.5)]
         report = dict(start=utc(1), end=utc(5), worst_logged=hitches)
@@ -106,6 +107,8 @@ class Pressure(unittest.TestCase):
         self.assertEqual(report["host"], dict(samples=3, peaks=dict(heat=2, pressure=2, compressed=2**30)))
         self.assertEqual(hitches[0]["host"]["swap_out_mib"], 9)
         self.assertIsNone(hitches[0]["host"]["swap_in_mib"])
+        self.assertEqual(hitches[0]["host"]["decompressions_mib"], 18)
+        self.assertIsNone(hitches[0]["host"]["compressions_mib"])  # older logs have none
         self.assertIsNone(hitches[1]["host"]["swap_out_mib"])
         self.assertIsNone(hitches[1]["host"]["heat"])
         self.assertNotIn("host", hitches[2])

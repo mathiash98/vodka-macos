@@ -56,7 +56,10 @@ class Host:
                     pressure=pressure.value if status == 0 else None,
                     swap_in=vm.swapins * self.page if ok else None,
                     swap_out=vm.swapouts * self.page if ok else None,
-                    compressed=vm.compressor * self.page if ok else None)
+                    compressed=vm.compressor * self.page if ok else None,
+                    # A Mac can stall on these with no swap at all.
+                    compressions=vm.compressions * self.page if ok else None,
+                    decompressions=vm.decompressions * self.page if ok else None)
 
 
 class UsageV0(C.Structure):
@@ -214,8 +217,8 @@ def correlate(path, report, *, benchmark=False):
                                         interval_s=round(seconds, 3))
                             if row.get("game_footprint_bytes") is not None:
                                 info["game_footprint_bytes"] = row["game_footprint_bytes"]
-                            for key in ("swap_in", "swap_out"):
-                                a, b = old[key], row[key]
+                            for key in ("swap_in", "swap_out", "compressions", "decompressions"):
+                                a, b = old.get(key), row.get(key)
                                 valid = a is not None and b is not None and a <= b
                                 info[key + "_mib"] = round((b - a) / 2**20, 2) if valid else None
                             hitch["host"] = info
