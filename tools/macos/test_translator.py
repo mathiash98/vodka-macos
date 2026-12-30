@@ -179,6 +179,7 @@ class Comparison(unittest.TestCase):
                 LARP_MACOS_AUDIO_STEADY="1", LARP_MACOS_FG_COLOR_GUARD="1", LARP_METALFX_FG_GUARD="0",
                 FSR4_MODEL="i8mpp", FSR4_RCAS="1", FSR4_HOOK_LOG="/tmp/hook.log",
                 FSR4_FG="redstone3x", FSR4_ANR_PACING="120", FSR4_REDSTONE3X_HAIR_GUARD="1",
+                FSR4_REDSTONE_4X="1", FSR4_LOCK_60="1", FSR4_OUTPUT_CAP="60",
                 FSR4_REDSTONE_ROOT="/tmp/redstone-402",
                 LARP_TEMPO_RT="1", LARP_TEMPO_PACK="1", LARP_RAY_BIN_OPT="1",
                 LARP_HALVES_LOCAL_FOR="known", LARP_LDS_WAITS="1", LARP_GUARDED_SELECTS="1",
@@ -297,6 +298,13 @@ class Comparison(unittest.TestCase):
                         self.assertEqual((x["VODKA_REDSTONE_HOME"], x["FSR4_FG"]), (str(self.root), "redstone3x"))
                         self.assertEqual((x["LARP_FRAME_GENERATION"], x["LARP_FRAME_GENERATOR"]), ("2x", "dlss"))
                         self.assertEqual((x["LARP_MACOS_SETTLE"], x["VODKA_FSR4"]), ("0", "full-rg"))
+                redstone4x = {"VODKA_REDSTONE_HOME": "/rs", "FSR4_FG": "redstone3x", "FSR4_REDSTONE_4X": "1"}
+                with patch.object(t.redstone_setup, "settings", return_value=redstone4x) as ready4x:
+                    t.main(["crossarch", "--wine", "arm", "--output", "1080p", "--series-x", "--play", "--redstone4x"])
+                    x = run.call_args.kwargs["env"]
+                    self.assertEqual(ready4x.call_args.args[2:], ("1920x1080", "4x"))
+                    self.assertEqual((x["FSR4_FG"], x["FSR4_REDSTONE_4X"], x["D3DM_MTL4"]), ("redstone3x", "1", "1"))
+                with patch.object(t.redstone_setup, "settings", return_value=redstone) as ready:
                     for series, size, output in ((["--series-x"], "1080p", "1920x1080"), ([], "4k", "3840x2160"),
                                                  (["--series-x", "--1440p"], "1080p", "2304x1440"), ([], "qhd", "2560x1440")):
                         for why in (None, "Redstone cannot."):

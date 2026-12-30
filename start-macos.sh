@@ -54,6 +54,7 @@ CrossArch play options
   ./start-macos.sh --setup-redstone        Set up AMD Redstone and FSR 4 now, or again
   --play [--series-x] --redstone           Redstone at 2x, or an error where it cannot be used
   --play [--series-x] --redstone3x         Redstone at 3x, two generated frames for each real one
+  --play [--series-x] --redstone4x         Opt-in Redstone recursive 4x (three neural frames per real one)
   --play --fsr4 MODE [--fsr4-src PATH]     Optional upscaler, see docs/macos.md
   --play --check | --play --probe
 Benchmark options
@@ -240,9 +241,9 @@ if [ "${1:-}" = --play ]; then
                 shift 2
                 continue ;;
             --1440p) wide=--1440p; shift; continue ;;
-            --framegen|--mvfg|--settle|--redstone|--redstone3x)
+            --framegen|--mvfg|--settle|--redstone|--redstone3x|--redstone4x)
                 if [ -n "$framegen" ] && [ "$framegen" != "$1" ]; then
-                    echo "Choose one of --framegen, --mvfg, --settle, --redstone or --redstone3x." >&2
+                    echo "Choose one of --framegen, --mvfg, --settle, --redstone, --redstone3x or --redstone4x." >&2
                     exit 2
                 fi
                 framegen=$1; shift; continue ;;
@@ -364,6 +365,7 @@ if [ "${1:-}" = --play ]; then
             if [ "$framegen" = --settle ]; then frames="settle 2x requested"; fi
             if [ "$framegen" = --redstone ] || [ "$framegen" = --auto-redstone ]; then frames="AMD Redstone 2x requested"; fi
             if [ "$framegen" = --redstone3x ]; then frames="AMD Redstone 3x requested"; fi
+            if [ "$framegen" = --redstone4x ]; then frames="AMD Redstone 4x requested"; fi
             echo "Series X • CrossArch${native:+ + ARM64EC} • output $size • $render • hardware RT • $rate • $frames"
         else
             if [ -n "$series_s" ]; then

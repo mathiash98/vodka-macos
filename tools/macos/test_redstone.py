@@ -35,6 +35,23 @@ class Redstone(unittest.TestCase):
     def test_settings_refuse_what_cannot_work(self):
         got = rs.settings(self.home, {}, "2520x1080", "3x")
         self.assertEqual(got, {"VODKA_REDSTONE_HOME": str(self.home), "FSR4_FG": "redstone3x"})
+        got4x = rs.settings(self.home, {}, "1920x1080", "4x")
+        self.assertEqual(got4x, {"VODKA_REDSTONE_HOME": str(self.home), "FSR4_FG": "redstone3x", "FSR4_REDSTONE_4X": "1"})
+        engine = self.folder / "redstone-engine.dylib"
+        with patch.object(rs, "ensure_ane", return_value=engine) as ane_mock:
+            got_ane = rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1"}, "1920x1080", "4x")
+            ane_mock.assert_called_once_with(self.folder, "1920x1080")
+            self.assertEqual(got_ane, {
+                "VODKA_REDSTONE_HOME": str(self.home),
+                "FSR4_FG": "redstone3x",
+                "FSR4_REDSTONE_4X": "1",
+                "FSR4_REDSTONE_ANE": "1",
+                "FSR4_REDSTONE_ENGINE_LIB": str(engine),
+            })
+        with patch.object(rs, "ensure_ane", return_value=None):
+            got_fb = rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1"}, "1920x1080", "4x")
+            self.assertNotIn("FSR4_REDSTONE_ANE", got_fb)
+            self.assertEqual(got_fb["FSR4_REDSTONE_4X"], "1")
         for environ, output in (({}, "1600x900"), ({"LARP_MACOS_FSR4_INLINE": "1"}, "1920x1080")):
             with self.assertRaises(ValueError):
                 rs.settings(self.home, environ, output, "2x")
