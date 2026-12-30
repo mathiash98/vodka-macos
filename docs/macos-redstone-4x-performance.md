@@ -74,3 +74,39 @@ During long-run testing, panning across bright sky or asphalt occasionally cause
 Overall image quality is remarkably clean and stable; the only remaining visual artifacts observed across 83 minutes are **very minor**:
 - **Minimap / top compass update rate:** Because the title draws its separate 2D UI plane once per real game frame (~20 Hz), rotating minimap content and scrolling compass ticks step at base real FPS while the 3D world glides at 4x (~80 Hz). This matches standard post-FG HUD compositing on Windows DLSS/FSR FG and keeps all HUD text and minimap perimeter icons 100% sharp without icon warping.
 - **Minor ghosting at very high vehicle speeds:** Occasional slight disocclusion/ghosting can still appear briefly at very high driving speeds or rapid camera whips when base real FPS drops into the mid-teens, though substantially reduced compared to 3x and free of severe warping or border-box artifacts.
+
+---
+
+## Apple Neural Engine (ANE) Recursive 4x Offload (M5 Pro)
+
+To eliminate the GPU shader-core cost of running 3 full neural passes per real frame, this PR also adds an **opt-in, reversible Apple Neural Engine (ANE) offload (`FSR4_REDSTONE_ANE=1`, off by default)** that runs all 3 Recursive 4x passes asynchronously on Apple Silicon's dedicated 16-core ANE via zero-copy FP16 `IOSurface` textures (`redstone-engine.dylib`), while D3DMetal's main `MTL4CommandQueue` immediately moves on to render frame `n+1`.
+
+### 1. Offline Verification & GPU Time Savings (`1920×1080`, M5 Pro, 10-Frame Avg)
+
+| Mode | GPU Time / Real Frame | ANE Time (3 passes) | Total Worker | Pixel MAE vs GPU MPP | NaNs |
+|---|---:|---:|---:|---:|---:|
+| **GPU MPP Recursive 4x** (`way=m5`) | `6.28 ms` | — | — | baseline | `0` |
+| **ANE Recursive 4x** (`FSR4_REDSTONE_ANE=1`) | **`2.48 ms` (`-60.4%`, saves `3.80 ms`)** | `13.29 ms` | `18.80 ms` | **`0.00001–0.00002`** | `0` |
+
+- **Standalone Core ML check (`neural.sh`, `1920×1080`):** `4.30 ms` / pass (`1.45 ms` Stage-1 flow + `2.85 ms` Stage-2 blend, `p99 = 4.54 ms`, `35 MB` RAM, `2.01%` off CPU reference → PASS).
+- **Moving-geometry + moving-shadow centroids (expected `591.50` / `603.50` / `615.50`):**
+  - GPU MPP 4x: `591.83` / `603.40` / `615.44` (shadows `592.16` / `603.52` / `612.73`)
+  - ANE 4x: `591.77` / `603.43` / `615.45` (shadows `592.08` / `603.12` / `612.42`)
+
+### 2. Live Gameplay Comparison (M5 Pro, Automatic Power Mode, Identical Settings)
+
+Compared directly against the 83.1-minute GPU MPP 4x run at virtually identical average scene complexity (`~5,360` vs `5,374` draws/frame), across **8,040+ ANE 4x quads (`32,160+` displayed frames)** with **0 errors, 0 fallbacks, and 0 visual regressions**:
+
+| Metric | **ANE Recursive 4x** (`6.3 min`, `5,360` draws) | **GPU MPP 4x** (`83m`, `5,374` draws) | **Delta (ANE vs GPU MPP)** |
+|---|---:|---:|---:|
+| **Real FPS (Average)** | **`22.06` FPS (`88.2` @ 4x)** | `19.77` FPS (`79.1` @ 4x) | **`+2.29` real FPS (`+11.6%` / `+9.1` displayed FPS)** |
+| **Real FPS (Median)** | **`21.70` FPS (`86.8` @ 4x)** | `19.64` FPS (`78.6` @ 4x) | **`+2.06` real FPS (`+10.5%`)** |
+| **p90 Peak Real FPS** | **`27.77` FPS (`111.1` @ 4x)** | `23.94` FPS (`95.8` @ 4x) | **`+3.83` real FPS (`+16.0%`)** |
+| **p10 Low Real FPS** | **`17.53` FPS (`70.1` @ 4x)** | `15.90` FPS (`63.6` @ 4x) | **`+1.63` real FPS (`+10.3%`)** |
+| **Real Frame Time** | **`45.33 ms`** | `50.59 ms` | **`-5.26 ms` / real frame** |
+| **Title FG CPU (`fg_avg_ms`)** | **`0.65 ms`** | `1.10 ms` | **`-41%` lower CPU overhead** |
+| **>100 ms Hitches / Min** | **`1.27 / min`** (`8` total) | `2.86 / min` | **`-55%` fewer >100 ms hitches** |
+| **>250 ms / >500 ms / >1 s** | **`0 / 0 / 0`** | `5 / 1 / 0` | **Zero major hitches** |
+
+- **ANE worker headroom:** `14.8 ms` cold → `22.1 ms` warm for all 3 passes (`21.5–28.4 ms` total worker including GPU acts), staying **17–24 ms ahead** of the `45 ms` real frame budget across all `8,040+` quads.
+- **Reversibility:** Set `FSR4_REDSTONE_ANE=0` (or leave unset) to disable completely — zero Core ML libraries are loaded and the GPU MPP Recursive 4x path runs unchanged.

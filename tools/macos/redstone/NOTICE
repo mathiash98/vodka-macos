@@ -1,12 +1,16 @@
 Contains parts of HybridMac by bobaknabe,
 https://github.com/TheHandsomeShr3k/HybridMac
 
-The converter, the network text and smoke.sh in this folder come from HybridMac
-fd14518 (GPL-3.0-or-later, with the additional terms under section 7 in
-HybridMac's own NOTICE). They were changed for vodka-macos on 28 December 2026:
-more output sizes in layout.py, other names for the settings, and headers that
-lie beside smoke.sh. The names above say where the parts come from. They do not
-mean that their author supports or endorses this program.
+The converter, the network text, the Apple Neural Engine (ANE) Core ML converter
+(coreml.py, neural.py, neural_text.py, engine.sh, redstone-engine.h,
+redstone-neural.h, redstone-moves.h, redstone-spare.h, redstone-deadline.h) and
+smoke.sh in this folder come from HybridMac by bobaknabe (GPL-3.0-or-later, with
+the additional terms under section 7 in HybridMac's own NOTICE; ANE idea and
+first working version by 6e656f73, HybridMac issue 73). They were changed for
+vodka-macos in December 2026: more output sizes in layout.py, other names for the
+settings, and headers that lie beside smoke.sh and engine.sh. The names above say
+where the parts come from. They do not mean that their author supports or endorses
+this program.
 
 The hook that runs the network in the game is built from
 ../patches/fsr4-redstone-fg.patch. Its redstone_net.h and redstone_camera.h also

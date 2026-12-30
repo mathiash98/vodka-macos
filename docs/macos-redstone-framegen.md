@@ -14,7 +14,8 @@ All three Redstone multipliers are user-selectable and strictly opt-in beyond th
 |---|---|---|---|---|---|
 | **Redstone 2x** *(default)* | `--redstone` (default for `--play`) | Single native AMD Redstone `t = 0.50` pass | 1 | `~2.64 ms` | Lowest GPU overhead, Metal 3 & Metal 4, 60 Hz or 120 Hz |
 | **Redstone 3x** *(fully supported)* | `--redstone3x` (`FSR4_FG=redstone3x`) | Single `t = 0.50` pass + flow-guided `t = 1/3, 2/3` synthesis + hair guard (`FSR4_REDSTONE3X_HAIR_GUARD=1`) | 1 + 2 synth | `~3.02 ms` | High smoothness on Metal 3 or Metal 4 with low GPU cost |
-| **Redstone 4x** *(new opt-in)* | `--redstone4x` (`FSR4_FG=redstone3x`, `FSR4_REDSTONE_4X=1`) | **True Recursive `t = 0.50` (`2x → 2x`)**: 3 full unmodified AMD Redstone passes (`I_0.50`, `I_0.25`, `I_0.75`) | 3 | `~6.56 ms` | **Minimal artifacting**, native neural quality on every frame, smooth moving shadows & panning on Metal 4 |
+| **Redstone 4x (GPU MPP)** *(new opt-in)* | `--redstone4x` (`FSR4_FG=redstone3x`, `FSR4_REDSTONE_4X=1`) | **True Recursive `t = 0.50` (`2x → 2x`)**: 3 full unmodified AMD Redstone passes (`I_0.50`, `I_0.25`, `I_0.75`) | 3 | `~6.28 ms` | **Minimal artifacting**, native neural quality on every frame, smooth moving shadows & panning on Metal 4 |
+| **Redstone 4x on ANE** *(new opt-in)* | `FSR4_REDSTONE_ANE=1` + `--redstone4x` | **Async Apple Neural Engine (ANE) Recursive 4x**: offloads all 3 neural passes (`look`, `flow2..4`, `blend`) to the dedicated 16-core ANE via zero-copy `IOSurface` textures (`redstone-engine.dylib`, `arm64` only) | 3 (on ANE) | **`~2.48 ms` GPU** (`-60.4%`, `~13.3 ms` ANE in parallel) | **Best overall real FPS & smoothness** on M3/M4/M5 (`+11.6%` real FPS, `-55%` >100 ms hitches on M5 Pro, `0.00001–0.00002` MAE vs GPU MPP) |
 
 ---
 
@@ -58,6 +59,12 @@ Every single generated frame (`I_0.25`, `I_0.50`, `I_0.75`) receives full neural
    - When `--redstone` (2x) or `--redstone3x` (3x) is used, 4x allocates zero memory and executes zero instructions.
    - `--redstone4x` automatically enables Metal 4 (`D3DM_MTL4=1`) in `translator.py` (unless explicitly overridden with `D3DM_MTL4=0`, in which case it gracefully falls back to 3x).
 
+6. **Opt-In Apple Neural Engine (ANE) Offload for Recursive 4x (`FSR4_REDSTONE_ANE=1`):**
+   - Ported from HybridMac's Core ML ANE engine (`coreml.py`, `neural.py`, `neural_text.py`, `engine.sh`, `redstone-engine.h`, `redstone-neural.h`, `redstone-deadline.h`; original idea by `6e656f73`, HybridMac issue #73) and extended for full **3-pass Recursive 4x**.
+   - **Zero-stall async execution:** On D3DMetal's main `MTL4CommandQueue`, `cmd4` runs only the `~0.18 ms` prelude (`color`/`depth`/`motion`/`camera` snapshot + clean `R_n` export for exact HUD extraction) and returns immediately so the GPU begins rendering frame `n+1`. A dedicated real-time worker (`fsr4-redstone-ane`, Mach `THREAD_TIME_CONSTRAINT_POLICY`) runs all 3 Recursive 4x passes on the dedicated ANE in parallel via 4 zero-copy FP16 `IOSurface` textures (`rs_neural_pictures`, `rs_neural_way`, `rs_neural_warped`, `rs_neural_shares`), extracts `mid_motion`/`mid_depth` with AMD's `65504.0` invalid-splat sentinel, stamps HUD with `anr_present_ui_fs`, and presents `I_0.25 → I_0.50 → I_0.75 → Real` in order.
+   - **100% opt-in, reversible, and self-healing:** Default is **off** (`FSR4_REDSTONE_ANE=0`). When off, `redstone-engine.dylib` is never `dlopen`'d, Core ML is never loaded, and zero ANE memory or threads are allocated. On Rosetta (`x86_64`) or if Core ML / ANE encounters any error, it logs and seamlessly falls back to GPU MPP Recursive 4x.
+   - See [docs/macos-redstone-4x-performance.md](macos-redstone-4x-performance.md#apple-neural-engine-ane-recursive-4x-offload-m5-pro) for full offline verification (`-60.4%` GPU time, `0.00001–0.00002` pixel MAE) and live gameplay benchmarks (`+11.6%` real FPS, `-55%` >100 ms hitches).
+
 ---
 
 ## Adaptive Frame Generation (`FSR4_LOCK_60` / `FSR4_OUTPUT_CAP`)
@@ -90,6 +97,9 @@ Running high-multiplier frame generation (3x or 4x) uncapped can overshoot a dis
 
 # Opt-in Redstone 4x (minimal artifacting, smoothest motion & shadows, auto-enables Metal 4)
 ./start-macos.sh --play --series-x --redstone4x
+
+# Opt-in Redstone 4x on Apple Neural Engine (offloads all 3 neural passes to ANE; +11.6% real FPS on M5 Pro)
+FSR4_REDSTONE_ANE=1 ./start-macos.sh --play --series-x --redstone4x
 
 # Opt-in Redstone 4x + Adaptive 60 Hz Lock (ideal for 60 Hz non-ProMotion Macs or rock-solid 60 FPS)
 FSR4_LOCK_60=1 ./start-macos.sh --play --series-x --redstone4x --fps 30
@@ -164,6 +174,8 @@ the frames. When it cannot, it gives the reason and MetalFX makes them.
 |---|---|---|
 | `FSR4_FG` | `redstone`, `redstone3x`, `metalfx` *(deprecated: `anr`, `anr3x`)* | Selects the active frame generator. `redstone` = 2x, `redstone3x` = 3x (or 4x when `FSR4_REDSTONE_4X=1`). |
 | `FSR4_REDSTONE_4X` | `0` (default), `1` (set by `--redstone4x`) | Opt-in Recursive 4x neural frame generation (3 full unmodified AMD `t = 0.50` passes per real frame; requires Metal 4). |
+| `FSR4_REDSTONE_ANE` | `0` (default), `1` | Opt-in Apple Neural Engine (ANE) offload for Recursive 4x (`arm64` only). Runs all 3 neural passes asynchronously on the dedicated ANE via zero-copy `IOSurface` textures (`redstone-engine.dylib`), cutting GPU FG time by `-60.4%` (`~6.28 ms → 2.48 ms`) with automatic fallback to GPU MPP. |
+| `FSR4_REDSTONE_ENGINE_LIB` | Path (optional) | Override path to `redstone-engine.dylib` when `FSR4_REDSTONE_ANE=1`. |
 | `FSR4_LOCK_60` | `0` (default), `1` | Opt-in Adaptive Frame Generation lock at 60 Hz (shorthand for `FSR4_OUTPUT_CAP=60`). |
 | `FSR4_OUTPUT_CAP` | `0` (default), `30..240` | Opt-in Adaptive Frame Generation output cap in Hz. Prevents overshoot and smooths pacing on 60 Hz and 120 Hz displays. |
 | `FSR4_REDSTONE3X_HAIR_GUARD` | `0`, `1` (default with `--redstone3x`) | Opt-in silhouette-halo guard inside `rs_hook_synth_t` eliminating hair/head ghosting and thin-pole warping in 3x mode (`+0.07 ms`). |
@@ -190,7 +202,7 @@ left out.
 ---
 
 ## Credits & Attribution
-- **[@TheHandsomeShr3k](https://github.com/TheHandsomeShr3k) / [HybridMac](https://github.com/TheHandsomeShr3k/HybridMac)** (GPL-3.0-or-later): Core Redstone Metal 4 / SIMD execution engine (`redstone_net.h`) and GPU 6-DOF RANSAC camera motion solver (`redstone_camera.h`).
+- **[@TheHandsomeShr3k](https://github.com/TheHandsomeShr3k) / [HybridMac](https://github.com/TheHandsomeShr3k/HybridMac)** (GPL-3.0-or-later) & **6e656f73** (HybridMac issue #73): Core Redstone Metal 4 / SIMD execution engine (`redstone_net.h`), GPU 6-DOF RANSAC camera motion solver (`redstone_camera.h`), and the Core ML Apple Neural Engine (ANE) converter & zero-copy `IOSurface` engine (`coreml.py`, `neural.py`, `neural_text.py`, `engine.sh`, `redstone-engine.h`, `redstone-neural.h`, `redstone-deadline.h`).
 - **[@pikandchute](https://github.com/pikandchute) / [fsr4-native-macos](https://github.com/pikandchute/fsr4-native-macos)** & **[@UzenUPoZiTiV4ik](https://github.com/UzenUPoZiTiV4ik)**: MetalFX temporal scaler/interpolator swizzling hooks, display pacer, and FSR 4.1.1 runtime build infrastructure.
 - **HybridMac by bobaknabe**: the converter from AMD's file, in [`tools/macos/redstone`](../tools/macos/redstone/NOTICE), changed here for more output sizes.
 - **AMD FidelityFX / Redstone**: Underlying neural frame interpolation architecture and model specification (user-supplied separately).

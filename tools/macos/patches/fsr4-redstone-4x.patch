@@ -1,8 +1,27 @@
 diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
-index e8f9e66..7b7a1b7 100644
+index e8f9e66..9645e15 100644
 --- a/hook/anr_metalfx.mm
 +++ b/hook/anr_metalfx.mm
-@@ -285,6 +285,18 @@ static int onPresentEvent3xForMode(void *device, void **outExtraTexture, void **
+@@ -6,15 +6,18 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
++#import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+ #import <dispatch/dispatch.h>
+ #include "../src/anr/anr_live.h"
+ #include "../src/redstone/redstone_live.h"
+ #include "../src/common/fsr4_fg_settings.h"
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cmath>
+ #include <map>
+ #include <mutex>
+ #include <stdio.h>
+@@ -285,6 +288,18 @@ static int onPresentEvent3xForMode(void *device, void **outExtraTexture, void **
      return fsr4_anr_on_present_event_3x(device, outExtraTexture, outInterTexture,
                                          outStepSeconds, outExtraStepSeconds, outTicket);
  }
@@ -21,7 +40,321 @@ index e8f9e66..7b7a1b7 100644
  
  static void retireCompletedM4SlotsForDevice(id<MTLDevice> device) {
      if (!device) return;
-@@ -708,12 +720,28 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+@@ -666,6 +681,313 @@ static void hookedQueue4SignalDrawable(id self, SEL sel, id drawable) {
+     if (orig) ((void(*)(id, SEL, id))orig)(self, sel, drawable);
+ }
+ 
++// ---------- Self-contained Standalone ANE Async 4x Presenter Bridge ----------
++// Used when FSR4_REDSTONE_ANE=1 is active without a separate Retina Display sublayer.
++// Copies d1/real on D3DMetal's q4 (0.05 ms) and presents ANE-produced quads via a
++// dedicated QOS_CLASS_USER_INTERACTIVE serial queue with exact absolute-time pacing.
++namespace {
++
++constexpr unsigned kAneRingSlots = 8u;
++
++struct AneDirectRingSlot {
++    id<MTLTexture> tex = nil;
++    NSUInteger w = 0, h = 0;
++    MTLPixelFormat fmt = MTLPixelFormatInvalid;
++    std::atomic<bool> busy{false};
++};
++
++struct AneDirectState {
++    id<MTLDevice> device = nil;
++    __weak CAMetalLayer *layer = nil;
++    AneDirectRingSlot ring[kAneRingSlots];
++    dispatch_semaphore_t ringFree = nil;
++    dispatch_queue_t presentQueue = nil;
++    id<MTLCommandQueue> displayQueue = nil;
++    id<MTLSharedEvent> event = nil;
++    uint64_t nextSignal = 1;
++    std::mutex lock;
++    // Absolute-time quad pacer (owned by presentQueue)
++    double nextDue = 0.0;
++    double step = 0.0;
++    double lastDue = 0.0;
++    double pendingRealDue = 0.0;
++    double pendingStep = 0.0;
++    double emaDt = 1.0 / 30.0;
++    double lastFrameSec = 0.0;
++};
++
++static std::mutex g_aneDirectMutex;
++static std::map<uintptr_t, std::unique_ptr<AneDirectState>> g_aneDirectStates;
++
++static double ane_cap_hz() {
++    static double cached = -1.0;
++    if (cached < 0.0) {
++        cached = 0.0;
++        if (const char *e = getenv("FSR4_OUTPUT_CAP"); e && *e) {
++            double v = strtod(e, nullptr);
++            if (std::isfinite(v) && v >= 30.0 && v <= 240.0) cached = v;
++        }
++        if (cached <= 0.0) {
++            const char *e = getenv("FSR4_LOCK_60");
++            if (e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true"))) cached = 60.0;
++        }
++    }
++    return cached;
++}
++
++static AneDirectState *ane_direct_state(id<MTLDevice> device, CAMetalLayer *layer) {
++    if (!device || !layer) return nullptr;
++    std::lock_guard<std::mutex> lock(g_aneDirectMutex);
++    auto &slot = g_aneDirectStates[(uintptr_t)(__bridge void *)layer];
++    if (!slot) {
++        slot = std::make_unique<AneDirectState>();
++        slot->device = device;
++        slot->layer = layer;
++        slot->ringFree = dispatch_semaphore_create(kAneRingSlots);
++        slot->presentQueue = dispatch_queue_create(
++            "org.fsr4mac.ane-present",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++        slot->displayQueue = [device newCommandQueue];
++        slot->event = [device newSharedEvent];
++    }
++    return slot.get();
++}
++
++static void ane_direct_release_slot(AneDirectState *st, int idx) {
++    if (!st || idx < 0 || idx >= (int)kAneRingSlots) return;
++    st->ring[idx].busy.store(false, std::memory_order_release);
++    dispatch_semaphore_signal(st->ringFree);
++}
++
++static bool copyDrawableMetal4ForAne(id<MTLDevice> device, id<MTL4CommandQueue> q4, id gameDrawable,
++                                     id<MTLTexture> srcTex, id<MTLTexture> dstTex,
++                                     id<MTLSharedEvent> signalEvent, uint64_t signalValue) {
++    if (!device || !q4 || !gameDrawable || !srcTex || !dstTex || !signalEvent) return false;
++    if (srcTex.width != dstTex.width || srcTex.height != dstTex.height || srcTex.pixelFormat != dstTex.pixelFormat)
++        return false;
++    id<MTL4CommandBuffer> cmd = nil;
++    id<MTLSharedEvent> retireEv = nil;
++    MTLSharedEventListener *evListener = nil;
++    uint64_t retireSig = 0;
++    {
++        std::lock_guard<std::mutex> lock(presentMutex);
++        auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
++        if (!initMetal4PresentResources(device, res)) return false;
++        uint64_t retired[kPresentSlots] = {};
++        unsigned retiredCount = 0;
++        retireCompletedM4SlotsLocked(res, retired, retiredCount);
++        Metal4PresentSlot *slot = nullptr;
++        for (unsigned i = 0; i < kPresentSlots; ++i) {
++            auto &cand = res.m4Slots[(res.nextM4Slot + i) % kPresentSlots];
++            if (!cand.inFlight) {
++                slot = &cand;
++                res.nextM4Slot = (res.nextM4Slot + i + 1) % kPresentSlots;
++                break;
++            }
++        }
++        if (!slot) return false;
++        const std::array<uintptr_t, 4> nextKey = {
++            (uintptr_t)(__bridge void *)srcTex,
++            (uintptr_t)(__bridge void *)dstTex,
++            0u, 2u,
++        };
++        if (slot->residencyKey != nextKey) {
++            [slot->residency removeAllAllocations];
++            [slot->residency addAllocation:srcTex];
++            [slot->residency addAllocation:dstTex];
++            [slot->residency commit];
++            slot->residencyKey = nextKey;
++        }
++        [slot->allocator reset];
++        [slot->command beginCommandBufferWithAllocator:slot->allocator];
++        [slot->command useResidencySet:slot->residency];
++        id<MTL4ComputeCommandEncoder> cenc = [slot->command computeCommandEncoder];
++        if (!cenc) {
++            [slot->command endCommandBuffer];
++            return false;
++        }
++        [cenc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
++        [cenc copyFromTexture:srcTex toTexture:dstTex];
++        [cenc endEncoding];
++        [slot->command endCommandBuffer];
++
++        retireSig = res.nextSignal++;
++        slot->retainedSrc = srcTex;
++        slot->retainedInter = nil;
++        slot->retainedDst = dstTex;
++        slot->signalValue = retireSig;
++        slot->ticket = 0;
++        slot->inFlight = true;
++        cmd = slot->command;
++        retireEv = res.event;
++        evListener = res.eventListener;
++    }
++    id keepD = gameDrawable;
++    if (evListener) {
++        [retireEv notifyListener:evListener atValue:retireSig block:^(id<MTLSharedEvent>, uint64_t) {
++            (void)keepD;
++        }];
++    }
++    id<MTL4CommandBuffer> cbs[] = { cmd };
++    [q4 commit:cbs count:1];
++    [q4 signalEvent:retireEv value:retireSig];
++    [q4 signalEvent:signalEvent value:signalValue];
++    return true;
++}
++
++} // namespace
++
++extern "C" int fsr4_pro_ane_enabled(void) {
++    return 1;
++}
++
++extern "C" int fsr4_pro_ane_acquire(void *device, void *gameLayer, unsigned w, unsigned h,
++                                    unsigned long fmt, void **outState, int *outSlotIdx,
++                                    void **outDstTex, void **outEvent, uint64_t *outSigVal) {
++    if (!device || !gameLayer || !outState || !outSlotIdx || !outDstTex || !outEvent || !outSigVal) return 0;
++    AneDirectState *st = ane_direct_state((__bridge id<MTLDevice>)device, (__bridge CAMetalLayer *)gameLayer);
++    if (!st || !st->event || !st->displayQueue || !st->presentQueue) return 0;
++    if (dispatch_semaphore_wait(st->ringFree, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC))) return 0;
++    int idx = -1;
++    for (unsigned i = 0; i < kAneRingSlots; ++i) {
++        bool expected = false;
++        if (st->ring[i].busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++            idx = (int)i;
++            break;
++        }
++    }
++    if (idx < 0) {
++        dispatch_semaphore_signal(st->ringFree);
++        return 0;
++    }
++    AneDirectRingSlot &slot = st->ring[idx];
++    const MTLPixelFormat pfmt = (MTLPixelFormat)fmt;
++    if (!slot.tex || slot.w != w || slot.h != h || slot.fmt != pfmt) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pfmt width:w height:h mipmapped:NO];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
++        slot.tex = [st->device newTextureWithDescriptor:td];
++        slot.w = w;
++        slot.h = h;
++        slot.fmt = pfmt;
++        if (!slot.tex) {
++            ane_direct_release_slot(st, idx);
++            return 0;
++        }
++    }
++    uint64_t sigVal = 0;
++    {
++        std::lock_guard<std::mutex> lock(st->lock);
++        sigVal = st->nextSignal++;
++    }
++    *outState = st;
++    *outSlotIdx = idx;
++    *outDstTex = (__bridge_retained void *)slot.tex;
++    *outEvent = (__bridge_retained void *)st->event;
++    *outSigVal = sigVal;
++    return 1;
++}
++
++extern "C" void fsr4_pro_ane_commit(void *state, int slotIdx, uint64_t sigVal, int frameKind,
++                                    void (*onComplete)(void *, int), void *ctx) {
++    AneDirectState *st = static_cast<AneDirectState *>(state);
++    if (!st || slotIdx < 0 || slotIdx >= (int)kAneRingSlots) return;
++    dispatch_async(st->presentQueue, ^{
++        @autoreleasepool {
++            ScopedExtraPresentGuard guard;
++            if (![st->event waitUntilSignaledValue:sigVal timeoutMS:250]) {
++                ane_direct_release_slot(st, slotIdx);
++                if (onComplete) onComplete(ctx, 0);
++                return;
++            }
++            const double now = CACurrentMediaTime();
++            const double capHz = ane_cap_hz();
++            const double capStep = (capHz > 0.0) ? (1.0 / capHz) : 0.0;
++            constexpr double kLead = 0.006;
++            double due = 0.0;
++            if (frameKind == 6) { // QuadT1
++                if (st->lastFrameSec > 0.0 && now > st->lastFrameSec) {
++                    const double raw = now - st->lastFrameSec;
++                    if (raw > 0.25) { st->emaDt = 1.0 / 30.0; st->nextDue = 0.0; }
++                    else st->emaDt = 0.85 * st->emaDt + 0.15 * std::clamp(raw, 1.0 / 120.0, 0.125);
++                }
++                st->lastFrameSec = now;
++                const double step = capStep > 0.0 ? std::max(capStep, st->emaDt / 4.0) : (st->emaDt / 4.0);
++                double start = st->nextDue;
++                const double soonest = now + kLead;
++                if (!(start > soonest) || start > soonest + 0.25) start = soonest;
++                if (capStep > 0.0 && st->lastDue > 0.0) start = std::max(start, st->lastDue + capStep);
++                due = start;
++                st->pendingRealDue = start + 3.0 * step;
++                st->pendingStep = step;
++                st->nextDue = start + 4.0 * step;
++                st->step = step;
++            } else if (frameKind == 7) { // QuadT2
++                due = st->pendingRealDue - 2.0 * st->pendingStep;
++                if (capStep > 0.0 && st->lastDue > 0.0) due = std::max(due, st->lastDue + capStep);
++            } else if (frameKind == 8) { // QuadT3
++                due = st->pendingRealDue - st->pendingStep;
++                if (capStep > 0.0 && st->lastDue > 0.0) due = std::max(due, st->lastDue + capStep);
++            } else { // QuadReal (9)
++                due = std::max(st->pendingRealDue, now + kLead);
++                if (capStep > 0.0 && st->lastDue > 0.0) due = std::max(due, st->lastDue + capStep);
++                if (st->step > 0.0) st->nextDue = std::max(st->nextDue, due + st->step);
++            }
++
++            CAMetalLayer *layer = st->layer;
++            id<CAMetalDrawable> d = layer ? [layer nextDrawable] : nil;
++            id<MTLTexture> src = st->ring[slotIdx].tex;
++            if (!d || !d.texture || !src) {
++                ane_direct_release_slot(st, slotIdx);
++                if (onComplete) onComplete(ctx, 0);
++                return;
++            }
++            id<MTLCommandBuffer> cb = [st->displayQueue commandBuffer];
++            if (!cb) {
++                ane_direct_release_slot(st, slotIdx);
++                if (onComplete) onComplete(ctx, 0);
++                return;
++            }
++            id<MTLTexture> dst = d.texture;
++            if (!layer.framebufferOnly && src.pixelFormat == dst.pixelFormat && src.width == dst.width && src.height == dst.height) {
++                id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
++                [benc copyFromTexture:src toTexture:dst];
++                [benc endEncoding];
++            } else {
++                id<MTLRenderPipelineState> pso = nil;
++                {
++                    std::lock_guard<std::mutex> lock(presentMutex);
++                    auto &res = g_presentRes[(uintptr_t)(__bridge void *)st->device];
++                    pso = getPresentPSO(st->device, dst.pixelFormat, res);
++                }
++                if (pso) {
++                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++                    rpd.colorAttachments[0].texture = dst;
++                    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++                    id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
++                    [renc setRenderPipelineState:pso];
++                    [renc setFragmentTexture:src atIndex:0];
++                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++                    [renc endEncoding];
++                }
++            }
++            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++                ane_direct_release_slot(st, slotIdx);
++                if (onComplete) onComplete(ctx, done.status == MTLCommandBufferStatusCompleted ? 1 : 0);
++            }];
++            st->lastDue = due;
++            if (due > 0.0) [cb presentDrawable:d atTime:due];
++            else [cb presentDrawable:d];
++            [cb commit];
++        }
++    });
++}
++
++extern "C" void fsr4_pro_ane_abort(void *state, int slotIdx) {
++    ane_direct_release_slot(static_cast<AneDirectState *>(state), slotIdx);
++}
++
+ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval duration) {
+     auto callOriginal = [&](bool useDur, CFTimeInterval dur) {
+         if (useDur && g_origDrawablePresentAfter) {
+@@ -708,12 +1030,70 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
  
      ensureLayerReadable(self);
      void *extraRaw = nullptr;
@@ -33,6 +366,48 @@ index e8f9e66..7b7a1b7 100644
 -    const int event = onPresentEvent3xForMode((__bridge void *)dev, &extraRaw, &interRaw,
 +    const int event = onPresentEvent4xForMode((__bridge void *)dev, &extraRaw, &extraRaw2, &interRaw,
                                                &stepSec, &extraStepSec, &ticket);
++    if (event == 7 && ticket) {
++        SEL layerSel = @selector(layer);
++        id gameLayer = [self respondsToSelector:layerSel]
++            ? ((id(*)(id, SEL))objc_msgSend)(self, layerSel) : nil;
++        id<MTLRenderPipelineState> uiPSO = nil;
++        if (tex) {
++            std::lock_guard<std::mutex> lock(presentMutex);
++            auto &res = g_presentRes[(uintptr_t)(__bridge void *)dev];
++            uiPSO = getPresentUIPSO(dev, tex.pixelFormat, res);
++        }
++        void *dstRaw = nullptr, *evRaw = nullptr;
++        uint64_t sigVal = 0;
++        if (gameLayer
++            && fsr4_redstone_ane_submit_d1(ticket, (__bridge void *)gameLayer, (__bridge void *)uiPSO,
++                                           &dstRaw, &evRaw, &sigVal)
++            && dstRaw && evRaw) {
++            id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
++            id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
++            const bool ok = copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
++            fsr4_redstone_ane_kick(ticket, 0, ok ? 1 : 0);
++            if (ok) return;
++        } else {
++            fsr4_redstone_ane_kick(ticket, 0, 0);
++        }
++        callOriginal(hasDuration, duration);
++        return;
++    }
++    if (event == 8 && ticket) {
++        void *dstRaw = nullptr, *evRaw = nullptr;
++        uint64_t sigVal = 0;
++        if (fsr4_redstone_ane_submit_real(ticket, &dstRaw, &evRaw, &sigVal) && dstRaw && evRaw) {
++            id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
++            id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
++            const bool ok = copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
++            fsr4_redstone_ane_kick(ticket, 1, ok ? 1 : 0);
++            if (ok) return;
++        } else {
++            fsr4_redstone_ane_kick(ticket, 1, 0);
++        }
++        callOriginal(hasDuration, duration);
++        return;
++    }
 +    if (event == 5 && extraRaw && extraRaw2) {
 +        id<MTLTexture> extraTex1 = (__bridge_transfer id<MTLTexture>)extraRaw;  // t = 0.50
 +        id<MTLTexture> extraTex2 = (__bridge_transfer id<MTLTexture>)extraRaw2; // t = 0.75
@@ -51,6 +426,14 @@ index e8f9e66..7b7a1b7 100644
      if (event == 1 && extraRaw) {
          id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
          id<MTLTexture> interTex = interRaw ? (__bridge_transfer id<MTLTexture>)interRaw : nil;
+@@ -728,6 +1108,7 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         callOriginal(true, stepSec);
+         return;
+     }
++    fsr4_redstone_ane_drain((__bridge void *)dev);
+     callOriginal(hasDuration, duration);
+ }
+ 
 diff --git a/src/anr/anr_helpers.metal b/src/anr/anr_helpers.metal
 index 0cbb765..a1985c8 100644
 --- a/src/anr/anr_helpers.metal
@@ -158,8 +541,181 @@ index 0cbb765..a1985c8 100644
 +    const float mask = smoothstep(0.0012f, 0.0040f, fill);
      return float4(mix(e, d, mask), 1.0f);
  }
+diff --git a/src/redstone/redstone_deadline.h b/src/redstone/redstone_deadline.h
+new file mode 100644
+index 0000000..0109758
+--- /dev/null
++++ b/src/redstone/redstone_deadline.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// A thread with work that has to be done by a certain time, for the two sides of AMD Redstone's way over the Neural Engine: the thread that leads a picture through (fg-neural.h) and the helpers that
++// move the numbers between the models (redstone-moves.h). C and C++.
++//
++// Under a title there are more threads than processors, and Wine gives those of the title a fixed priority (10-msync.patch) above what QOS_CLASS_USER_INTERACTIVE gets. So whenever the Neural Engine
++// was through with a model, the next step waited until one of them made room: in the game at 1920x1080 both networks took 9.3 ms on an M5 Pro, and six to nine of a hundred pictures were late. With this
++// they take 5.1 to 5.5 there, and at 2560x1440 8.0. Imitated, with the graphics chip and fourteen such threads busy: 5.5 ms and the longest 5.6, where it was 14.8 and 84.6. It is what macOS has for
++// sound as well.
++#pragma once
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
++#include <pthread.h>
++
++// For the thread that calls: it works for about `works` ms and has to be through `by` ms after it could begin. macOS lets it go ahead of all that did not ask for this. The work has to be short: who
++// takes far more than he said is put back among the others. 1: it has it. 0: macOS refuses, and all is as before.
++static inline int rs_deadline(double works, double by)
++{
++    mach_timebase_info_data_t base;
++    if (mach_timebase_info(&base) || !base.numer) return 0;
++    const double tick = 1e6 * base.denom / base.numer;
++    thread_time_constraint_policy_data_t how;
++    how.period = 0;                                 // it does not come at even times: whenever the title has a picture
++    how.computation = (uint32_t)(works * tick);
++    how.constraint = (uint32_t)(by * tick);
++    how.preemptible = 1;
++    return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&how, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
++}
+diff --git a/src/redstone/redstone_engine.h b/src/redstone/redstone_engine.h
+new file mode 100644
+index 0000000..86b535c
+--- /dev/null
++++ b/src/redstone/redstone_engine.h
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Opens the library that runs AMD Redstone's two networks on the Neural Engine (redstone-neural.h, built by tools/macos/redstone/engine.sh). Core ML hangs on that library alone:
++// as long as nobody calls Engine::open, no model, no memory, no thread and no framework of it is there. C++ or Objective-C++; the caller needs nothing of Core ML.
++// Idea and first working version: 6e656f73, issue 73.
++#pragma once
++#include <IOSurface/IOSurfaceRef.h>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdio>
++#include <dispatch/dispatch.h>
++#include <dlfcn.h>
++#include <memory>
++#include <mutex>
++#include <pthread.h>
++#include <string>
++
++namespace rsengine {
++
++enum { VERSION = 1 };
++
++class Engine {
++public:
++    Engine() = default;
++    Engine(const Engine &) = delete;
++    Engine &operator=(const Engine &) = delete;
++    // After the graphics chip has let go of the surfaces. The library itself stays: macOS does not unload Objective-C.
++    ~Engine() { if (it) close(it); }
++
++    // library: the whole path. folder: neural/WIDTHxHEIGHT in Redstone's folder. Takes seconds the first time, so never where somebody waits. untested: for the tests alone, a
++    // title only takes models that passed Setup's test on this chip and this macOS.
++    bool open(const char *library, const char *folder, unsigned w, unsigned h, bool untested, std::string &why)
++    {
++#ifndef __arm64__
++        (void)library; (void)folder; (void)w; (void)h; (void)untested;
++        why = "under Rosetta macOS gives the Neural Engine to nobody";
++        return false;
++#else
++        if (it) { why = "it is open"; return false; }
++        void *from = library && library[0] == '/' ? dlopen(library, RTLD_NOW | RTLD_LOCAL) : nullptr;
++        if (!from) { const char *e = library && library[0] == '/' ? dlerror() : nullptr; why = std::string("its library is not there: ") + (e ? e : "no path"); return false; }
++        const auto version = reinterpret_cast<int (*)()>(dlsym(from, "rs_engine_version"));
++        const auto make = reinterpret_cast<void *(*)(const char *, unsigned, unsigned, int, char *, size_t)>(dlsym(from, "rs_engine_open"));
++        close = reinterpret_cast<void (*)(void *)>(dlsym(from, "rs_engine_close"));
++        look = reinterpret_cast<IOSurfaceRef (*)(void *, int, unsigned *, unsigned *)>(dlsym(from, "rs_engine_surface"));
++        go = reinterpret_cast<int (*)(void *, int, char *, size_t)>(dlsym(from, "rs_engine_run"));
++        if (!version || version() != VERSION || !make || !close || !look || !go) { why = "its library is of another version"; return false; }
++        char said[400] = "no reason given";
++        it = make(folder, w, h, untested, said, sizeof said);
++        if (!it) why = said;
++        return it;
++#endif
++    }
++    explicit operator bool() const { return it; }
++    // 0: both pictures, 1: the way between them, 2: what goes into the second network, 3: its shares. w, h: of the surface, a channel's rows below the other's
++    IOSurfaceRef surface(int which, unsigned &w, unsigned &h) const { return look(it, which, &w, &h); }
++    // The two calls of a picture: first() from surface 0 to 1, second() from 2 to 3. Each comes back when it is done. One at a time, and only when the graphics chip is through with
++    // what goes in; it may have what comes out as soon as the call is back.
++    bool first(std::string &why) { return run(0, why); }
++    bool second(std::string &why) { return run(1, why); }
++
++private:
++    bool run(int which, std::string &why)
++    {
++        char said[400] = "no reason given";
++        if (go(it, which, said, sizeof said)) return true;
++        why = said;
++        return false;
++    }
++    void *it = nullptr;
++    void (*close)(void *) = nullptr;
++    IOSurfaceRef (*look)(void *, int, unsigned *, unsigned *) = nullptr;
++    int (*go)(void *, int, char *, size_t) = nullptr;
++};
++
++// One that is opened, for whoever shares it, or nothing and `why`. Core ML asks another program of macOS for that, and nobody can take a question back. So a thread of its own asks. Is there no answer
++// after `seconds`, it goes on without the Neural Engine, and should the answer come after all, that thread closes what it got. To close one is a question as well, and the last to let go of it may be
++// the title itself, or who hears that the graphics chip is through: so nobody who lets go waits for it either.
++inline std::shared_ptr<Engine> opened(const char *library, const char *folder, unsigned w, unsigned h, bool untested, double seconds, std::string &why)
++{
++    struct Opening {
++        std::string library, folder, why;
++        unsigned w, h;
++        bool untested, there, over;
++        Engine engine;
++        std::mutex lock;
++        std::condition_variable comes;
++    };
++    using Shared = std::shared_ptr<Opening>;
++    const Shared it = std::make_shared<Opening>();
++    it->library = library ? library : "";
++    it->folder = folder;
++    it->w = w;
++    it->h = h;
++    it->untested = untested;
++    it->there = it->over = false;
++    pthread_t asks;
++    Shared *const its = new Shared(it);
++    if (pthread_create(&asks, nullptr, [](void *of) -> void * {
++            const std::unique_ptr<Shared> mine(static_cast<Shared *>(of));
++            Opening &o = **mine;
++            pthread_setname_np("winmac-neural-opens");
++            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++            std::string said;
++            const bool there = o.engine.open(o.library.c_str(), o.folder.c_str(), o.w, o.h, o.untested, said);
++            const std::lock_guard<std::mutex> hold(o.lock);
++            o.why = said;
++            o.there = there;
++            o.over = true;
++            o.comes.notify_all();
++            return nullptr;
++        }, its)) {
++        delete its;
++        why = "there is no thread to open it";
++        return nullptr;
++    }
++    pthread_detach(asks);
++    std::unique_lock<std::mutex> hold(it->lock);
++    if (!it->comes.wait_for(hold, std::chrono::duration<double>(seconds), [&] { return it->over; })) {
++        char text[80];
++        snprintf(text, sizeof text, "Core ML did not open it within %.0f s", seconds);
++        why = text;
++        return nullptr;
++    }
++    if (!it->there) { why = it->why; return nullptr; }
++    // Its own hold on it, which it can hand on whole: a copy left behind here could be the last one, and then whoever let go would close it after all.
++    return std::shared_ptr<Engine>(&it->engine, [it = Shared(it)](Engine *) mutable {
++        static_assert(!std::is_const_v<decltype(it)>);
++        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), new Shared(std::move(it)), [](void *of) { delete static_cast<Shared *>(of); });
++    });
++}
++
++} // namespace rsengine
 diff --git a/src/redstone/redstone_live.h b/src/redstone/redstone_live.h
-index 21d8785..4953b85 100644
+index 21d8785..d8d7a3b 100644
 --- a/src/redstone/redstone_live.h
 +++ b/src/redstone/redstone_live.h
 @@ -16,6 +16,9 @@ int fsr4_redstone_encode_frame(const Fsr4AnrFrame *frame);
@@ -172,11 +728,75 @@ index 21d8785..4953b85 100644
  void fsr4_redstone_release_extra_ticket(uint64_t ticket, int presented);
  void fsr4_redstone_report_present_stall(void *device, double stallSeconds);
  int fsr4_redstone_is_3x_active(void);
+@@ -23,6 +26,14 @@ void fsr4_redstone_invalidate_owner(void *device, void *owner);
+ void fsr4_redstone_release_owner(void *device, void *owner);
+ void fsr4_redstone_mode_changed(int mode);
+ 
++// Opt-in ANE async Recursive 4x hooks (only active when FSR4_REDSTONE_ANE=1).
++int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO,
++                                void **outDstTex, void **outEvent, uint64_t *outSigVal);
++int fsr4_redstone_ane_submit_real(uint64_t ticket,
++                                  void **outDstTex, void **outEvent, uint64_t *outSigVal);
++void fsr4_redstone_ane_kick(uint64_t ticket, int isReal, int copyOk);
++void fsr4_redstone_ane_drain(void *device);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
-index cb5714b..369ba33 100644
+index cb5714b..594e08e 100644
 --- a/src/redstone/redstone_live.mm
 +++ b/src/redstone/redstone_live.mm
-@@ -624,6 +624,7 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+@@ -7,12 +7,15 @@
+ #import <Metal/Metal.h>
+ #include "redstone_live.h"
+ #include "redstone_net.h"
++#include "redstone_engine.h"
++#include "redstone_deadline.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -22,8 +25,18 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <pthread.h>
+ #include <string>
+ 
++// Weak-linked bridge into hook/anr_metalfx.mm's ANE presenter (keeps standalone tests linkable).
++extern "C" int fsr4_pro_ane_enabled(void) __attribute__((weak));
++extern "C" int fsr4_pro_ane_acquire(void *device, void *gameLayer, unsigned w, unsigned h,
++                                    unsigned long fmt, void **outState, int *outSlotIdx,
++                                    void **outDstTex, void **outEvent, uint64_t *outSigVal) __attribute__((weak));
++extern "C" void fsr4_pro_ane_commit(void *state, int slotIdx, uint64_t sigVal, int frameKind,
++                                    void (*onComplete)(void *, int), void *ctx) __attribute__((weak));
++extern "C" void fsr4_pro_ane_abort(void *state, int slotIdx) __attribute__((weak));
++
+ namespace {
+ 
+ #define RS_CODE(...) #__VA_ARGS__
+@@ -619,16 +632,65 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+ struct NetBundle {
+     RSNet *net = nullptr;
+     NetKey key = {};
+-    ~NetBundle() { rs_close(net); }
++    // Opt-in Apple Neural Engine engine (only opened when FSR4_REDSTONE_ANE=1).
++    // Destroyed AFTER `net` releases its IOSurface-backed MTLTextures.
++    std::shared_ptr<rsengine::Engine> aneEngine;
++    std::atomic<bool> aneReady{false};
++    ~NetBundle() {
++        rs_close(net);
++        net = nullptr;
++        aneEngine.reset();
++    }
+ };
  
  struct ExtraSlot3x {
      id<MTLTexture> extraOut = nil;
@@ -184,7 +804,77 @@ index cb5714b..369ba33 100644
      id<MTLTexture> interOut = nil;
      bool inUse = false;
      uint64_t ticket = 0;
-@@ -682,12 +683,14 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+ };
+ 
++constexpr unsigned kAneJobSlots = 4;
++
++struct OwnerView;
++
++struct AneJob {
++    unsigned slotIdx = 0;
++    id<MTLTexture> colorNow = nil;
++    id<MTLTexture> depth = nil;
++    id<MTLTexture> motion = nil;
++    id<MTLBuffer> camera = nil;
++    id<MTLTexture> interOut = nil;
++    id<MTLTexture> d1Copy = nil;
++    id<MTLTexture> realCopy = nil;
++
++    bool inUse = false;
++    unsigned pinnedByNext = 0;
++    int colorBeforeSlot = -1;
++    id<MTLTexture> colorBefore = nil;
++    uint64_t ticket = 0;
++    uint64_t d1SigVal = 0;
++    uint64_t realSigVal = 0;
++    bool d1Kicked = false;
++    bool d1Ok = false;
++    bool realKicked = false;
++    bool realOk = false;
++    bool aborted = false;
++
++    id gameLayer = nil;
++    id<MTLRenderPipelineState> uiPSO = nil;
++    RSFrame rsFrame = {};
++    RsExportArgsHost extraExpArgs = {};
++    MTLSize colorGrid = {};
++    MTLSize colorTg = {};
++    uint32_t uw = 0, uh = 0;
++    MTLPixelFormat outFmt = MTLPixelFormatInvalid;
++    std::shared_ptr<NetBundle> bundle;
++    DevicePipelines *pipes = nullptr;
++    std::shared_ptr<OwnerView> view;
++};
++
+ struct OwnerView {
+     id<MTLDevice> device = nil;
+     NetKey key = {};
+@@ -665,6 +727,24 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+     id<MTLBuffer> m4Scratch[4] = { nil, nil, nil, nil };
+     unsigned m4Slot = 0;
+ 
++    // Opt-in ANE Async Recursive 4x resources (allocated ONLY when FSR4_REDSTONE_ANE=1)
++    MTLPixelFormat aneOutFmt = MTLPixelFormatInvalid;
++    std::array<std::shared_ptr<AneJob>, kAneJobSlots> aneSlots;
++    unsigned nextAneSlot = 0;
++    id<MTLResidencySet> aneResidency = nil;
++    id<MTLSharedEvent> aneInEvent = nil;
++    uint64_t aneNextSig = 1;
++    id<MTLCommandQueue> aneQueue = nil;
++    id<MTLTexture> aneOutMid = nil;
++    id<MTLTexture> aneOutQ1 = nil;
++    id<MTLTexture> aneOutQ3 = nil;
++    id<MTLTexture> aneExpQ1 = nil;
++    id<MTLTexture> aneExpQ2 = nil;
++    id<MTLTexture> aneExpQ3 = nil;
++    id<MTLTexture> aneLastColorTex = nil;
++    int aneLastColorSlot = -1;
++    bool aneLoggedFirst = false;
++
+     bool hasHistory = false;
+     bool loggedFirst = false;
+     bool loggedSteady = false;
+@@ -682,12 +762,15 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
      uintptr_t device = 0;
      uint64_t ticket = 0;
      id<MTLTexture> extraTex = nil;
@@ -196,10 +886,529 @@ index cb5714b..369ba33 100644
      double step2 = 0.0;
      double step3 = 0.0;
 +    bool hasExtra2 = false;
++    bool isAne4x = false;
      PresentPhase3x phase = PresentPhase3x::WaitingInterp;
      std::chrono::steady_clock::time_point created{};
  };
-@@ -709,6 +712,17 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+@@ -700,6 +783,517 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+ uint64_t g_nextTicket3x = 1;
+ std::atomic<int> g_redstone3xActive{0};
+ 
++// Opt-in ANE worker synchronization (never touched when FSR4_REDSTONE_ANE is off).
++// Lock order: never lock g_mutex while holding g_aneMutex.
++void log_redstone(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++std::mutex g_aneMutex;
++std::condition_variable g_aneCv;
++std::deque<std::shared_ptr<AneJob>> g_aneQueue;
++std::map<uint64_t, std::shared_ptr<AneJob>> g_aneTicketMap;
++unsigned g_aneInFlight = 0;
++bool g_aneWorkerStarted = false;
++
++static bool ane_env_enabled() {
++    static int cached = -1;
++    if (cached < 0) {
++        const char *e = getenv("FSR4_REDSTONE_ANE");
++        cached = (e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true") || !strcmp(e, "yes"))) ? 1 : 0;
++    }
++    return cached != 0;
++}
++
++static std::string resolve_ane_engine_lib(const std::string &folder) {
++    NSFileManager *fm = [NSFileManager defaultManager];
++    if (const char *e = getenv("FSR4_REDSTONE_ENGINE_LIB"); e && *e) {
++        if ([fm fileExistsAtPath:@(e)]) return e;
++    }
++    const std::string inRedstone = folder + "/redstone-engine.dylib";
++    if ([fm fileExistsAtPath:@(inRedstone.c_str())]) return inRedstone;
++    if (const char *h = getenv("FSR4_REDSTONE_HELPERS"); h && *h) {
++        const std::string inHelpers = std::string(h) + "/redstone-engine.dylib";
++        if ([fm fileExistsAtPath:@(inHelpers.c_str())]) return inHelpers;
++    }
++    if (const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT"); root && *root) {
++        const std::string inBuild = std::string(root) + "/build/redstone-engine.dylib";
++        if ([fm fileExistsAtPath:@(inBuild.c_str())]) return inBuild;
++    }
++    return inRedstone;
++}
++
++static void release_ane_job(const std::shared_ptr<AneJob> &job) {
++    if (!job) return;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    if (job->ticket) {
++        g_aneTicketMap.erase(job->ticket);
++        job->ticket = 0;
++    }
++    if (job->colorBeforeSlot >= 0 && job->view && job->colorBeforeSlot < (int)kAneJobSlots) {
++        auto &prev = job->view->aneSlots[(size_t)job->colorBeforeSlot];
++        if (prev && prev->pinnedByNext > 0) prev->pinnedByNext--;
++    }
++    job->colorBeforeSlot = -1;
++    job->colorBefore = nil;
++    job->gameLayer = nil;
++    job->uiPSO = nil;
++    job->bundle.reset();
++    job->view.reset();
++    job->inUse = false;
++    g_aneCv.notify_all();
++}
++
++static void wait_ane_drained(uintptr_t devKey, unsigned timeoutMs) {
++    std::unique_lock<std::mutex> lock(g_aneMutex);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
++    auto hasPendingForDev = [&]() -> bool {
++        if (g_aneInFlight > 0) return true;
++        if (devKey == 0) return !g_aneQueue.empty();
++        for (const auto &j : g_aneQueue) {
++            if (j && j->view && (uintptr_t)(__bridge void *)j->view->device == devKey) return true;
++        }
++        return false;
++    };
++    g_aneCv.wait_until(lock, deadline, [&]() { return !hasPendingForDev(); });
++}
++
++static void abort_ane_jobs_for(uintptr_t devKey, const OwnerView *matchView) {
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    for (auto &j : g_aneQueue) {
++        if (!j) continue;
++        if (matchView && j->view.get() != matchView) continue;
++        if (!matchView && devKey && (!j->view || (uintptr_t)(__bridge void *)j->view->device != devKey)) continue;
++        j->aborted = true;
++    }
++    for (auto &kv : g_aneTicketMap) {
++        auto &j = kv.second;
++        if (!j) continue;
++        if (matchView && j->view.get() != matchView) continue;
++        if (!matchView && devKey && (!j->view || (uintptr_t)(__bridge void *)j->view->device != devKey)) continue;
++        j->aborted = true;
++    }
++    g_aneCv.notify_all();
++}
++
++static void abort_ane_ticket(uint64_t ticket) {
++    if (!ticket) return;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    auto it = g_aneTicketMap.find(ticket);
++    if (it != g_aneTicketMap.end() && it->second) {
++        it->second->aborted = true;
++        g_aneCv.notify_all();
++    }
++}
++
++static void encode_hud_or_blit(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> uiPSO,
++                               id<MTLTexture> cleanGen, id<MTLTexture> d1Copy,
++                               id<MTLTexture> interOut, id<MTLTexture> dstTex) {
++    if (uiPSO && d1Copy && interOut) {
++        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
++        rpd.colorAttachments[0].texture = dstTex;
++        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
++        if (renc) {
++            [renc setRenderPipelineState:uiPSO];
++            [renc setFragmentTexture:cleanGen atIndex:0];
++            [renc setFragmentTexture:d1Copy atIndex:1];
++            [renc setFragmentTexture:interOut atIndex:2];
++            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            [renc endEncoding];
++            return;
++        }
++    }
++    if (cleanGen.pixelFormat == dstTex.pixelFormat && cleanGen.width == dstTex.width && cleanGen.height == dstTex.height) {
++        id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
++        if (benc) {
++            [benc copyFromTexture:cleanGen toTexture:dstTex];
++            [benc endEncoding];
++        }
++    }
++}
++
++static void *ane_worker_main(void *) {
++    pthread_setname_np("fsr4-redstone-ane");
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    if (!rs_deadline(3.0, 10.0)) {
++        fprintf(stderr, "fsr4-redstone-ane: macOS declined RT deadline; running at QOS_CLASS_USER_INTERACTIVE\n");
++    }
++
++    uint64_t statQuads = 0;
++    double statAneMs = 0.0;
++    double statGpuMs = 0.0;
++    double statWallMs = 0.0;
++
++    for (;;) {
++        std::shared_ptr<AneJob> job;
++        {
++            std::unique_lock<std::mutex> lock(g_aneMutex);
++            g_aneCv.wait(lock, [] { return !g_aneQueue.empty(); });
++            job = g_aneQueue.front();
++            g_aneQueue.pop_front();
++            g_aneInFlight++;
++        }
++
++        @autoreleasepool {
++            bool proceed = false;
++            {
++                std::unique_lock<std::mutex> lock(g_aneMutex);
++                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
++                g_aneCv.wait_until(lock, deadline, [&] { return job->d1Kicked || job->aborted; });
++                proceed = !job->aborted && job->d1Kicked && job->d1Ok;
++            }
++
++            bool ranOk = false;
++            id<MTLCommandBuffer> finalCb = nil;
++
++            if (proceed && job->bundle && job->bundle->aneReady.load(std::memory_order_acquire)
++                && job->bundle->aneEngine && job->bundle->net && job->view && job->pipes) {
++                auto view = job->view;
++                auto bundle = job->bundle;
++                RSNet *net = bundle->net;
++                rsengine::Engine *eng = bundle->aneEngine.get();
++                DevicePipelines *pipes = job->pipes;
++                id<MTLCommandQueue> aq = view->aneQueue;
++
++                const bool d1Ready = [view->aneInEvent waitUntilSignaledValue:job->d1SigVal timeoutMS:250];
++                if (d1Ready && aq) {
++                    const auto wallT0 = std::chrono::steady_clock::now();
++                    double aneMs = 0.0;
++                    double gpuMs = 0.0;
++
++                    auto runGpuCb = [&](const char *label, void (^encode)(id<MTLCommandBuffer>), bool waitDone) -> id<MTLCommandBuffer> {
++                        const auto g0 = std::chrono::steady_clock::now();
++                        id<MTLCommandBuffer> cb = [aq commandBuffer];
++                        if (!cb) return nil;
++                        cb.label = @(label);
++                        encode(cb);
++                        [cb commit];
++                        if (waitDone) {
++                            [cb waitUntilCompleted];
++                            gpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
++                            if (cb.status != MTLCommandBufferStatusCompleted) return nil;
++                        }
++                        return cb;
++                    };
++
++                    auto runAne = [&](bool second) -> bool {
++                        const auto a0 = std::chrono::steady_clock::now();
++                        std::string err;
++                        const bool ok = second ? eng->second(err) : eng->first(err);
++                        aneMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
++                        if (!ok) {
++                            log_redstone("fsr4-redstone-ane: ANE %s failed (%s); falling back to GPU MPP",
++                                         second ? "second()" : "first()", err.c_str());
++                            bundle->aneReady.store(false, std::memory_order_release);
++                        }
++                        return ok;
++                    };
++
++                    rsnet::AneFrameState aneSt;
++                    char why[256] = "";
++                    if (rs_ane_begin_frame(net, &job->rsFrame, aneSt, why, sizeof why)) {
++                        RSInput aneIn = {};
++                        aneIn.color = job->colorNow;
++                        aneIn.color_before = job->colorBefore;
++                        aneIn.depth = job->depth;
++                        aneIn.motion = job->motion;
++                        aneIn.camera = job->camera;
++                        aneIn.output = view->aneOutMid;
++
++                        const rsnet::AnePassOverrides pass0 = {
++                            job->colorBefore, job->colorNow, view->aneOutMid,
++                            nil, nil, nil, nil, nil, nil
++                        };
++                        const rsnet::AnePassOverrides pass1 = {
++                            job->colorBefore, view->aneOutMid, view->aneOutQ1,
++                            nil, nil, net->mid_motion, net->mid_depth, net->splat_back_q, nil
++                        };
++                        const rsnet::AnePassOverrides pass2 = {
++                            view->aneOutMid, job->colorNow, view->aneOutQ3,
++                            net->mid_motion, net->mid_depth, nil, nil, nil, net->splat_half_q
++                        };
++
++                        const size_t e0 = net->acts.end[0];
++                        const size_t e1 = net->acts.end[1];
++                        const size_t e2 = net->acts.end[2];
++                        const size_t sp = (size_t)net->acts.step_splat_start;
++
++                        struct ProTarget {
++                            void *state = nullptr;
++                            int slot = -1;
++                            id<MTLTexture> dst = nil;
++                            id<MTLSharedEvent> ev = nil;
++                            uint64_t sig = 0;
++                            bool valid() const { return state != nullptr && slot >= 0 && dst != nil && ev != nil; }
++                        };
++                        auto acquireTarget = [&]() -> ProTarget {
++                            ProTarget t;
++                            if (!fsr4_pro_ane_acquire || !job->gameLayer) return t;
++                            void *dstRaw = nullptr, *evRaw = nullptr;
++                            if (fsr4_pro_ane_acquire((__bridge void *)view->device,
++                                                     (__bridge void *)job->gameLayer,
++                                                     job->uw, job->uh, (unsigned long)job->outFmt,
++                                                     &t.state, &t.slot, &dstRaw, &evRaw, &t.sig)) {
++                                t.dst = (__bridge_transfer id<MTLTexture>)dstRaw;
++                                t.ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
++                            }
++                            return t;
++                        };
++
++                        bool ok = runGpuCb("RedstoneANE P0 Act0", ^(id<MTLCommandBuffer> cb) {
++                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, 0, e0, pass0);
++                            [e endEncoding];
++                        }, true) != nil;
++                        if (ok) ok = runAne(false);
++                        if (ok) ok = runGpuCb("RedstoneANE P0 Act1", ^(id<MTLCommandBuffer> cb) {
++                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, e0, e1, pass0);
++                            [e endEncoding];
++                        }, true) != nil;
++                        if (ok) ok = runAne(true);
++
++                        if (ok) ok = runGpuCb("RedstoneANE P0A2+Mid+P1A0", ^(id<MTLCommandBuffer> cb) {
++                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, e1, e2, pass0);
++                            [e memoryBarrierWithScope:MTLBarrierScopeTextures];
++                            rs_ane_encode_extract_mid(net, e);
++                            [e memoryBarrierWithScope:MTLBarrierScopeTextures];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, sp, e0, pass1);
++                            [e endEncoding];
++                        }, true) != nil;
++                        if (ok) ok = runAne(false);
++                        if (ok) ok = runGpuCb("RedstoneANE P1 Act1", ^(id<MTLCommandBuffer> cb) {
++                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, e0, e1, pass1);
++                            [e endEncoding];
++                        }, true) != nil;
++                        if (ok) ok = runAne(true);
++
++                        if (ok) {
++                            ProTarget tQ1 = acquireTarget();
++                            id<MTLCommandBuffer> cb5 = runGpuCb("RedstoneANE P1A2+Q1+P2A0", ^(id<MTLCommandBuffer> cb) {
++                                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                                rs_ane_encode_steps(net, e, aneSt, &aneIn, e1, e2, pass1);
++                                [e memoryBarrierWithScope:MTLBarrierScopeTextures];
++                                [e setComputePipelineState:pipes->exportCompute];
++                                [e setBytes:&job->extraExpArgs length:sizeof(job->extraExpArgs) atIndex:0];
++                                [e setTexture:view->aneOutQ1 atIndex:0];
++                                [e setTexture:job->colorNow atIndex:1];
++                                [e setTexture:job->colorNow atIndex:2];
++                                [e setTexture:view->aneExpQ1 atIndex:3];
++                                [e dispatchThreadgroups:job->colorGrid threadsPerThreadgroup:job->colorTg];
++                                [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++                                rs_ane_encode_steps(net, e, aneSt, &aneIn, sp, e0, pass2);
++                                [e endEncoding];
++
++                                if (tQ1.valid()) {
++                                    encode_hud_or_blit(cb, job->uiPSO, view->aneExpQ1, job->d1Copy, job->interOut, tQ1.dst);
++                                    [cb encodeSignalEvent:tQ1.ev value:tQ1.sig];
++                                }
++                            }, false);
++                            if (cb5) {
++                                if (tQ1.valid() && fsr4_pro_ane_commit) {
++                                    fsr4_pro_ane_commit(tQ1.state, tQ1.slot, tQ1.sig, 6, nullptr, nullptr);
++                                } else if (tQ1.valid() && fsr4_pro_ane_abort) {
++                                    fsr4_pro_ane_abort(tQ1.state, tQ1.slot);
++                                }
++                                const auto g0 = std::chrono::steady_clock::now();
++                                [cb5 waitUntilCompleted];
++                                gpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
++                                ok = (cb5.status == MTLCommandBufferStatusCompleted);
++                            } else {
++                                if (tQ1.valid() && fsr4_pro_ane_abort) fsr4_pro_ane_abort(tQ1.state, tQ1.slot);
++                                ok = false;
++                            }
++                        }
++
++                        if (ok) ok = runAne(false);
++                        if (ok) ok = runGpuCb("RedstoneANE P2 Act1", ^(id<MTLCommandBuffer> cb) {
++                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                            rs_ane_encode_steps(net, e, aneSt, &aneIn, e0, e1, pass2);
++                            [e endEncoding];
++                        }, true) != nil;
++                        if (ok) ok = runAne(true);
++
++                        if (ok) {
++                            ProTarget tQ2 = acquireTarget();
++                            ProTarget tQ3 = acquireTarget();
++                            id<MTLCommandBuffer> cb7 = runGpuCb("RedstoneANE P2A2+Q2+Q3", ^(id<MTLCommandBuffer> cb) {
++                                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                                rs_ane_encode_steps(net, e, aneSt, &aneIn, e1, e2, pass2);
++                                [e memoryBarrierWithScope:MTLBarrierScopeTextures];
++                                [e setComputePipelineState:pipes->exportCompute];
++                                [e setBytes:&job->extraExpArgs length:sizeof(job->extraExpArgs) atIndex:0];
++                                [e setTexture:job->colorNow atIndex:1];
++                                [e setTexture:job->colorNow atIndex:2];
++                                [e setTexture:view->aneOutMid atIndex:0];
++                                [e setTexture:view->aneExpQ2 atIndex:3];
++                                [e dispatchThreadgroups:job->colorGrid threadsPerThreadgroup:job->colorTg];
++                                [e setTexture:view->aneOutQ3 atIndex:0];
++                                [e setTexture:view->aneExpQ3 atIndex:3];
++                                [e dispatchThreadgroups:job->colorGrid threadsPerThreadgroup:job->colorTg];
++                                [e endEncoding];
++
++                                if (tQ2.valid()) {
++                                    encode_hud_or_blit(cb, job->uiPSO, view->aneExpQ2, job->d1Copy, job->interOut, tQ2.dst);
++                                    [cb encodeSignalEvent:tQ2.ev value:tQ2.sig];
++                                }
++                                if (tQ3.valid()) {
++                                    encode_hud_or_blit(cb, job->uiPSO, view->aneExpQ3, job->d1Copy, job->interOut, tQ3.dst);
++                                    [cb encodeSignalEvent:tQ3.ev value:tQ3.sig];
++                                }
++                            }, false);
++                            if (cb7) {
++                                if (tQ2.valid() && fsr4_pro_ane_commit) fsr4_pro_ane_commit(tQ2.state, tQ2.slot, tQ2.sig, 7, nullptr, nullptr);
++                                else if (tQ2.valid() && fsr4_pro_ane_abort) fsr4_pro_ane_abort(tQ2.state, tQ2.slot);
++                                if (tQ3.valid() && fsr4_pro_ane_commit) fsr4_pro_ane_commit(tQ3.state, tQ3.slot, tQ3.sig, 8, nullptr, nullptr);
++                                else if (tQ3.valid() && fsr4_pro_ane_abort) fsr4_pro_ane_abort(tQ3.state, tQ3.slot);
++                                finalCb = cb7;
++                                ranOk = true;
++                            } else {
++                                if (tQ2.valid() && fsr4_pro_ane_abort) fsr4_pro_ane_abort(tQ2.state, tQ2.slot);
++                                if (tQ3.valid() && fsr4_pro_ane_abort) fsr4_pro_ane_abort(tQ3.state, tQ3.slot);
++                            }
++                        }
++
++                        rs_ane_finish_frame(net, &job->rsFrame);
++
++                        bool realProceed = false;
++                        {
++                            std::unique_lock<std::mutex> lock(g_aneMutex);
++                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
++                            g_aneCv.wait_until(lock, deadline, [&] { return job->realKicked || job->aborted; });
++                            realProceed = !job->aborted && job->realKicked && job->realOk;
++                        }
++                        if (realProceed && [view->aneInEvent waitUntilSignaledValue:job->realSigVal timeoutMS:150]) {
++                            ProTarget tReal = acquireTarget();
++                            if (tReal.valid()) {
++                                id<MTLCommandBuffer> cb8 = [aq commandBuffer];
++                                if (cb8) {
++                                    cb8.label = @"RedstoneANE QuadReal";
++                                    id<MTLBlitCommandEncoder> benc = [cb8 blitCommandEncoder];
++                                    [benc copyFromTexture:job->realCopy toTexture:tReal.dst];
++                                    [benc endEncoding];
++                                    [cb8 encodeSignalEvent:tReal.ev value:tReal.sig];
++                                    [cb8 commit];
++                                    if (fsr4_pro_ane_commit) fsr4_pro_ane_commit(tReal.state, tReal.slot, tReal.sig, 9, nullptr, nullptr);
++                                    finalCb = cb8;
++                                } else if (fsr4_pro_ane_abort) {
++                                    fsr4_pro_ane_abort(tReal.state, tReal.slot);
++                                }
++                            }
++                        }
++
++                        const double wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wallT0).count();
++                        if (ranOk) {
++                            statQuads++;
++                            statAneMs += aneMs;
++                            statGpuMs += gpuMs;
++                            statWallMs += wallMs;
++                            if (!view->aneLoggedFirst) {
++                                view->aneLoggedFirst = true;
++                                log_redstone("fsr4-redstone-ane: FIRST 4X ANE QUAD GENERATED %ux%u (ANE=%.2f ms for 3 passes, GPU_acts=%.2f ms, total=%.2f ms, HUD=%d)",
++                                             job->uw, job->uh, aneMs, gpuMs, wallMs, job->uiPSO ? 1 : 0);
++                            } else if ((statQuads % 120u) == 0u) {
++                                log_redstone("fsr4-redstone-ane: %llu quads | avg ANE=%.2f ms (3 passes), GPU_acts=%.2f ms, total=%.2f ms",
++                                             (unsigned long long)statQuads, statAneMs / 120.0, statGpuMs / 120.0, statWallMs / 120.0);
++                                statAneMs = statGpuMs = statWallMs = 0.0;
++                            }
++                        }
++                    }
++                }
++            }
++
++            if (finalCb) [finalCb waitUntilCompleted];
++            if (ranOk && job->view) job->view->generatedExtra3x++;
++        }
++
++        release_ane_job(job);
++        {
++            std::lock_guard<std::mutex> lock(g_aneMutex);
++            if (g_aneInFlight > 0) g_aneInFlight--;
++            g_aneCv.notify_all();
++        }
++    }
++    return nullptr;
++}
++
++static void ensure_ane_worker_started() {
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    if (g_aneWorkerStarted) return;
++    pthread_t th;
++    if (pthread_create(&th, nullptr, ane_worker_main, nullptr) == 0) {
++        pthread_detach(th);
++        g_aneWorkerStarted = true;
++    }
++}
++
++static bool ensure_ane_view_resources(OwnerView &v, const NetKey &k, MTLPixelFormat extraFmt, MTLPixelFormat outFmt) {
++    if (v.aneSlots[0] && v.aneOutFmt == outFmt && v.aneResidency && v.aneQueue && v.aneInEvent && v.aneOutMid) {
++        return true;
++    }
++    id<MTLDevice> device = v.device;
++    v.aneOutFmt = outFmt;
++    if (!v.aneQueue) {
++        v.aneQueue = [device newCommandQueue];
++        v.aneQueue.label = @"RedstoneHook ANE Queue";
++    }
++    if (!v.aneInEvent) v.aneInEvent = [device newSharedEvent];
++    auto makeTex = [&](MTLPixelFormat fmt, uint32_t w, uint32_t h, MTLTextureUsage usage, NSString *label) -> id<MTLTexture> {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
++        d.usage = usage;
++        d.storageMode = MTLStorageModePrivate;
++        id<MTLTexture> t = [device newTextureWithDescriptor:d];
++        t.label = label;
++        return t;
++    };
++    const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    v.aneOutMid = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutMid");
++    v.aneOutQ1 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ1");
++    v.aneOutQ3 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ3");
++    v.aneExpQ1 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ1");
++    v.aneExpQ2 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ2");
++    v.aneExpQ3 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ3");
++    if (!v.aneQueue || !v.aneInEvent || !v.aneOutMid || !v.aneOutQ1 || !v.aneOutQ3 || !v.aneExpQ1 || !v.aneExpQ2 || !v.aneExpQ3) {
++        return false;
++    }
++
++    NSError *err = nil;
++    MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
++    rd.initialCapacity = kAneJobSlots * 8 + 8;
++    v.aneResidency = [device newResidencySetWithDescriptor:rd error:&err];
++    if (!v.aneResidency) return false;
++
++    for (unsigned i = 0; i < kAneJobSlots; ++i) {
++        auto j = std::make_shared<AneJob>();
++        j->slotIdx = i;
++        j->colorNow = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE ColorNow");
++        j->depth = makeTex(MTLPixelFormatR32Float, k.rw, k.rh, rw, @"RedstoneANE Depth");
++        j->motion = makeTex(MTLPixelFormatRG16Float, k.rw, k.rh, rw, @"RedstoneANE Motion");
++        j->camera = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
++        j->interOut = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE InterOut");
++        j->d1Copy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE D1Copy");
++        j->realCopy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE RealCopy");
++        if (!j->colorNow || !j->depth || !j->motion || !j->camera || !j->interOut || !j->d1Copy || !j->realCopy) {
++            return false;
++        }
++        memset(j->camera.contents, 0, 256);
++        auto *st = static_cast<RsStateHost *>(j->camera.contents);
++        for (int c = 0; c < 16; ++c) st->to_current[c] = st->to_older[c] = st->last[c] = (c % 5 == 0) ? 1.0f : 0.0f;
++        st->shown[0] = k.uw;
++        st->shown[1] = k.uh;
++        [v.aneResidency addAllocation:j->colorNow];
++        [v.aneResidency addAllocation:j->depth];
++        [v.aneResidency addAllocation:j->motion];
++        [v.aneResidency addAllocation:j->camera];
++        [v.aneResidency addAllocation:j->interOut];
++        v.aneSlots[i] = j;
++    }
++    [v.aneResidency commit];
++    ensure_ane_worker_started();
++    return true;
++}
++
+ double parse_rs_pacing_hz() {
+     if (const char *e = getenv("FSR4_ANR_PACING"); e && *e) {
+         if (!strcmp(e, "off") || !strcmp(e, "0")) return 0.0;
+@@ -709,6 +1303,17 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
      return 0.0;
  }
  
@@ -217,7 +1426,48 @@ index cb5714b..369ba33 100644
  void release_ticket_locked(uint64_t ticket) {
      auto it = g_inFlightTickets3x.find(ticket);
      if (it == g_inFlightTickets3x.end()) return;
-@@ -911,8 +925,9 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+@@ -724,17 +1329,23 @@ void release_ticket_locked(uint64_t ticket) {
+ 
+ void clear_pending_3x_locked() {
+     while (!g_pending3x.empty()) {
+-        const uint64_t tk = g_pending3x.front().ticket;
++        const auto &fr = g_pending3x.front();
++        const uint64_t tk = fr.ticket;
++        const bool ane = fr.isAne4x;
+         g_pending3x.pop_front();
+-        release_ticket_locked(tk);
++        if (ane) abort_ane_ticket(tk);
++        else release_ticket_locked(tk);
+     }
+ }
+ 
+ void prune_stale_3x_locked(std::chrono::steady_clock::time_point now) {
+     while (!g_pending3x.empty() && (now - g_pending3x.front().created) > std::chrono::milliseconds(500)) {
+-        const uint64_t tk = g_pending3x.front().ticket;
++        const auto &fr = g_pending3x.front();
++        const uint64_t tk = fr.ticket;
++        const bool ane = fr.isAne4x;
+         g_pending3x.pop_front();
+-        release_ticket_locked(tk);
++        if (ane) abort_ane_ticket(tk);
++        else release_ticket_locked(tk);
+     }
+ }
+ 
+@@ -867,6 +1478,12 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+         v.extraFmt = MTLPixelFormatInvalid;
+         for (auto &sl : v.extraSlots) { sl = {}; }
+         v.m4Residency = nil;
++        v.aneResidency = nil;
++        v.aneOutFmt = MTLPixelFormatInvalid;
++        v.aneLastColorTex = nil;
++        v.aneLastColorSlot = -1;
++        v.aneLoggedFirst = false;
++        for (auto &aj : v.aneSlots) aj.reset();
+         v.pacingRefreshHz = parse_rs_pacing_hz();
+ 
+         auto makeTex = [&](MTLPixelFormat fmt, uint32_t w, uint32_t h, NSString *label) -> id<MTLTexture> {
+@@ -911,8 +1528,9 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
          for (unsigned i = 0; i < kExtraSlots3x; ++i) {
              v.extraSlots[i] = {};
              v.extraSlots[i].extraOut = makeWork(extraFmt, outUse, @"RedstoneHook 3x Extra");
@@ -228,7 +1478,7 @@ index cb5714b..369ba33 100644
          }
      }
  
-@@ -943,6 +958,7 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+@@ -943,6 +1561,7 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
          if (v.rsOutT2) [v.m4Residency addAllocation:v.rsOutT2];
          for (const auto &sl : v.extraSlots) {
              if (sl.extraOut) [v.m4Residency addAllocation:sl.extraOut];
@@ -236,7 +1486,63 @@ index cb5714b..369ba33 100644
              if (sl.interOut) [v.m4Residency addAllocation:sl.interOut];
          }
          [v.m4Residency addAllocation:v.depth];
-@@ -1241,11 +1257,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -980,17 +1599,53 @@ void start_open_async(std::shared_ptr<OwnerView> view, NetKey k, std::string fol
+                                  wayVal.empty() ? nullptr : wayVal.c_str(),
+                                  why, sizeof why);
+             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            std::shared_ptr<rsengine::Engine> aneEng;
++            bool aneOk = false;
++            if (net && ane_env_enabled()) {
++                const auto a0 = std::chrono::steady_clock::now();
++                const std::string engineLib = resolve_ane_engine_lib(folderVal);
++                char sizeBuf[64];
++                snprintf(sizeBuf, sizeof sizeBuf, "%ux%u", keyVal.uw, keyVal.uh);
++                const std::string neuralDir = folderVal + "/neural/" + sizeBuf;
++                std::string engErr;
++                aneEng = rsengine::opened(engineLib.c_str(), neuralDir.c_str(),
++                                          keyVal.uw, keyVal.uh, /*untested=*/true, /*seconds=*/30.0, engErr);
++                if (aneEng) {
++                    RSSurface surfs[rsnet::SURFACES] = {};
++                    for (int si = 0; si < rsnet::SURFACES; ++si) {
++                        surfs[si].surface = aneEng->surface(si, surfs[si].w, surfs[si].h);
++                    }
++                    char aneWhy[400] = "";
++                    if (rs_neural_open(net, @(folderVal.c_str()), @(neuralDir.c_str()), surfs, aneWhy, sizeof aneWhy)
++                        && rs_ensure_recursive_4x(net)) {
++                        aneOk = true;
++                        const double ams = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
++                        log_redstone("fsr4-redstone-ane: READY %ux%u (4 zero-copy IOSurfaces, opened in %.0f ms, Recursive 4x ANE offload ACTIVE)",
++                                     keyVal.uw, keyVal.uh, ams);
++                    } else {
++                        log_redstone("fsr4-redstone-ane: rs_neural_open failed (%s); falling back to GPU MPP", aneWhy);
++                        aneEng.reset();
++                    }
++                } else {
++                    log_redstone("fsr4-redstone-ane: Core ML engine unavailable (%s); falling back to GPU MPP", engErr.c_str());
++                }
++            }
++
+             std::lock_guard<std::mutex> lock(g_mutex);
+             viewVal->opening = false;
+             if (net) {
+                 auto b = std::make_shared<NetBundle>();
+                 b->net = net;
+                 b->key = keyVal;
++                if (aneOk) {
++                    b->aneEngine = std::move(aneEng);
++                    b->aneReady.store(true, std::memory_order_release);
++                }
+                 viewVal->bundle = b;
+                 viewVal->openFailed = false;
+                 viewVal->hasHistory = false;
+-                log_redstone("fsr4-redstone: ready %ux%u -> %ux%u (way=%s, %.0f ms)",
+-                             keyVal.rw, keyVal.rh, keyVal.uw, keyVal.uh, rs_way(net), ms);
++                log_redstone("fsr4-redstone: ready %ux%u -> %ux%u (way=%s, ane=%d, %.0f ms)",
++                             keyVal.rw, keyVal.rh, keyVal.uw, keyVal.uh, rs_way(net), aneOk ? 1 : 0, ms);
+             } else {
+                 viewVal->openFailed = true;
+                 viewVal->openError = why;
+@@ -1241,11 +1896,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
          id<MTLBuffer> camBuf = view->camera;
  
          id<MTLTexture> flowBefore = nil, flowNow = nil;
@@ -254,7 +1560,7 @@ index cb5714b..369ba33 100644
          int extraSlotIdx = -1;
          if (haveFlows) {
              prune_stale_3x_locked(nowTp);
-@@ -1265,6 +1286,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1265,6 +1925,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
  
          char why[300] = "";
          int got = -1;
@@ -262,7 +1568,189 @@ index cb5714b..369ba33 100644
  
          if (metal4) {
              id<MTL4CommandBuffer> cmd4 = (id<MTL4CommandBuffer>)command;
-@@ -1350,7 +1372,12 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1288,6 +1949,181 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+             const MTLGPUAddress synth1Addr = encode3x ? hPush(&synthT1Args, sizeof synthT1Args) : 0;
+             const MTLGPUAddress synth2Addr = encode3x ? hPush(&synthT2Args, sizeof synthT2Args) : 0;
+ 
++            const bool wantAne4x = ane_env_enabled() && useRecursive4x && encode3x
++                && uiMode == FSR4_ANR_UI_NONE
++                && view->bundle->aneReady.load(std::memory_order_acquire)
++                && (fsr4_pro_ane_enabled && fsr4_pro_ane_enabled());
++
++            bool handledByAne = false;
++            if (wantAne4x && !fresh && view->aneLastColorTex != nil
++                && ensure_ane_view_resources(*view, key, extraFmt, output.pixelFormat)) {
++                std::shared_ptr<AneJob> aneJob;
++                {
++                    std::lock_guard<std::mutex> alock(g_aneMutex);
++                    for (unsigned attempt = 0; attempt < kAneJobSlots; ++attempt) {
++                        const unsigned idx = (view->nextAneSlot + attempt) % kAneJobSlots;
++                        auto &cand = view->aneSlots[idx];
++                        if (cand && !cand->inUse && cand->pinnedByNext == 0) {
++                            aneJob = cand;
++                            view->nextAneSlot = (idx + 1u) % kAneJobSlots;
++                            aneJob->inUse = true;
++                            aneJob->aborted = false;
++                            aneJob->d1Kicked = false;
++                            aneJob->d1Ok = false;
++                            aneJob->realKicked = false;
++                            aneJob->realOk = false;
++                            aneJob->gameLayer = nil;
++                            aneJob->uiPSO = nil;
++                            aneJob->colorBefore = view->aneLastColorTex;
++                            aneJob->colorBeforeSlot = view->aneLastColorSlot;
++                            if (aneJob->colorBeforeSlot >= 0 && aneJob->colorBeforeSlot < (int)kAneJobSlots) {
++                                view->aneSlots[(size_t)aneJob->colorBeforeSlot]->pinnedByNext++;
++                            }
++                            break;
++                        }
++                    }
++                }
++                if (aneJob) {
++                    [cmd4 useResidencySet:view->aneResidency];
++                    id<MTL4ComputeCommandEncoder> e4 = [cmd4 computeCommandEncoder];
++                    e4.label = @"RedstoneHook ANE 4x Prelude MTL4";
++                    if (fence) [e4 waitForFence:fence beforeEncoderStages:MTLStageDispatch];
++                    [e4 barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++
++                    [e4 setComputePipelineState:pipes->importColor];
++                    [view->m4Args setTexture:color.gpuResourceID atIndex:0];
++                    [view->m4Args setTexture:aneJob->colorNow.gpuResourceID atIndex:1];
++                    [view->m4Args setAddress:colAddr atIndex:0];
++                    [e4 setArgumentTable:view->m4Args];
++                    [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++
++                    [e4 setComputePipelineState:takePSO];
++                    [view->m4Args setTexture:depth.gpuResourceID atIndex:0];
++                    [view->m4Args setTexture:motion.gpuResourceID atIndex:1];
++                    [view->m4Args setTexture:aneJob->depth.gpuResourceID atIndex:2];
++                    [view->m4Args setTexture:aneJob->motion.gpuResourceID atIndex:3];
++                    [view->m4Args setAddress:takeAddr atIndex:0];
++                    [e4 setArgumentTable:view->m4Args];
++                    [e4 dispatchThreadgroups:dmGrid threadsPerThreadgroup:dmTg];
++
++                    [e4 barrierAfterEncoderStages:MTLStageDispatch
++                               beforeEncoderStages:MTLStageDispatch
++                                 visibilityOptions:MTL4VisibilityOptionDevice];
++
++                    const NSUInteger wide = pipes->camera.threadExecutionWidth;
++                    const NSUInteger crew = std::max<NSUInteger>(std::min<NSUInteger>(256, pipes->camera.maxTotalThreadsPerThreadgroup) / wide, 1) * wide;
++                    [e4 setComputePipelineState:pipes->camera];
++                    [view->m4Args setTexture:aneJob->depth.gpuResourceID atIndex:0];
++                    [view->m4Args setTexture:aneJob->motion.gpuResourceID atIndex:1];
++                    [view->m4Args setAddress:viewAddr atIndex:0];
++                    [view->m4Args setAddress:camBuf.gpuAddress atIndex:1];
++                    [e4 setArgumentTable:view->m4Args];
++                    [e4 setThreadgroupMemoryLength:864 * 20 atIndex:0];
++                    [e4 setThreadgroupMemoryLength:((crew / wide) * 27 * 4 + 15) & ~15ul atIndex:1];
++                    [e4 setThreadgroupMemoryLength:(crew / wide) * 48 atIndex:2];
++                    [e4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
++
++                    [e4 barrierAfterEncoderStages:MTLStageDispatch
++                               beforeEncoderStages:MTLStageBlit
++                                 visibilityOptions:MTL4VisibilityOptionDevice];
++                    [e4 copyFromBuffer:camBuf sourceOffset:0 toBuffer:aneJob->camera destinationOffset:0 size:256];
++
++                    [e4 setComputePipelineState:pipes->exportCompute];
++                    [view->m4Args setAddress:extraExpAddr atIndex:0];
++                    [view->m4Args setTexture:aneJob->colorNow.gpuResourceID atIndex:0];
++                    [view->m4Args setTexture:color.gpuResourceID atIndex:1];
++                    [view->m4Args setTexture:color.gpuResourceID atIndex:2];
++                    [view->m4Args setTexture:aneJob->interOut.gpuResourceID atIndex:3];
++                    [e4 setArgumentTable:view->m4Args];
++                    [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++
++                    if (canComputeExport) {
++                        [view->m4Args setAddress:expAddr atIndex:0];
++                        [view->m4Args setTexture:aneJob->colorNow.gpuResourceID atIndex:0];
++                        [view->m4Args setTexture:output.gpuResourceID atIndex:3];
++                        [e4 setArgumentTable:view->m4Args];
++                        [e4 dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++                        [e4 barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++                        if (fence) [e4 updateFence:fence afterEncoderStages:MTLStageDispatch];
++                        [e4 endEncoding];
++                    } else {
++                        [e4 barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++                        [e4 endEncoding];
++                        MTL4RenderPassDescriptor *rpd = [MTL4RenderPassDescriptor new];
++                        rpd.colorAttachments[0].texture = output;
++                        rpd.colorAttachments[0].loadAction = (f->outputOffsetX || f->outputOffsetY || output.width != f->uw || output.height != f->uh)
++                            ? MTLLoadActionLoad : MTLLoadActionDontCare;
++                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
++                        id<MTL4RenderCommandEncoder> re4 = [cmd4 renderCommandEncoderWithDescriptor:rpd];
++                        re4.label = @"RedstoneHook ANE Export Render MTL4";
++                        [re4 barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
++                        [re4 setViewport:(MTLViewport){(double)f->outputOffsetX, (double)f->outputOffsetY, (double)f->uw, (double)f->uh, 0.0, 1.0}];
++                        [re4 setRenderPipelineState:exportRenderPSO];
++                        [view->m4Args setAddress:expAddr atIndex:0];
++                        [view->m4Args setTexture:aneJob->colorNow.gpuResourceID atIndex:0];
++                        [view->m4Args setTexture:color.gpuResourceID atIndex:1];
++                        [view->m4Args setTexture:color.gpuResourceID atIndex:2];
++                        [re4 setArgumentTable:view->m4Args atStages:MTLRenderStageFragment];
++                        [re4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++                        [re4 barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++                        if (fence) [re4 updateFence:fence afterEncoderStages:MTLStageFragment];
++                        [re4 endEncoding];
++                    }
++
++                    const uint64_t ticket = g_nextTicket3x++;
++                    {
++                        std::lock_guard<std::mutex> alock(g_aneMutex);
++                        aneJob->ticket = ticket;
++                        aneJob->d1SigVal = view->aneNextSig++;
++                        aneJob->realSigVal = view->aneNextSig++;
++                        aneJob->rsFrame = rsFrame;
++                        aneJob->extraExpArgs = extraExpArgs;
++                        aneJob->colorGrid = colorGrid;
++                        aneJob->colorTg = colorTg;
++                        aneJob->uw = f->uw;
++                        aneJob->uh = f->uh;
++                        aneJob->outFmt = output.pixelFormat;
++                        aneJob->bundle = view->bundle;
++                        aneJob->pipes = pipes;
++                        aneJob->view = view;
++                        g_aneTicketMap[ticket] = aneJob;
++                        g_aneQueue.push_back(aneJob);
++                        g_aneCv.notify_all();
++                    }
++
++                    while (g_pending3x.size() >= kExtraSlots3x - 1u) {
++                        const auto &fr = g_pending3x.front();
++                        const uint64_t dropped = fr.ticket;
++                        const bool isAne = fr.isAne4x;
++                        g_pending3x.pop_front();
++                        if (isAne) abort_ane_ticket(dropped);
++                        else release_ticket_locked(dropped);
++                    }
++                    g_pending3x.push_back({
++                        (uintptr_t)f->device, ticket, nil, nil, nil,
++                        view, 0u, 0.0, 0.0, 0.0,
++                        true, true, PresentPhase3x::WaitingInterp, nowTp
++                    });
++
++                    view->aneLastColorTex = aneJob->colorNow;
++                    view->aneLastColorSlot = (int)aneJob->slotIdx;
++                    view->tx = tx;
++                    view->ty = ty;
++                    view->hasHistory = true;
++                    view->encodes++;
++                    view->generated++;
++                    g_redstone3xActive.store(1, std::memory_order_release);
++                    handledByAne = true;
++                }
++            }
++
++            if (handledByAne) return 1;
++
++            if (view->aneLastColorSlot >= 0 || (ane_env_enabled() && fresh)) {
++                wait_ane_drained((uintptr_t)f->device, 80);
++                if (view->aneLastColorSlot >= 0) rsFrame.reset = true;
++            }
++
+             RSInput4 in4 = {};
+             in4.color = rsColorNow;
+             in4.color_before = rsColorBefore;
+@@ -1350,7 +2186,12 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                  [e4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
              };
  
@@ -276,7 +1764,7 @@ index cb5714b..369ba33 100644
              if (got < 0) {
                  fprintf(stderr, "fsr4-redstone: MTL4 encode refused: %s\n", why);
                  if (want3x) g_redstone3xActive.store(0, std::memory_order_release);
-@@ -1366,43 +1393,56 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1366,43 +2207,56 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                      }
                      ExtraSlot3x &slot = view->extraSlots[extraSlotIdx];
                      id<MTL4ComputeCommandEncoder> e4 = [cmd4 computeCommandEncoder];
@@ -357,7 +1845,16 @@ index cb5714b..369ba33 100644
                      if (wantInterSnapshot) {
                          [view->m4Args setTexture:view->rsOutT1.gpuResourceID atIndex:0];
                          [view->m4Args setTexture:slot.interOut.gpuResourceID atIndex:3];
-@@ -1643,19 +1683,22 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1469,6 +2323,8 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                 std::swap(view->colorNow, view->colorBefore);
+             }
+             std::swap(view->depth, view->depthBefore);
++            view->aneLastColorTex = view->colorBefore;
++            view->aneLastColorSlot = -1;
+         } else {
+             id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)command;
+             RSInput in = {};
+@@ -1643,19 +2499,22 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                  slot.ticket = ticket;
                  g_inFlightTickets3x[ticket] = { view, (unsigned)extraSlotIdx };
  
@@ -385,7 +1882,7 @@ index cb5714b..369ba33 100644
                      const int k3 = base + (rem >= 1 ? 1 : 0);
                      auto ticksToStep = [&](int ticks) {
                          return std::clamp((double(ticks) - kTickLeadMargin3x) * tickSec, 1.0 / 480.0, 1.0 / 20.0);
-@@ -1665,10 +1708,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1665,28 +2524,40 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                      step3 = ticksToStep(k3);
                  } else {
                      const double stepSec = std::clamp(
@@ -403,8 +1900,14 @@ index cb5714b..369ba33 100644
 +                }
  
                  while (g_pending3x.size() >= kExtraSlots3x - 1u) {
-                     const uint64_t dropped = g_pending3x.front().ticket;
-@@ -1677,16 +1726,19 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+-                    const uint64_t dropped = g_pending3x.front().ticket;
++                    const auto &fr = g_pending3x.front();
++                    const uint64_t dropped = fr.ticket;
++                    const bool isAne = fr.isAne4x;
+                     g_pending3x.pop_front();
+-                    release_ticket_locked(dropped);
++                    if (isAne) abort_ane_ticket(dropped);
++                    else release_ticket_locked(dropped);
                  }
                  g_pending3x.push_back({
                      (uintptr_t)f->device, ticket, slot.extraOut,
@@ -412,7 +1915,7 @@ index cb5714b..369ba33 100644
                      wantInterSnapshot ? slot.interOut : nil,
                      view, (unsigned)extraSlotIdx, step1, step2, step3,
 -                    PresentPhase3x::WaitingInterp, nowTp
-+                    ranRecursive4x, PresentPhase3x::WaitingInterp, nowTp
++                    ranRecursive4x, false, PresentPhase3x::WaitingInterp, nowTp
                  });
                  g_redstone3xActive.store(1, std::memory_order_release);
                  if (!view->loggedFirst3x) {
@@ -427,7 +1930,7 @@ index cb5714b..369ba33 100644
                  }
              } else if (want3x) {
                  g_redstone3xActive.store(0, std::memory_order_release);
-@@ -1728,9 +1780,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1728,9 +2599,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
      return encode_redstone_impl(f, true);
  }
  
@@ -441,9 +1944,15 @@ index cb5714b..369ba33 100644
      if (outInterTexture) *outInterTexture = nullptr;
      if (outStepSeconds) *outStepSeconds = 0.0;
      if (outExtraStepSeconds) *outExtraStepSeconds = 0.0;
-@@ -1745,22 +1799,35 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1744,23 +2617,46 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     for (auto it = g_pending3x.begin(); it != g_pending3x.end(); ++it) {
          if (devKey && it->device != devKey) continue;
          if (it->phase == PresentPhase3x::WaitingInterp) {
++            if (it->isAne4x) {
++                if (outTicket) *outTicket = it->ticket;
++                it->phase = PresentPhase3x::WaitingReal;
++                return 7;
++            }
              if (outExtraTexture && it->extraTex) *outExtraTexture = (__bridge_retained void *)it->extraTex;
 +            if (outExtraTexture2 && it->extraTex2) *outExtraTexture2 = (__bridge_retained void *)it->extraTex2;
              if (outInterTexture && it->interTex) *outInterTexture = (__bridge_retained void *)it->interTex;
@@ -457,6 +1966,11 @@ index cb5714b..369ba33 100644
              it->phase = PresentPhase3x::WaitingReal;
 -            return 1;
 +            return isQuad ? 5 : 1;
++        }
++        if (it->isAne4x) {
++            if (outTicket) *outTicket = it->ticket;
++            g_pending3x.erase(it);
++            return 8;
          }
          if (outStepSeconds) *outStepSeconds = it->step3;
 +        const bool isQuad = it->hasExtra2;
@@ -479,38 +1993,693 @@ index cb5714b..369ba33 100644
  extern "C" void fsr4_redstone_release_extra_ticket(uint64_t ticket, int presented) {
      if (!ticket) return;
      std::lock_guard<std::mutex> lock(g_mutex);
+@@ -1791,23 +2687,38 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     auto it = g_views.find(std::make_pair((uintptr_t)device, (uintptr_t)owner));
+     if (it != g_views.end() && it->second) {
++        abort_ane_jobs_for((uintptr_t)device, it->second.get());
+         it->second->hasHistory = false;
+         it->second->tx = it->second->ty = 0.0f;
++        it->second->aneLastColorTex = nil;
++        it->second->aneLastColorSlot = -1;
+     }
+     clear_pending_3x_locked();
+     g_redstone3xActive.store(0, std::memory_order_release);
+ }
+ 
+ extern "C" void fsr4_redstone_release_owner(void *device, void *owner) {
+-    std::lock_guard<std::mutex> lock(g_mutex);
+-    g_views.erase(std::make_pair((uintptr_t)device, (uintptr_t)owner));
+-    clear_pending_3x_locked();
+-    g_redstone3xActive.store(0, std::memory_order_release);
++    std::shared_ptr<OwnerView> dying;
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        auto it = g_views.find(std::make_pair((uintptr_t)device, (uintptr_t)owner));
++        if (it != g_views.end()) {
++            dying = it->second;
++            g_views.erase(it);
++        }
++        clear_pending_3x_locked();
++        g_redstone3xActive.store(0, std::memory_order_release);
++    }
++    if (dying) {
++        abort_ane_jobs_for((uintptr_t)device, dying.get());
++        wait_ane_drained((uintptr_t)device, 100);
++    }
+ }
+ 
+ extern "C" void fsr4_redstone_mode_changed(int mode) {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     if (mode != 4) {
++        abort_ane_jobs_for(0, nullptr);
+         clear_pending_3x_locked();
+         g_redstone3xActive.store(0, std::memory_order_release);
+     }
+@@ -1816,7 +2727,65 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+             if (kv.second) {
+                 kv.second->hasHistory = false;
+                 kv.second->tx = kv.second->ty = 0.0f;
++                kv.second->aneLastColorTex = nil;
++                kv.second->aneLastColorSlot = -1;
+             }
+         }
+     }
+ }
++
++extern "C" int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO,
++                                           void **outDstTex, void **outEvent, uint64_t *outSigVal) {
++    if (outDstTex) *outDstTex = nullptr;
++    if (outEvent) *outEvent = nullptr;
++    if (outSigVal) *outSigVal = 0;
++    if (!ticket) return 0;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    auto it = g_aneTicketMap.find(ticket);
++    if (it == g_aneTicketMap.end() || !it->second || it->second->aborted || !it->second->view) return 0;
++    auto &j = it->second;
++    j->gameLayer = (__bridge id)gameLayer;
++    j->uiPSO = (__bridge id<MTLRenderPipelineState>)uiPSO;
++    if (outDstTex && j->d1Copy) *outDstTex = (__bridge_retained void *)j->d1Copy;
++    if (outEvent && j->view->aneInEvent) *outEvent = (__bridge_retained void *)j->view->aneInEvent;
++    if (outSigVal) *outSigVal = j->d1SigVal;
++    return (j->d1Copy && j->view->aneInEvent) ? 1 : 0;
++}
++
++extern "C" int fsr4_redstone_ane_submit_real(uint64_t ticket,
++                                             void **outDstTex, void **outEvent, uint64_t *outSigVal) {
++    if (outDstTex) *outDstTex = nullptr;
++    if (outEvent) *outEvent = nullptr;
++    if (outSigVal) *outSigVal = 0;
++    if (!ticket) return 0;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    auto it = g_aneTicketMap.find(ticket);
++    if (it == g_aneTicketMap.end() || !it->second || it->second->aborted || !it->second->view) return 0;
++    auto &j = it->second;
++    if (outDstTex && j->realCopy) *outDstTex = (__bridge_retained void *)j->realCopy;
++    if (outEvent && j->view->aneInEvent) *outEvent = (__bridge_retained void *)j->view->aneInEvent;
++    if (outSigVal) *outSigVal = j->realSigVal;
++    return (j->realCopy && j->view->aneInEvent) ? 1 : 0;
++}
++
++extern "C" void fsr4_redstone_ane_kick(uint64_t ticket, int isReal, int copyOk) {
++    if (!ticket) return;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    auto it = g_aneTicketMap.find(ticket);
++    if (it == g_aneTicketMap.end() || !it->second) return;
++    auto &j = it->second;
++    if (isReal) {
++        j->realOk = (copyOk != 0);
++        j->realKicked = true;
++    } else {
++        j->d1Ok = (copyOk != 0);
++        j->d1Kicked = true;
++        if (!j->d1Ok) j->aborted = true;
++    }
++    g_aneCv.notify_all();
++}
++
++extern "C" void fsr4_redstone_ane_drain(void *device) {
++    if (!ane_env_enabled()) return;
++    wait_ane_drained((uintptr_t)device, 40);
++}
 diff --git a/src/redstone/redstone_net.h b/src/redstone/redstone_net.h
-index 3025ab4..36777bb 100644
+index 3025ab4..c1c050a 100644
 --- a/src/redstone/redstone_net.h
 +++ b/src/redstone/redstone_net.h
-@@ -472,6 +472,17 @@ struct RSNet {
+@@ -6,6 +6,7 @@
+ #pragma once
+ #import <CommonCrypto/CommonDigest.h>
+ #import <Foundation/Foundation.h>
++#import <IOSurface/IOSurfaceRef.h>
+ #import <Metal/Metal.h>
+ #include <algorithm>
+ #include <cmath>
+@@ -41,7 +42,7 @@ typedef struct {
+ 
+ namespace rsnet {
+ 
+-enum { SLOTS = 32, STEPS = 512, SMALL = 4096, SIDE = 4096, ROOM = 256 << 20 };
++enum { SLOTS = 32, STEPS = 512, SMALL = 4096, SIDE = 4096, ROOM = 256 << 20, SURFACES = 4, ACTS = 3 };
+ enum Kind : uint8_t { Buffer, Texture, Sampler, Const, Frame };
+ enum When : uint8_t { Always, History, First };
+ enum How : uint8_t { Groups, Grid, Indirect };
+@@ -66,6 +67,29 @@ struct Picture { std::string name; MTLPixelFormat format; unsigned w, h, bytes;
+ struct Room { std::string name; unsigned bytes; };
+ struct Program { std::string source, kernel; unsigned threads; bool any_width; };
+ struct Source { std::string file; unsigned major = 0, minor = 0; bool fast = false; };
++struct Acts {
++    std::vector<Step> steps;
++    size_t end[ACTS] = {};
++    int step_splat_start = -1;
++};
++
++struct AneFrameState {
++    std::vector<std::vector<uint8_t>> numbers;
++    bool cancel_jitter = false;
++};
++
++struct AnePassOverrides {
++    id<MTLTexture> colorBefore = nil;
++    id<MTLTexture> colorNow = nil;
++    id<MTLTexture> outTex = nil;
++    id<MTLTexture> motionBackOverride = nil;
++    id<MTLTexture> depthBeforeOverride = nil;
++    id<MTLTexture> motionNowOverride = nil;
++    id<MTLTexture> depthNowOverride = nil;
++    id<MTLBuffer> splatBackConst = nil;
++    id<MTLBuffer> splatHalfConst = nil;
++};
++
+ struct Way {
+     std::string name, weights, check_source, check_kernel;
+     unsigned family = 0;
+@@ -472,6 +496,27 @@ struct RSNet {
      __strong id<MTLResidencySet> m4_residency = nil;
      __strong id<MTLBuffer> m4_scratch[4] = { nil, nil, nil, nil };
      unsigned m4_slot = 0;
-+    // Opt-in True Recursive Native t=0.5 (2x -> 2x = 4x) resources:
-+    // quarter-interval splat constants (projAmount = 0.25) + midpoint (motion_05, depth_05).
++    // Native 2-pass Stage-2 Neural 3x resources (splat projAmount = 1/3 & 2/3 + retimed 240x135 flow).
++    bool native3x_init = false;
++    bool native3x_ok = false;
++    int idx_splat_back = -1, idx_splat_half = -1;
++    int idx_flow_before = -1, idx_flow_now = -1;
++    int step_splat_start = -1, step_stage1_start = -1, step_stage2_start = -1, step_blend_end = -1;
++    __strong id<MTLBuffer> splat_back_t1 = nil, splat_half_t1 = nil;
++    __strong id<MTLBuffer> splat_back_t2 = nil, splat_half_t2 = nil;
++    __strong id<MTLTexture> flow_before_t = nil, flow_now_t = nil;
++    __strong id<MTLComputePipelineState> retime_flow_pso = nil;
++    __strong id<MTLComputePipelineState> blend_stage2_pso = nil;
++    int idx_scratch_buf = -1, idx_splat_before_tex = -1, idx_splat_now_tex = -1;
++    // Recursive True t=0.5 (2x -> 2x = 4x) resources: exact quarter-splats + midpoint (depth_05, motion_05)
 +    bool rec4x_init = false;
 +    bool rec4x_ok = false;
-+    int idx_splat_back = -1, idx_splat_half = -1;
-+    int idx_splat_before_tex = -1, idx_splat_now_tex = -1;
 +    int idx_motion_now = -1, idx_depth_now = -1, idx_motion_back = -1, idx_depth_before = -1;
-+    int step_splat_start = -1, step_blend_end = -1;
 +    __strong id<MTLBuffer> splat_back_q = nil, splat_half_q = nil;
 +    __strong id<MTLTexture> mid_motion = nil, mid_depth = nil;
 +    __strong id<MTLComputePipelineState> extract_mid_dm_pso = nil;
++    // Opt-in Apple Neural Engine (ANE) 3-act split (only populated when rs_neural_open is called)
++    rsnet::Acts acts;
  };
  
  namespace rsnet {
-@@ -1063,3 +1074,338 @@ inline bool rs_splat_textures(const RSNet *net, id<MTLTexture> *outSplatBefore,
+@@ -1063,3 +1108,1112 @@ inline bool rs_splat_textures(const RSNet *net, id<MTLTexture> *outSplatBefore,
  }
  
  inline id<MTLResidencySet> rs_residency_set(const RSNet *net) { return net ? net->m4_residency : nil; }
 +
-+// Lazily prepares True Recursive Native t=0.5 Redstone 4x (2x -> 2x) resources:
++// Exposes AMD Redstone's internal neural decoder scratch buffer (`scratch`, offset 0 holds the
++// 6-channel half2 blending weights from rs_edge_188 consumed by AMD's rs_blend) for native neural 3x.
++inline id<MTLBuffer> rs_scratch_buffer(const RSNet *net)
++{
++    if (!net) return nil;
++    const auto names = rsnet::buffer_names(net->plan);
++    const int idx = rsnet::find(names, "scratch");
++    if (idx < rsnet::OwnBuffers || size_t(idx) >= net->buffers.size()) return nil;
++    return net->buffers[size_t(idx)];
++}
++
++// Lazily prepares True Native 2-Pass Stage-2 Neural 3x resources:
++//   - Custom splat constant buffers with projAmount = (1/3, 2/3) for t=1/3 and (2/3, 1/3) for t=2/3
++//   - Tiny 240x135 RG16Float retimed optical flow textures + 0.02 ms rs_retime_flow_240 compute kernel
++//   - Dynamic step range lookup (prep 0..3, splat 4..7, Stage-1 flow U-Net, Stage-2 blend U-Net)
++inline bool rs_ensure_native_3x(RSNet *net)
++{
++    using namespace rsnet;
++    if (!net) return false;
++    if (net->native3x_init) return net->native3x_ok;
++    net->native3x_init = true;
++    net->native3x_ok = false;
++
++    const Plan &plan = net->plan;
++    net->idx_splat_back = find(plan.const_names, "splat_back");
++    net->idx_splat_half = find(plan.const_names, "splat_half");
++    const auto tnames = texture_names(plan);
++    const auto bnames = buffer_names(plan);
++    net->idx_flow_before = find(tnames, "flow_before");
++    net->idx_flow_now = find(tnames, "flow_now");
++    net->idx_splat_before_tex = find(tnames, "splat_before");
++    net->idx_splat_now_tex = find(tnames, "splat_now");
++    net->idx_scratch_buf = find(bnames, "scratch");
++    if (net->idx_splat_back < 0 || net->idx_splat_half < 0
++        || net->idx_flow_before < OwnTextures || net->idx_flow_now < OwnTextures
++        || net->idx_splat_before_tex < OwnTextures || net->idx_splat_now_tex < OwnTextures
++        || net->idx_scratch_buf < OwnBuffers) {
++        return false;
++    }
++
++    int stepCarry = -1, stepLook = -1, stepSecond = -1, stepBlend = -1;
++    for (int i = 0; i < (int)net->way.steps.size(); ++i) {
++        const Step &s = net->way.steps[(size_t)i];
++        const std::string &k = net->way.programs[(size_t)s.run].kernel;
++        if (k == "rs_carry") stepCarry = i;
++        else if (k == "rs_look") stepLook = i;
++        else if (k == "rs_second") stepSecond = i;
++        else if (k == "rs_blend") stepBlend = i;
++    }
++    if (stepCarry < 0 || stepLook <= stepCarry + 1 || stepSecond <= stepLook || stepBlend < stepSecond) {
++        return false;
++    }
++    net->step_splat_start = stepCarry + 1;
++    net->step_stage1_start = stepLook;
++    net->step_stage2_start = stepSecond;
++    net->step_blend_end = stepBlend;
++
++    auto makePatchedConst = [&](int idx, float proj) -> id<MTLBuffer> {
++        std::vector<uint8_t> bytes = plan.consts[(size_t)idx];
++        if (bytes.size() < 24) return nil;
++        memcpy(bytes.data() + 16, &proj, sizeof(float)); // offsetof(type_CsAMDSplatting64Constants, projAmount) == 16
++        return [net->device newBufferWithBytes:bytes.data() length:bytes.size() options:MTLResourceStorageModeShared];
++    };
++    net->splat_back_t1 = makePatchedConst(net->idx_splat_back, 1.0f / 3.0f);
++    net->splat_half_t1 = makePatchedConst(net->idx_splat_half, 2.0f / 3.0f);
++    net->splat_back_t2 = makePatchedConst(net->idx_splat_back, 2.0f / 3.0f);
++    net->splat_half_t2 = makePatchedConst(net->idx_splat_half, 1.0f / 3.0f);
++    if (!net->splat_back_t1 || !net->splat_half_t1 || !net->splat_back_t2 || !net->splat_half_t2) return false;
++
++    id<MTLTexture> fb = net->textures[(size_t)net->idx_flow_before];
++    if (!fb) return false;
++    MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fb.pixelFormat
++                                                                                  width:fb.width height:fb.height mipmapped:NO];
++    fd.storageMode = MTLStorageModePrivate;
++    fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    net->flow_before_t = [net->device newTextureWithDescriptor:fd];
++    net->flow_now_t = [net->device newTextureWithDescriptor:fd];
++    if (!net->flow_before_t || !net->flow_now_t) return false;
++
++    static NSString *const kRetimeFlowSrc =
++        @"#include <metal_stdlib>\n"
++        @"using namespace metal;\n"
++        @"kernel void rs_retime_flow_240(constant float &t [[buffer(0)]],\n"
++        @"                               texture2d<half, access::sample> flowBefore [[texture(0)]],\n"
++        @"                               texture2d<half, access::sample> flowNow [[texture(1)]],\n"
++        @"                               texture2d<half, access::write> outBefore [[texture(2)]],\n"
++        @"                               texture2d<half, access::write> outNow [[texture(3)]],\n"
++        @"                               uint2 gid [[thread_position_in_grid]]) {\n"
++        @"    const uint W = outBefore.get_width(), H = outBefore.get_height();\n"
++        @"    if (gid.x >= W || gid.y >= H) return;\n"
++        @"    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
++        @"    const float2 uv = (float2(gid) + 0.5f) / float2(float(W), float(H));\n"
++        @"    const float shift = 0.5f - t;\n"
++        @"    float2 f0 = float2(flowBefore.sample(lin, uv, level(0.0f)).xy);\n"
++        @"    float2 f1 = float2(flowNow.sample(lin, uv, level(0.0f)).xy);\n"
++        @"    if (!all(isfinite(f0))) f0 = float2(0.0f);\n"
++        @"    if (!all(isfinite(f1))) f1 = float2(0.0f);\n"
++        @"    float bestErr = length(shift * (f1 - f0));\n"
++        @"    float2 q = clamp(uv + shift * (f1 - f0), float2(0.0f), float2(1.0f));\n"
++        @"    for (int iter = 0; iter < 2; ++iter) {\n"
++        @"        float2 q0 = float2(flowBefore.sample(lin, q, level(0.0f)).xy);\n"
++        @"        float2 q1 = float2(flowNow.sample(lin, q, level(0.0f)).xy);\n"
++        @"        if (!all(isfinite(q0))) q0 = float2(0.0f);\n"
++        @"        if (!all(isfinite(q1))) q1 = float2(0.0f);\n"
++        @"        float2 vq = q1 - q0;\n"
++        @"        float err = length((q - shift * vq) - uv);\n"
++        @"        if (err < bestErr) { bestErr = err; f0 = q0; f1 = q1; }\n"
++        @"        q = clamp(uv + shift * vq, float2(0.0f), float2(1.0f));\n"
++        @"    }\n"
++        @"    outBefore.write(half4(half2((2.0f * t) * f0), half(0.0h), half(0.0h)), gid);\n"
++        @"    outNow.write(half4(half2((2.0f * (1.0f - t)) * f1), half(0.0h), half(0.0h)), gid);\n"
++        @"}\n"
++        @"static inline float2 rs_s2_read_pair(const device uint *scratch, uint x, uint y, uint pairIdx) {\n"
++        @"    const uint word = scratch[3u * (962u * (y + 1u) + x + 1u) + pairIdx];\n"
++        @"    return float2(as_type<half2>(word));\n"
++        @"}\n"
++        @"// Drop-in replacement for AMD Step 190 `rs_blend` inside Native 2-Pass Stage-2 Neural 3x.\n"
++        @"// Reads the exact 6-channel neural weights AMD's Stage-2 U-Net just computed for this t plane,\n"
++        @"// keeping 1-sided occlusion masks 100% locked while replacing AMD's hardcoded 50/50 mix\n"
++        @"// with exact (1-t, t) weighting so shadows & RT lighting progress smoothly (0 -> 1/3 -> 2/3 -> 1).\n"
++        @"kernel void rs_blend_stage2_t(constant float &t [[buffer(0)]],\n"
++        @"                              const device uint *scratch [[buffer(1)]],\n"
++        @"                              texture2d<float, access::sample> rgb0 [[texture(0)]],\n"
++        @"                              texture2d<float, access::sample> rgb1 [[texture(1)]],\n"
++        @"                              texture2d<half, access::sample> flow0 [[texture(2)]],\n"
++        @"                              texture2d<half, access::sample> flow1 [[texture(3)]],\n"
++        @"                              texture2d<uint, access::sample> splat0 [[texture(4)]],\n"
++        @"                              texture2d<uint, access::sample> splat1 [[texture(5)]],\n"
++        @"                              texture2d<float, access::write> outTex [[texture(6)]],\n"
++        @"                              uint2 gid [[thread_position_in_grid]]) {\n"
++        @"    const uint W = outTex.get_width(), H = outTex.get_height();\n"
++        @"    if (gid.x >= W || gid.y >= H) return;\n"
++        @"    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
++        @"    constexpr sampler nearS(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
++        @"    const float2 dim = float2(float(W), float(H));\n"
++        @"    const float2 uv = (float2(gid) + 0.5f) / dim;\n"
++        @"    const float sx = max((float(gid.x) + 0.5f) * 0.25f - 0.5f, 0.0f);\n"
++        @"    const float sy = max((float(gid.y) + 0.5f) * 0.25f - 0.5f, 0.0f);\n"
++        @"    const uint maxX = ((W + 15u) / 16u) * 4u - 1u;\n"
++        @"    const uint maxY = ((H + 15u) / 16u) * 4u - 1u;\n"
++        @"    const uint x0 = min(uint(floor(sx)), maxX);\n"
++        @"    const uint y0 = min(uint(floor(sy)), maxY);\n"
++        @"    const uint x1 = min(x0 + 1u, maxX);\n"
++        @"    const uint y1 = min(y0 + 1u, maxY);\n"
++        @"    const float fx = clamp(sx - float(x0), 0.0f, 1.0f);\n"
++        @"    const float fy = clamp(sy - float(y0), 0.0f, 1.0f);\n"
++        @"    const float2 p0 = mix(mix(rs_s2_read_pair(scratch, x0, y0, 0u), rs_s2_read_pair(scratch, x1, y0, 0u), fx),\n"
++        @"                          mix(rs_s2_read_pair(scratch, x0, y1, 0u), rs_s2_read_pair(scratch, x1, y1, 0u), fx), fy);\n"
++        @"    const float2 p1 = mix(mix(rs_s2_read_pair(scratch, x0, y0, 1u), rs_s2_read_pair(scratch, x1, y0, 1u), fx),\n"
++        @"                          mix(rs_s2_read_pair(scratch, x0, y1, 1u), rs_s2_read_pair(scratch, x1, y1, 1u), fx), fy);\n"
++        @"    const float2 p2 = mix(mix(rs_s2_read_pair(scratch, x0, y0, 2u), rs_s2_read_pair(scratch, x1, y0, 2u), fx),\n"
++        @"                          mix(rs_s2_read_pair(scratch, x0, y1, 2u), rs_s2_read_pair(scratch, x1, y1, 2u), fx), fy);\n"
++        @"    const float w0 = isfinite(p0.x) ? p0.x : 0.0f;\n"
++        @"    const float w1 = isfinite(p0.y) ? p0.y : 0.0f;\n"
++        @"    const float w2 = isfinite(p1.x) ? p1.x : 0.0f;\n"
++        @"    const float w3 = isfinite(p1.y) ? p1.y : 0.0f;\n"
++        @"    const float w4 = isfinite(p2.x) ? p2.x : 0.0f;\n"
++        @"    const uint2 sm = uint2(splat0.get_width(), splat0.get_height());\n"
++        @"    const float4 g1y = float4(splat1.gather(nearS, uv, int2(0), component::y));\n"
++        @"    const uint4  g1x = splat1.gather(nearS, uv, int2(0), component::x);\n"
++        @"    const float4 ok1 = step(float4(1.0f), g1y) * float4(g1x != uint4(0x7BFF7BFFu));\n"
++        @"    const float2 fr = fract(uv * float2(sm) + float2(0.5f));\n"
++        @"    const float valid1 = mix(mix(ok1.w, ok1.z, fr.x), mix(ok1.x, ok1.y, fr.x), fr.y);\n"
++        @"    const float4 g0y = float4(splat0.gather(nearS, uv, int2(0), component::y));\n"
++        @"    const uint4  g0x = splat0.gather(nearS, uv, int2(0), component::x);\n"
++        @"    const float4 ok0 = step(float4(1.0f), g0y) * float4(g0x != uint4(0x7BFF7BFFu));\n"
++        @"    const float valid0 = mix(mix(ok0.w, ok0.z, fr.x), mix(ok0.x, ok0.y, fr.x), fr.y);\n"
++        @"    const int2 pi = int2(uv * float2(sm) - float2(0.5f * (float(sm.x) / dim.x)));\n"
++        @"    const uint2 p = uint2(clamp(pi, int2(0), int2(int(sm.x) - 1, int(sm.y) - 1)));\n"
++        @"    const uint r0 = splat0.read(p).x;\n"
++        @"    const uint r1 = splat1.read(p).x;\n"
++        @"    float2 s0 = float2(as_type<half2>(r0));\n"
++        @"    float2 s1 = float2(as_type<half2>(r1));\n"
++        @"    if (r0 == 0x7BFF7BFFu || s0.x == 65504.0f || !all(isfinite(s0))) s0 = float2(0.0f);\n"
++        @"    if (r1 == 0x7BFF7BFFu || s1.x == 65504.0f || !all(isfinite(s1))) s1 = float2(0.0f);\n"
++        @"    const float3 splatC1 = rgb1.sample(lin, clamp(uv - s1, float2(0.0f), float2(1.0f)), level(0.0f)).rgb;\n"
++        @"    const float3 splatC0 = rgb0.sample(lin, clamp(uv - s0, float2(0.0f), float2(1.0f)), level(0.0f)).rgb;\n"
++        @"    const float2 uvH = float2(half2(uv));\n"
++        @"    float2 fl0 = float2(flow0.sample(lin, uvH, level(0.0f)).xy);\n"
++        @"    float2 fl1 = float2(flow1.sample(lin, uvH, level(0.0f)).xy);\n"
++        @"    if (!all(isfinite(fl0))) fl0 = float2(0.0f);\n"
++        @"    if (!all(isfinite(fl1))) fl1 = float2(0.0f);\n"
++        @"    const float3 flowC0 = rgb0.sample(lin, clamp(uv + fl0, float2(0.0f), float2(1.0f)), level(0.0f)).rgb;\n"
++        @"    const float3 flowC1 = rgb1.sample(lin, clamp(uv + fl1, float2(0.0f), float2(1.0f)), level(0.0f)).rgb;\n"
++        @"    const float3 statC0 = rgb0.read(gid).rgb;\n"
++        @"    const float3 statC1 = rgb1.read(gid).rgb;\n"
++        @"    // Re-time visible pairs from 50/50 to (1-t, t) while keeping 1-sided occlusion choices exact.\n"
++        @"    const float sumS = w0 + w1;\n"
++        @"    float w0t = w0 * (2.0f * t);\n"
++        @"    float w1t = w1 * (2.0f * (1.0f - t));\n"
++        @"    const float denS = w0t + w1t;\n"
++        @"    if (w0 >= 0.0f && w1 >= 0.0f && denS > 1.0e-5f) { const float k = sumS / denS; w0t *= k; w1t *= k; }\n"
++        @"    else { w0t = w0; w1t = w1; }\n"
++        @"    const float sumF = w2 + w3;\n"
++        @"    float w2t = w2 * (2.0f * (1.0f - t));\n"
++        @"    float w3t = w3 * (2.0f * t);\n"
++        @"    const float denF = w2t + w3t;\n"
++        @"    if (w2 >= 0.0f && w3 >= 0.0f && denF > 1.0e-5f) { const float k = sumF / denF; w2t *= k; w3t *= k; }\n"
++        @"    else { w2t = w2; w3t = w3; }\n"
++        @"    const float3 splatTerm = mix(splatC0, splatC1, valid1) * w0t + mix(splatC1, splatC0, valid0) * w1t;\n"
++        @"    const float3 flowTerm  = flowC0 * w2t + flowC1 * w3t;\n"
++        @"    const float3 statTerm  = mix(statC0, statC1, t) * w4;\n"
++        @"    float3 outC = splatTerm + flowTerm + statTerm;\n"
++        @"    // Continuous-surface shadow/lighting progression:\n"
++        @"    // AMD's Stage-2 net treats a pure shadow/RT-lighting change as a 1-sided occlusion and\n"
++        @"    // locks onto `before` for BOTH t=1/3 and t=2/3 (causing shadows to step at 20-30 fps).\n"
++        @"    // When BOTH depth-sorted splats are valid, agree on velocity, AND have no nearby motion\n"
++        @"    // discontinuity (never fires on hair/character/car silhouettes!), smoothly advance the\n"
++        @"    // shadow/lighting at exact t (using optical flow if it cleanly tracks a sliding shadow).\n"
++        @"    const float splatDiff = max(abs(splatC0.r - splatC1.r), max(abs(splatC0.g - splatC1.g), abs(splatC0.b - splatC1.b)));\n"
++        @"    if (valid0 > 0.98f && valid1 > 0.98f && splatDiff > 0.025f) {\n"
++        @"        const float2 v0 = s0 / max(t, 1.0e-3f);\n"
++        @"        const float2 v1 = -s1 / max(1.0f - t, 1.0e-3f);\n"
++        @"        const float velMatchPx = length((v0 - v1) * dim);\n"
++        @"        if (velMatchPx < 1.5f) {\n"
++        @"            // Verify no motion/depth discontinuity within +/-2 splat texels (6 display px)\n"
++        @"            bool smoothSurf = true;\n"
++        @"            const int2 sMax = int2(int(sm.x) - 1, int(sm.y) - 1);\n"
++        @"            const int2 offs[4] = { int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2) };\n"
++        @"            for (int k = 0; k < 4; ++k) {\n"
++        @"                const uint2 np = uint2(clamp(int2(p) + offs[k], int2(0), sMax));\n"
++        @"                const uint2 nr0 = splat0.read(np).xy;\n"
++        @"                const uint2 nr1 = splat1.read(np).xy;\n"
++        @"                if (nr0.y < 1u || nr1.y < 1u || nr0.x == 0x7BFF7BFFu || nr1.x == 0x7BFF7BFFu) { smoothSurf = false; break; }\n"
++        @"                const float2 ns0 = float2(as_type<half2>(nr0.x));\n"
++        @"                const float2 ns1 = float2(as_type<half2>(nr1.x));\n"
++        @"                if (length((ns0 - s0) * dim) > 2.5f || length((ns1 - s1) * dim) > 2.5f) { smoothSurf = false; break; }\n"
++        @"            }\n"
++        @"            if (smoothSurf) {\n"
++        @"                const float3 linearShadow = mix(splatC0, splatC1, t);\n"
++        @"                const float flowDiff = max(abs(flowC0.r - flowC1.r), max(abs(flowC0.g - flowC1.g), abs(flowC0.b - flowC1.b)));\n"
++        @"                const float flowTracks = (1.0f - smoothstep(0.02f, 0.06f, flowDiff)) * smoothstep(0.04f, 0.12f, splatDiff - flowDiff);\n"
++        @"                const float3 shadowC = mix(linearShadow, mix(flowC0, flowC1, t), flowTracks);\n"
++        @"                const float blendAmt = smoothstep(0.025f, 0.07f, splatDiff) * (1.0f - smoothstep(0.5f, 1.5f, velMatchPx));\n"
++        @"                outC = mix(outC, shadowC, blendAmt);\n"
++        @"            }\n"
++        @"        }\n"
++        @"    }\n"
++        @"    outTex.write(float4(max(outC, 0.0f), 1.0f), gid);\n"
++        @"}\n";
++    MTLCompileOptions *opt = [MTLCompileOptions new];
++    opt.languageVersion = MTLLanguageVersion3_0;
++    opt.mathMode = MTLMathModeSafe;
++    NSError *err = nil;
++    id<MTLLibrary> lib = [net->device newLibraryWithSource:kRetimeFlowSrc options:opt error:&err];
++    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"rs_retime_flow_240"] : nil;
++    id<MTLFunction> fnBlend = lib ? [lib newFunctionWithName:@"rs_blend_stage2_t"] : nil;
++    net->retime_flow_pso = fn ? [net->device newComputePipelineStateWithFunction:fn error:&err] : nil;
++    net->blend_stage2_pso = fnBlend ? [net->device newComputePipelineStateWithFunction:fnBlend error:&err] : nil;
++    if (!net->retime_flow_pso || !net->blend_stage2_pso) return false;
++
++    if (net->m4_residency) {
++        [net->m4_residency addAllocation:net->splat_back_t1];
++        [net->m4_residency addAllocation:net->splat_half_t1];
++        [net->m4_residency addAllocation:net->splat_back_t2];
++        [net->m4_residency addAllocation:net->splat_half_t2];
++        [net->m4_residency addAllocation:net->flow_before_t];
++        [net->m4_residency addAllocation:net->flow_now_t];
++        [net->m4_residency commit];
++    }
++    net->native3x_ok = true;
++    return true;
++}
++
++// True Native 2-Pass Stage-2 Neural Redstone 3x on Metal 4:
++// Runs Stage 1 (Optical Flow U-Net) ONCE, then runs AMD's ACTUAL 25-step M5 Stage-2 Neural U-Net
++// (depth-sorted 640x360 splatting + rs_second + 23 neural layers + rs_blend) TWICE:
++//   - Pass 1 at exact t = 1/3 (projAmount = 1/3, 2/3) -> outputT1
++//   - Pass 2 at exact t = 2/3 (projAmount = 2/3, 1/3) -> outputT2
++inline int rs_encode_mtl4_3x(RSNet *net, id<MTL4CommandBuffer> commands, const RSInput4 *in,
++                             id<MTLTexture> outputT1, id<MTLTexture> outputT2,
++                             const RSFrame *frame, char *why, size_t n)
++{
++    using namespace rsnet;
++    const auto refuse = [&](const char *what) { say(why, n, what); return -1; };
++    if (!net || !in || !frame || !commands || !outputT1 || !outputT2) return refuse("no open MTL4 command buffer or 3x outputs");
++    const Plan &plan = net->plan;
++    id<MTLDevice> device = net->device;
++    const MTLTextureUsage read = MTLTextureUsageShaderRead;
++    if (in->color == outputT1 || in->color == outputT2 || outputT1 == outputT2 ||
++        !texture_fits(in->color, device, net->format, plan.w, plan.h, read) ||
++        !texture_fits(outputT1, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
++        !texture_fits(outputT2, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
++        !texture_fits(in->depth, device, MTLPixelFormatR32Float, plan.rw, plan.rh, read) ||
++        !texture_fits(in->motion, device, MTLPixelFormatRG16Float, plan.rw, plan.rh, read) ||
++        !in->color_before || !texture_fits(in->color_before, device, net->format, plan.w, plan.h, read))
++        return refuse("a picture of another size, format or use");
++    if (in->camera && (in->camera.device != device || in->camera.length < sizeof(Cameras))) return refuse("the camera has too few bytes");
++    if (!rs_ensure_mtl4(net, why, n)) return -1;
++    if (!rs_ensure_native_3x(net)) return refuse("native Stage-2 3x unavailable for this plan");
++
++    const bool reset = frame->reset || !net->history || (frame->frame && net->last.frame && frame->frame != net->last.frame + 1);
++    if (reset) {
++        // Prime history with standard 1-pass encode (returns 0).
++        return rs_encode_mtl4(net, commands, in, frame, why, n);
++    }
++
++    Cameras cameras = {};
++    if (!in->camera) {
++        const double aspect = double(plan.rw) / plan.rh;
++        const RSFrame *before = net->history >= 1 && pose_good(net->last) ? &net->last : nullptr,
++                      *older = before && net->history >= 2 && pose_good(net->older) ? &net->older : nullptr;
++        if (!pose_good(*frame) || !carry(cameras.to_now, before, frame, aspect) || !carry(cameras.to_older, before, older, aspect))
++            return refuse("no camera can stand like this");
++        cameras.shown[0] = plan.w;
++        cameras.shown[1] = plan.h;
++    }
++
++    id<MTLBuffer> scratch = net->m4_scratch[net->m4_slot];
++    net->m4_slot = (net->m4_slot + 1u) & 3u;
++    uint8_t *scratchBase = static_cast<uint8_t *>(scratch.contents);
++    size_t scratchOff = 0;
++    auto pushConst = [&](const void *src, size_t len) -> size_t {
++        const size_t aligned = (scratchOff + 255u) & ~size_t(255u);
++        memcpy(scratchBase + aligned, src, len);
++        scratchOff = aligned + len;
++        return aligned;
++    };
++
++    std::vector<size_t> frameOff(plan.frames.size(), 0);
++    for (size_t fi = 0; fi < plan.frames.size(); ++fi) {
++        const Numbers &f = plan.frames[fi];
++        std::vector<uint8_t> buf = f.start;
++        if (f.jitter_fix >= 0) {
++            float fix[2] = { 0, 0 };
++            for (int i = 0; frame->cancel_jitter && i < 2; i++) fix[i] = ((net->history ? net->last.jitter[i] : 0.0f) - frame->jitter[i]) / frame->motion_scale[i];
++            if (!std::isfinite(fix[0]) || !std::isfinite(fix[1])) return refuse("jitter is no number");
++            memcpy(buf.data() + f.jitter_fix, fix, sizeof fix);
++        }
++        if (f.motion_scale >= 0) memcpy(buf.data() + f.motion_scale, frame->motion_scale, 8);
++        const uint32_t begins = 0u;
++        if (f.reset >= 0) memcpy(buf.data() + f.reset, &begins, 4);
++        frameOff[fi] = pushConst(buf.data(), buf.size());
++    }
++    const size_t camOff = !in->camera ? pushConst(&cameras, sizeof cameras) : 0;
++    const float t1Val = 1.0f / 3.0f;
++    const float t2Val = 2.0f / 3.0f;
++    const size_t t1Off = pushConst(&t1Val, sizeof t1Val);
++    const size_t t2Off = pushConst(&t2Val, sizeof t2Val);
++
++    [commands useResidencySet:net->m4_residency];
++    id<MTL4ComputeCommandEncoder> e4 = [commands computeCommandEncoder];
++    if (!e4) return refuse("MTL4 command buffer refused compute encoder");
++    e4.label = @"Redstone Native Neural 3x MTL4";
++    if (in->fence) [e4 waitForFence:in->fence beforeEncoderStages:MTLStageDispatch];
++    [e4 barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++
++    id<MTL4ArgumentTable> args = net->m4_args;
++    if (in->prelude4) {
++        in->prelude4(e4, args, scratch, &scratchOff);
++        [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++    }
++
++    const void *pipeline = nullptr;
++    bool dispatchedAny = false;
++    auto runStep = [&](int si, id<MTLBuffer> backC, id<MTLBuffer> halfC, bool useRetimedFlow, id<MTLTexture> outTex) {
++        const Step &s = net->way.steps[(size_t)si];
++        if (s.when == History) return;
++        if (dispatchedAny) {
++            [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++        }
++        id<MTLComputePipelineState> run = net->programs[(size_t)(frame->cancel_jitter && s.jitter >= 0 ? s.jitter : s.run)];
++        if (pipeline != (__bridge const void *)run) {
++            [e4 setComputePipelineState:run];
++            pipeline = (__bridge const void *)run;
++        }
++        for (const Bind &b : s.binds) {
++            switch (b.kind) {
++                case Texture: {
++                    id<MTLTexture> t = nil;
++                    switch (b.which) {
++                        case Color: t = in->color; break;
++                        case ColorBefore: t = in->color_before; break;
++                        case Depth: t = in->depth; break;
++                        case DepthBeforeFull: t = in->depth_before; break;
++                        case Motion: t = in->motion; break;
++                        case Output: t = outTex; break;
++                        default:
++                            if (useRetimedFlow && (int)b.which == net->idx_flow_before) t = net->flow_before_t;
++                            else if (useRetimedFlow && (int)b.which == net->idx_flow_now) t = net->flow_now_t;
++                            else t = net->textures[b.which];
++                            break;
++                    }
++                    [args setTexture:t.gpuResourceID atIndex:b.slot];
++                    break;
++                }
++                case Sampler:
++                    [args setSamplerState:net->samplers[b.which].gpuResourceID atIndex:b.slot];
++                    break;
++                case Frame:
++                    [args setAddress:scratch.gpuAddress + frameOff[b.which] atIndex:b.slot];
++                    break;
++                case Const: {
++                    id<MTLBuffer> cb = net->consts[b.which];
++                    if (backC && (int)b.which == net->idx_splat_back) cb = backC;
++                    else if (halfC && (int)b.which == net->idx_splat_half) cb = halfC;
++                    [args setAddress:cb.gpuAddress + b.offset atIndex:b.slot];
++                    break;
++                }
++                case Buffer:
++                    if (b.which == Camera && !in->camera)
++                        [args setAddress:scratch.gpuAddress + camOff atIndex:b.slot];
++                    else {
++                        id<MTLBuffer> buf = (b.which == Camera) ? in->camera : net->buffers[b.which];
++                        [args setAddress:buf.gpuAddress + b.offset atIndex:b.slot];
++                    }
++                    break;
++            }
++        }
++        [e4 setArgumentTable:args];
++        if (s.how == Groups) [e4 dispatchThreadgroups:s.groups threadsPerThreadgroup:s.threads];
++        else if (s.how == Grid) [e4 dispatchThreads:s.groups threadsPerThreadgroup:s.threads];
++        else [e4 dispatchThreadgroupsWithIndirectBuffer:net->buffers[s.lists].gpuAddress + s.lists_at threadsPerThreadgroup:s.threads];
++        dispatchedAny = true;
++    };
++
++    auto runRetimeFlow = [&](size_t tOffset) {
++        if (dispatchedAny) {
++            [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++        }
++        [e4 setComputePipelineState:net->retime_flow_pso];
++        pipeline = (__bridge const void *)net->retime_flow_pso;
++        id<MTLTexture> fb = net->textures[(size_t)net->idx_flow_before];
++        id<MTLTexture> fn = net->textures[(size_t)net->idx_flow_now];
++        [args setAddress:scratch.gpuAddress + tOffset atIndex:0];
++        [args setTexture:fb.gpuResourceID atIndex:0];
++        [args setTexture:fn.gpuResourceID atIndex:1];
++        [args setTexture:net->flow_before_t.gpuResourceID atIndex:2];
++        [args setTexture:net->flow_now_t.gpuResourceID atIndex:3];
++        [e4 setArgumentTable:args];
++        const MTLSize tg = MTLSizeMake(8, 8, 1);
++        const MTLSize gr = MTLSizeMake((fb.width + 7u) / 8u, (fb.height + 7u) / 8u, 1);
++        [e4 dispatchThreadgroups:gr threadsPerThreadgroup:tg];
++        dispatchedAny = true;
++    };
++
++    const bool useTBlend = !turned_off("FSR4_REDSTONE3X_TBLEND");
++    auto runBlendT = [&](size_t tOffset, id<MTLTexture> outTex) {
++        if (dispatchedAny) {
++            [e4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++        }
++        [e4 setComputePipelineState:net->blend_stage2_pso];
++        pipeline = (__bridge const void *)net->blend_stage2_pso;
++        id<MTLBuffer> scBuf = net->buffers[(size_t)net->idx_scratch_buf];
++        id<MTLTexture> sp0 = net->textures[(size_t)net->idx_splat_before_tex];
++        id<MTLTexture> sp1 = net->textures[(size_t)net->idx_splat_now_tex];
++        [args setAddress:scratch.gpuAddress + tOffset atIndex:0];
++        [args setAddress:scBuf.gpuAddress atIndex:1];
++        [args setTexture:in->color_before.gpuResourceID atIndex:0];
++        [args setTexture:in->color.gpuResourceID atIndex:1];
++        [args setTexture:net->flow_before_t.gpuResourceID atIndex:2];
++        [args setTexture:net->flow_now_t.gpuResourceID atIndex:3];
++        [args setTexture:sp0.gpuResourceID atIndex:4];
++        [args setTexture:sp1.gpuResourceID atIndex:5];
++        [args setTexture:outTex.gpuResourceID atIndex:6];
++        [e4 setArgumentTable:args];
++        const MTLSize tg = MTLSizeMake(16, 16, 1);
++        const MTLSize gr = MTLSizeMake((plan.w + 15u) / 16u, (plan.h + 15u) / 16u, 1);
++        [e4 dispatchThreadgroups:gr threadsPerThreadgroup:tg];
++        dispatchedAny = true;
++    };
++
++    // 1. Motion dilation + carry (steps 0..step_splat_start-1) ONCE.
++    for (int i = 0; i < net->step_splat_start; ++i) runStep(i, nil, nil, false, outputT1);
++    // 2. Stage 1: Optical Flow U-Net (step_stage1_start..step_stage2_start-1) ONCE.
++    for (int i = net->step_stage1_start; i < net->step_stage2_start; ++i) runStep(i, nil, nil, false, outputT1);
++
++    // 3. Pass 1 (t = 1/3): exact depth-sorted splats (1/3, 2/3) + retimed flow + AMD Stage-2 Neural U-Net -> outputT1.
++    for (int i = net->step_splat_start; i < net->step_stage1_start; ++i) runStep(i, net->splat_back_t1, net->splat_half_t1, false, outputT1);
++    runRetimeFlow(t1Off);
++    for (int i = net->step_stage2_start; i < net->step_blend_end; ++i) runStep(i, net->splat_back_t1, net->splat_half_t1, true, outputT1);
++    if (useTBlend) runBlendT(t1Off, outputT1);
++    else runStep(net->step_blend_end, net->splat_back_t1, net->splat_half_t1, true, outputT1);
++
++    // 4. Pass 2 (t = 2/3): exact depth-sorted splats (2/3, 1/3) + retimed flow + AMD Stage-2 Neural U-Net -> outputT2.
++    for (int i = net->step_splat_start; i < net->step_stage1_start; ++i) runStep(i, net->splat_back_t2, net->splat_half_t2, false, outputT2);
++    runRetimeFlow(t2Off);
++    for (int i = net->step_stage2_start; i < net->step_blend_end; ++i) runStep(i, net->splat_back_t2, net->splat_half_t2, true, outputT2);
++    if (useTBlend) runBlendT(t2Off, outputT2);
++    else runStep(net->step_blend_end, net->splat_back_t2, net->splat_half_t2, true, outputT2);
++
++    [e4 barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++    [e4 endEncoding];
++
++    for (const auto &pair : plan.swaps) std::swap(net->textures[pair.first], net->textures[pair.second]);
++    net->older = net->last;
++    net->last = *frame;
++    net->history = std::min(net->history + 1, 2u);
++    return 1;
++}
++
++// Lazily prepares True Recursive t=0.5 (2x -> 2x = 4x) resources:
 +//   - Quarter-interval splat constants (projAmount = 0.25f) for before->0.25 and now->0.75
-+//   - Midpoint (t=0.5) 640x360 (motion, depth) extracted from Pass 0's depth-sorted splats,
-+//     marking disocclusion holes with AMD's native 65504.0f (0x7BFF) invalid sentinel so
-+//     Pass 1 & Pass 2 never stamp coarse optical-flow 8x8 blocks as valid splats.
++//   - Midpoint (t=0.5) 640x360 motion & depth extracted directly from Pass 0's depth-sorted splats
 +inline bool rs_ensure_recursive_4x(RSNet *net)
 +{
 +    using namespace rsnet;
@@ -519,38 +2688,22 @@ index 3025ab4..36777bb 100644
 +    net->rec4x_init = true;
 +    net->rec4x_ok = false;
 +
++    if (!rs_ensure_native_3x(net)) return false;
 +    const Plan &plan = net->plan;
-+    net->idx_splat_back = find(plan.const_names, "splat_back");
-+    net->idx_splat_half = find(plan.const_names, "splat_half");
 +    const auto tnames = texture_names(plan);
-+    net->idx_splat_before_tex = find(tnames, "splat_before");
-+    net->idx_splat_now_tex = find(tnames, "splat_now");
 +    net->idx_motion_now = find(tnames, "motion_now");
 +    net->idx_depth_now = find(tnames, "depth_now");
 +    net->idx_motion_back = find(tnames, "motion_back");
 +    net->idx_depth_before = find(tnames, "depth_before");
-+    if (net->idx_splat_back < 0 || net->idx_splat_half < 0
-+        || net->idx_splat_before_tex < OwnTextures || net->idx_splat_now_tex < OwnTextures
-+        || net->idx_motion_now < OwnTextures || net->idx_depth_now < OwnTextures
++    if (net->idx_motion_now < OwnTextures || net->idx_depth_now < OwnTextures
 +        || net->idx_motion_back < OwnTextures || net->idx_depth_before < OwnTextures) {
 +        return false;
 +    }
 +
-+    int stepCarry = -1, stepBlend = -1;
-+    for (int i = 0; i < (int)net->way.steps.size(); ++i) {
-+        const Step &s = net->way.steps[(size_t)i];
-+        const std::string &k = net->way.programs[(size_t)s.run].kernel;
-+        if (k == "rs_carry") stepCarry = i;
-+        else if (k == "rs_blend") stepBlend = i;
-+    }
-+    if (stepCarry < 0 || stepBlend <= stepCarry + 1) return false;
-+    net->step_splat_start = stepCarry + 1;
-+    net->step_blend_end = stepBlend;
-+
 +    auto makePatchedConst = [&](int idx, float proj) -> id<MTLBuffer> {
 +        std::vector<uint8_t> bytes = plan.consts[(size_t)idx];
 +        if (bytes.size() < 24) return nil;
-+        memcpy(bytes.data() + 16, &proj, sizeof(float)); // offsetof(type_CsAMDSplatting64Constants, projAmount) == 16
++        memcpy(bytes.data() + 16, &proj, sizeof(float));
 +        return [net->device newBufferWithBytes:bytes.data() length:bytes.size() options:MTLResourceStorageModeShared];
 +    };
 +    net->splat_back_q = makePatchedConst(net->idx_splat_back, 0.25f);
@@ -636,7 +2789,7 @@ index 3025ab4..36777bb 100644
 +//   - Extract exact depth-sorted (mid_motion, mid_depth) at 640x360 from Pass 0 splats
 +//   - Pass 1: Unmodified AMD Redstone (Stage 1 + Stage 2) on (before, mid)   -> outputQ1  (t = 0.25)
 +//   - Pass 2: Unmodified AMD Redstone (Stage 1 + Stage 2) on (mid, now)      -> outputQ3  (t = 0.75)
-+// Every generated frame runs 100% in-distribution at true t = 0.5 with AMD's unmodified weights.
++// Every single generated frame runs 100% in-distribution at true t = 0.5 with AMD's unmodified weights!
 +inline int rs_encode_mtl4_4x(RSNet *net, id<MTL4CommandBuffer> commands, const RSInput4 *in,
 +                             id<MTLTexture> outputQ1, id<MTLTexture> outputMid, id<MTLTexture> outputQ3,
 +                             const RSFrame *frame, char *why, size_t n)
@@ -814,6 +2967,9 @@ index 3025ab4..36777bb 100644
 +    [e4 dispatchThreadgroups:grMid threadsPerThreadgroup:tgMid];
 +
 +    // Pass 1: True t=0.5 Redstone on (before, outputMid) -> outputQ1 (t = 0.25)
++    //   splat_before: motion_back (before) with proj=0.25 -> t=0.25
++    //   splat_now   : mid_motion  (mid)    with proj=0.50 -> t=0.25
++    //   Stage 1 + Stage 2 run 100% unmodified on (before, outputMid)!
 +    const PassOverrides pass1 = {
 +        in->color_before, outputMid, outputQ1,
 +        nil, nil,
@@ -823,6 +2979,9 @@ index 3025ab4..36777bb 100644
 +    for (int i = net->step_splat_start; i <= net->step_blend_end; ++i) runStep(i, pass1);
 +
 +    // Pass 2: True t=0.5 Redstone on (outputMid, now) -> outputQ3 (t = 0.75)
++    //   splat_before: mid_motion (mid) with proj=0.50 -> t=0.75
++    //   splat_now   : motion_now (now) with proj=0.25 -> t=0.75
++    //   Stage 1 + Stage 2 run 100% unmodified on (outputMid, now)!
 +    const PassOverrides pass2 = {
 +        outputMid, in->color, outputQ3,
 +        net->mid_motion, net->mid_depth,
@@ -839,4 +2998,299 @@ index 3025ab4..36777bb 100644
 +    net->last = *frame;
 +    net->history = std::min(net->history + 1, 2u);
 +    return 1;
++}
++
++// ---------- Opt-in Apple Neural Engine (ANE) 3-Act Split for Recursive 4x ----------
++// Loads neural/WIDTHxHEIGHT/plan.json + neural.metal and binds Core ML's 4 zero-copy
++// IOSurfaces as R16Float MTLTextures. Never called unless FSR4_REDSTONE_ANE=1.
++struct RSSurface { IOSurfaceRef surface; unsigned w, h; };
++
++namespace rsnet {
++
++inline const char *surface_name(int i)
++{
++    static const char *const all[SURFACES] = { "neural_pictures", "neural_way", "neural_warped", "neural_shares" };
++    return all[i];
++}
++
++inline bool compile_programs(const RSNet &net, const std::vector<Program> &list,
++                             const std::map<std::string, Source> &sources, const Folder &folder,
++                             std::vector<__strong id<MTLComputePipelineState>> &out, std::string &why)
++{
++    id<MTLDevice> device = net.device;
++    NSMutableDictionary *macros = [@{ @"RS_W": @(net.plan.w), @"RS_H": @(net.plan.h),
++                                      @"RS_RW": @(net.plan.rw), @"RS_RH": @(net.plan.rh) } mutableCopy];
++    if (net.format == MTLPixelFormatRGBA16Float) macros[@"RS_PQ"] = @1;
++    std::map<std::string, __strong id<MTLLibrary>> libs;
++    for (const Program &p : list) {
++        if (libs.count(p.source)) continue;
++        auto sit = sources.find(p.source);
++        if (sit == sources.end()) { why = "missing source " + p.source; return false; }
++        const Source &src = sit->second;
++        if (!speaks(src)) { why = text("this macOS does not know Metal %u.%u", src.major, src.minor); return false; }
++        NSData *data = folder.get(src.file, why);
++        NSString *words = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
++        if (!words) { if (data) why = src.file + " is no text"; return false; }
++        MTLCompileOptions *opt = [MTLCompileOptions new];
++        opt.languageVersion = MTLLanguageVersion((src.major << 16) + src.minor);
++        opt.mathMode = MTLMathModeSafe;
++        opt.preprocessorMacros = macros;
++        opt.mathFloatingPointFunctions = src.fast ? MTLMathFloatingPointFunctionsFast : MTLMathFloatingPointFunctionsPrecise;
++        NSError *err = nil;
++        id<MTLLibrary> lib = [device newLibraryWithSource:words options:opt error:&err];
++        if (!lib) { why = src.file + " was not compiled: " + string_of(err); return false; }
++        libs[p.source] = lib;
++    }
++    out.clear();
++    out.reserve(list.size());
++    for (const Program &p : list) {
++        id<MTLFunction> fn = [libs[p.source] newFunctionWithName:@(p.kernel.c_str())];
++        NSError *err = nil;
++        id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
++        if (!pso) { why = p.kernel + ": " + (fn ? string_of(err) : "not in " + p.source); return false; }
++        if (pso.maxTotalThreadsPerThreadgroup < p.threads) {
++            why = p.kernel + text(": chip runs %lu threads, not %u", (unsigned long)pso.maxTotalThreadsPerThreadgroup, p.threads);
++            return false;
++        }
++        if (!p.any_width && pso.threadExecutionWidth != 32) {
++            why = p.kernel + text(": chip runs %lu wide, not 32", (unsigned long)pso.threadExecutionWidth);
++            return false;
++        }
++        out.push_back(pso);
++    }
++    why.clear();
++    return true;
++}
++
++inline bool read_acts(NSData *data, const Plan &plan, const std::string &of, const RSSurface *surfaces,
++                      Way &way, Acts &acts, std::map<std::string, Source> &sources, std::string &why)
++{
++    Reader r;
++    NSDictionary *d = r.dict(data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil, "the plan for the Neural Engine");
++    if (r.good()) r.number(d[@"v"], "its version", 1, 1);
++    if (r.good() && r.word(d[@"of"], "what it belongs to") != of) r.bad("it was made for another plan.json");
++    const auto two = [&](id x, const char *what, unsigned &a, unsigned &b) {
++        NSArray *l = r.list(x, what, 2, 2);
++        if (l.count == 2) { a = r.number(l[0], what, 1, 16384); b = r.number(l[1], what, 1, 16384); }
++    };
++    unsigned w = 0, h = 0;
++    two(d[@"display"], "its size", w, h);
++    if (r.good() && (w != plan.w || h != plan.h)) r.bad(text("it is for %ux%u", w, h));
++    std::vector<std::string> textures = texture_names(plan);
++    for (int i = 0; i < SURFACES; i++) {
++        two(r.dict(d[@"surfaces"], "its surfaces")[@(surface_name(i))], surface_name(i), w, h);
++        if (r.good() && (w != surfaces[i].w || h != surfaces[i].h))
++            r.bad(text("%s is %ux%u and not %ux%u", surface_name(i), surfaces[i].w, surfaces[i].h, w, h));
++        if (find(textures, surface_name(i)) >= 0) r.bad("a name of ours is taken: " + std::string(surface_name(i)));
++        textures.push_back(surface_name(i));
++    }
++    Plan p = plan;
++    NSDictionary *own = r.dict(d[@"sources"], "its sources");
++    for (id name in in_order(own)) {
++        NSDictionary *s = r.dict(own[name], "a source");
++        Source one;
++        one.file = r.file(s[@"file"], "a source's file");
++        two(s[@"std"], "a source's std", one.major, one.minor);
++        if (one.major < 2 || one.major > 4 || one.minor > 9) r.bad("a source's std is unknown");
++        const std::string called = r.word(name, "a source's name");
++        if (p.sources.count(called)) r.bad("a source of the plan is there twice: " + called);
++        p.sources[called] = sources[called] = one;
++    }
++    const size_t known = way.programs.size();
++    const std::vector<std::string> buffers = buffer_names(plan);
++    NSArray *three = r.list(d[@"acts"], "its acts", ACTS, ACTS);
++    for (NSUInteger i = 0; i < three.count && i < ACTS; i++) {
++        const size_t first = way.steps.size();
++        for (id s in r.list(three[i], "an act", 1, STEPS)) {
++            NSDictionary *step = r.dict(s, "a step");
++            if (r.good() && (plan.own_last || ![step[@"when"] isEqual:@"history"]))
++                read_step(r, p, way, step, buffers, textures);
++        }
++        for (size_t k = first; i > 0 && k < way.steps.size(); k++)
++            for (const Bind &b : way.steps[k].binds)
++                for (const auto &pair : plan.swaps)
++                    if (b.kind == Texture && (b.which == pair.first || b.which == pair.second))
++                        r.bad("a later act looks at the history: step " + way.steps[k].at);
++        acts.end[i] = way.steps.size();
++    }
++    for (size_t i = known; i < way.programs.size(); i++)
++        if (!sources.count(way.programs[i].source))
++            r.bad("a program that this chip's way does not have: " + way.programs[i].kernel);
++    int carryIdx = -1;
++    for (size_t i = 0; i < acts.end[0] && i < way.steps.size(); ++i) {
++        if (way.programs[(size_t)way.steps[i].run].kernel == "rs_carry") {
++            carryIdx = (int)i;
++            break;
++        }
++    }
++    if (carryIdx < 0 || size_t(carryIdx + 1) >= acts.end[0]) r.bad("act 0 missing rs_carry");
++    acts.step_splat_start = carryIdx + 1;
++    acts.steps = std::move(way.steps);
++    why = r.wrong;
++    return r.good();
++}
++
++} // namespace rsnet
++
++inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder,
++                           const RSSurface surfaces[rsnet::SURFACES], char *why, size_t n)
++{
++    using namespace rsnet;
++    @autoreleasepool {
++        std::string wrong;
++        const auto refuse = [&](const std::string &what) { say(why, n, what); return false; };
++        if (!net || !net->acts.steps.empty()) return refuse("not a net that waits for ANE");
++        Folder main, files;
++        if (!main.open(redstone, wrong) || !files.open(folder, wrong)) return refuse(wrong);
++        NSData *data = files.get("plan.json", wrong);
++        if (!data) return refuse(wrong);
++        Way way = net->way;
++        way.steps.clear();
++        Acts acts;
++        std::map<std::string, Source> sources;
++        if (!read_acts(data, net->plan, main.sums["plan.json"], surfaces, way, acts, sources, wrong))
++            return refuse(wrong);
++        const size_t known = net->programs.size();
++        for (size_t i = 0; i < known; i++) {
++            const Program &p = way.programs[i];
++            if (net->programs[i].maxTotalThreadsPerThreadgroup < p.threads ||
++                (!p.any_width && net->programs[i].threadExecutionWidth != 32))
++                return refuse(p.kernel + " does not run like this here");
++        }
++        std::vector<__strong id<MTLComputePipelineState>> made;
++        const std::vector<Program> extra(way.programs.begin() + long(known), way.programs.end());
++        if (!compile_programs(*net, extra, sources, files, made, wrong)) return refuse(wrong);
++        std::vector<__strong id<MTLTexture>> seen;
++        for (int i = 0; i < SURFACES; i++) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
++                                                                                         width:surfaces[i].w
++                                                                                        height:surfaces[i].h
++                                                                                     mipmapped:NO];
++            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++            d.storageMode = MTLStorageModeShared;
++            id<MTLTexture> t = [net->device newTextureWithDescriptor:d iosurface:surfaces[i].surface plane:0];
++            if (!t) return refuse(std::string("Metal rejected IOSurface for ") + surface_name(i));
++            t.label = [@"Redstone " stringByAppendingString:@(surface_name(i))];
++            seen.push_back(t);
++        }
++        net->programs.insert(net->programs.end(), made.begin(), made.end());
++        net->textures.insert(net->textures.end(), seen.begin(), seen.end());
++        net->acts = std::move(acts);
++        say(why, n, "");
++        return true;
++    }
++}
++
++inline bool rs_neural(const RSNet *net) { return net && !net->acts.steps.empty(); }
++
++inline bool rs_ane_begin_frame(const RSNet *net, const RSFrame *frame, rsnet::AneFrameState &st, char *why, size_t n)
++{
++    using namespace rsnet;
++    const auto refuse = [&](const char *what) { say(why, n, what); return false; };
++    if (!rs_neural(net) || !frame) return refuse("ANE net not open");
++    for (int i = 0; i < 2; i++)
++        if (!std::isfinite(frame->jitter[i]) || !std::isfinite(frame->motion_scale[i]) || frame->motion_scale[i] == 0)
++            return refuse("jitter or motion_scale invalid");
++    st.cancel_jitter = frame->cancel_jitter;
++    st.numbers.clear();
++    st.numbers.reserve(net->plan.frames.size());
++    for (const Numbers &f : net->plan.frames) {
++        st.numbers.push_back(f.start);
++        uint8_t *to = st.numbers.back().data();
++        if (f.jitter_fix >= 0) {
++            float fix[2] = { 0, 0 };
++            for (int i = 0; frame->cancel_jitter && i < 2; i++)
++                fix[i] = ((net->history ? net->last.jitter[i] : 0.0f) - frame->jitter[i]) / frame->motion_scale[i];
++            if (!std::isfinite(fix[0]) || !std::isfinite(fix[1])) return refuse("jitter invalid");
++            memcpy(to + f.jitter_fix, fix, sizeof fix);
++        }
++        if (f.motion_scale >= 0) memcpy(to + f.motion_scale, frame->motion_scale, 8);
++        const uint32_t begins = 0u;
++        if (f.reset >= 0) memcpy(to + f.reset, &begins, 4);
++    }
++    return true;
++}
++
++// Encodes steps [firstStep, endStep) of net->acts.steps onto a Metal 3 compute encoder with
++// exact Recursive 4x pass overrides (skipping History steps so unmodified AMD rs_blend runs).
++inline void rs_ane_encode_steps(const RSNet *net, id<MTLComputeCommandEncoder> e,
++                                const rsnet::AneFrameState &st, const RSInput *in,
++                                size_t firstStep, size_t endStep, const rsnet::AnePassOverrides &ov)
++{
++    using namespace rsnet;
++    const void *pipeline = nullptr;
++    for (size_t i = firstStep; i < endStep && i < net->acts.steps.size(); ++i) {
++        const Step &s = net->acts.steps[i];
++        if (s.when == History) continue;
++        id<MTLComputePipelineState> run = net->programs[(size_t)(st.cancel_jitter && s.jitter >= 0 ? s.jitter : s.run)];
++        if (pipeline != (__bridge const void *)run) {
++            [e setComputePipelineState:run];
++            pipeline = (__bridge const void *)run;
++        }
++        for (const Bind &b : s.binds) {
++            switch (b.kind) {
++                case Texture: {
++                    id<MTLTexture> t = nil;
++                    switch (b.which) {
++                        case Color: t = ov.colorNow ?: in->color; break;
++                        case ColorBefore: t = ov.colorBefore ?: in->color_before; break;
++                        case Depth: t = in->depth; break;
++                        case DepthBeforeFull: t = in->depth_before; break;
++                        case Motion: t = in->motion; break;
++                        case Output: t = ov.outTex ?: in->output; break;
++                        default:
++                            if (ov.motionBackOverride && (int)b.which == net->idx_motion_back) t = ov.motionBackOverride;
++                            else if (ov.depthBeforeOverride && (int)b.which == net->idx_depth_before) t = ov.depthBeforeOverride;
++                            else if (ov.motionNowOverride && (int)b.which == net->idx_motion_now) t = ov.motionNowOverride;
++                            else if (ov.depthNowOverride && (int)b.which == net->idx_depth_now) t = ov.depthNowOverride;
++                            else t = net->textures[b.which];
++                            break;
++                    }
++                    [e setTexture:t atIndex:b.slot];
++                    break;
++                }
++                case Sampler:
++                    [e setSamplerState:net->samplers[b.which] atIndex:b.slot];
++                    break;
++                case Frame:
++                    [e setBytes:st.numbers[b.which].data() length:st.numbers[b.which].size() atIndex:b.slot];
++                    break;
++                case Const: {
++                    id<MTLBuffer> cb = net->consts[b.which];
++                    if (ov.splatBackConst && (int)b.which == net->idx_splat_back) cb = ov.splatBackConst;
++                    else if (ov.splatHalfConst && (int)b.which == net->idx_splat_half) cb = ov.splatHalfConst;
++                    [e setBuffer:cb offset:b.offset atIndex:b.slot];
++                    break;
++                }
++                case Buffer: {
++                    id<MTLBuffer> buf = (b.which == Camera) ? in->camera : net->buffers[b.which];
++                    [e setBuffer:buf offset:b.offset atIndex:b.slot];
++                    break;
++                }
++            }
++        }
++        if (s.how == Groups) [e dispatchThreadgroups:s.groups threadsPerThreadgroup:s.threads];
++        else if (s.how == Grid) [e dispatchThreads:s.groups threadsPerThreadgroup:s.threads];
++        else [e dispatchThreadgroupsWithIndirectBuffer:net->buffers[s.lists] indirectBufferOffset:s.lists_at threadsPerThreadgroup:s.threads];
++    }
++}
++
++inline void rs_ane_encode_extract_mid(const RSNet *net, id<MTLComputeCommandEncoder> e)
++{
++    [e setComputePipelineState:net->extract_mid_dm_pso];
++    [e setTexture:net->textures[(size_t)net->idx_splat_before_tex] atIndex:0];
++    [e setTexture:net->textures[(size_t)net->idx_splat_now_tex] atIndex:1];
++    [e setTexture:net->mid_motion atIndex:2];
++    [e setTexture:net->mid_depth atIndex:3];
++    const MTLSize tgMid = MTLSizeMake(8, 8, 1);
++    const MTLSize grMid = MTLSizeMake((net->mid_motion.width + 7u) / 8u, (net->mid_motion.height + 7u) / 8u, 1);
++    [e dispatchThreadgroups:grMid threadsPerThreadgroup:tgMid];
++}
++
++inline void rs_ane_finish_frame(RSNet *net, const RSFrame *frame)
++{
++    for (const auto &pair : net->plan.swaps) std::swap(net->textures[pair.first], net->textures[pair.second]);
++    net->older = net->last;
++    net->last = *frame;
++    net->history = std::min(net->history + 1, 2u);
 +}

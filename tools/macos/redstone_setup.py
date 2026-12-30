@@ -205,10 +205,32 @@ def launch_env(folder: Path, environ, *, upscaler: bool) -> dict[str, str]:
     if not upscaler:
         # The hook needs a root to load. Tell it to leave MetalFX's upscaler alone.
         env.update(FSR4_ROOT=str(folder), FSR4_REPLACE="0", FSR4_SETTINGS="none", FSR4_PANEL="0")
-    for key in ("FSR4_REDSTONE_4X", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP"):
+    for key in ("FSR4_REDSTONE_4X", "FSR4_REDSTONE_ANE", "FSR4_REDSTONE_ENGINE_LIB", "FSR4_LOCK_60", "FSR4_OUTPUT_CAP"):
         if environ.get(key):
             env[key] = environ[key]
     return env
+
+
+def ensure_ane(folder: Path, output: str) -> Path | None:
+    """Opt-in: build redstone-engine.dylib and Core ML models for `output` when FSR4_REDSTONE_ANE=1.
+    Never called unless the user opts in; returns engine path or None (graceful GPU MPP fallback)."""
+    network = folder / "network"
+    engine = folder / "redstone-engine.dylib"
+    if not engine.is_file():
+        res = subprocess.run(["/bin/sh", str(HERE / "engine.sh"), str(engine)], capture_output=True, text=True)
+        if res.returncode:
+            print(f"AMD Redstone ANE: engine build failed ({res.stderr.strip()[-200:]}); falling back to GPU MPP.", file=sys.stderr)
+            return None
+    check = subprocess.run([sys.executable, "-E", "-s", "-B", str(HERE / "neural.py"), "--check", str(network), output],
+                           capture_output=True, text=True)
+    if check.returncode:
+        print(f"Preparing AMD Redstone ANE Core ML models for {output} (one-time)...", flush=True)
+        make = subprocess.run([sys.executable, "-E", "-s", "-B", str(HERE / "neural.py"), "--make", str(network), output],
+                              capture_output=True, text=True)
+        if make.returncode:
+            print(f"AMD Redstone ANE: model conversion failed ({make.stdout.strip() or make.stderr.strip()[-200:]}); falling back to GPU MPP.", file=sys.stderr)
+            return None
+    return engine
 
 
 def unavailable(home: Path, environ, output: str) -> str | None:
@@ -232,6 +254,12 @@ def settings(home: Path, environ, output: str, mode: str) -> dict[str, str]:
     out = {"VODKA_REDSTONE_HOME": str(home), "FSR4_FG": MODES[mode]}
     if mode == "4x":
         out["FSR4_REDSTONE_4X"] = "1"
+        if environ.get("FSR4_REDSTONE_ANE") in ("1", "on", "true", "yes"):
+            folder = installed(home)
+            engine = ensure_ane(folder, output) if folder else None
+            if engine is not None:
+                out["FSR4_REDSTONE_ANE"] = "1"
+                out["FSR4_REDSTONE_ENGINE_LIB"] = str(engine)
     return out
 
 
