@@ -744,7 +744,7 @@ index 21d8785..d8d7a3b 100644
  }
  #endif
 diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
-index cb5714b..594e08e 100644
+index cb5714b..40c6e2d 100644
 --- a/src/redstone/redstone_live.mm
 +++ b/src/redstone/redstone_live.mm
 @@ -7,12 +7,15 @@
@@ -1454,7 +1454,19 @@ index cb5714b..594e08e 100644
      }
  }
  
-@@ -867,6 +1478,12 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+@@ -852,6 +1463,11 @@ float ui_noise_floor(MTLPixelFormat fmt) {
+     return pso;
+ }
+ 
++bool rec4x_env_on() {
++    const char *e = getenv("FSR4_REDSTONE_4X");
++    return e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true"));
++}
++
+ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want3x, MTLPixelFormat extraFmt) {
+     id<MTLDevice> device = v.device;
+     const bool resized = !(v.key == k) || !v.colorNow || !v.colorBefore || !v.rsOut || !v.depth || !v.depthBefore || !v.motion || !v.camera;
+@@ -867,6 +1483,12 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
          v.extraFmt = MTLPixelFormatInvalid;
          for (auto &sl : v.extraSlots) { sl = {}; }
          v.m4Residency = nil;
@@ -1467,18 +1479,18 @@ index cb5714b..594e08e 100644
          v.pacingRefreshHz = parse_rs_pacing_hz();
  
          auto makeTex = [&](MTLPixelFormat fmt, uint32_t w, uint32_t h, NSString *label) -> id<MTLTexture> {
-@@ -911,8 +1528,9 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+@@ -911,8 +1533,9 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
          for (unsigned i = 0; i < kExtraSlots3x; ++i) {
              v.extraSlots[i] = {};
              v.extraSlots[i].extraOut = makeWork(extraFmt, outUse, @"RedstoneHook 3x Extra");
-+            v.extraSlots[i].extraOut2 = makeWork(extraFmt, outUse, @"RedstoneHook 4x Extra2");
++            if (rec4x_env_on()) v.extraSlots[i].extraOut2 = makeWork(extraFmt, outUse, @"RedstoneHook 4x Extra2");
              v.extraSlots[i].interOut = makeWork(extraFmt, outUse, @"RedstoneHook 3x Inter");
 -            if (!v.extraSlots[i].extraOut || !v.extraSlots[i].interOut) return false;
-+            if (!v.extraSlots[i].extraOut || !v.extraSlots[i].extraOut2 || !v.extraSlots[i].interOut) return false;
++            if (!v.extraSlots[i].extraOut || (rec4x_env_on() && !v.extraSlots[i].extraOut2) || !v.extraSlots[i].interOut) return false;
          }
      }
  
-@@ -943,6 +1561,7 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
+@@ -943,6 +1566,7 @@ bool ensure_view_resources(OwnerView &v, const NetKey &k, bool needM4, bool want
          if (v.rsOutT2) [v.m4Residency addAllocation:v.rsOutT2];
          for (const auto &sl : v.extraSlots) {
              if (sl.extraOut) [v.m4Residency addAllocation:sl.extraOut];
@@ -1486,7 +1498,7 @@ index cb5714b..594e08e 100644
              if (sl.interOut) [v.m4Residency addAllocation:sl.interOut];
          }
          [v.m4Residency addAllocation:v.depth];
-@@ -980,17 +1599,53 @@ void start_open_async(std::shared_ptr<OwnerView> view, NetKey k, std::string fol
+@@ -980,17 +1604,53 @@ void start_open_async(std::shared_ptr<OwnerView> view, NetKey k, std::string fol
                                   wayVal.empty() ? nullptr : wayVal.c_str(),
                                   why, sizeof why);
              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1542,16 +1554,14 @@ index cb5714b..594e08e 100644
              } else {
                  viewVal->openFailed = true;
                  viewVal->openError = why;
-@@ -1241,11 +1896,16 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1241,11 +1901,14 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
          id<MTLBuffer> camBuf = view->camera;
  
          id<MTLTexture> flowBefore = nil, flowNow = nil;
 +        id<MTLTexture> splatBefore = nil, splatNow = nil;
          const bool haveFlows = want3x && rs_flow_textures(net, &flowBefore, &flowNow);
 +        const bool haveSplats = want3x && rs_splat_textures(net, &splatBefore, &splatNow);
-+        const char *rec4xEnv = getenv("FSR4_REDSTONE_4X");
-+        const bool useRecursive4x = metal4 && want3x && haveSplats
-+            && (rec4xEnv && (!strcmp(rec4xEnv, "1") || !strcmp(rec4xEnv, "on") || !strcmp(rec4xEnv, "true")));
++        const bool useRecursive4x = metal4 && want3x && haveSplats && rec4x_env_on();
          const char *hgEnv = getenv("FSR4_REDSTONE3X_HAIR_GUARD");
          const uint32_t hairGuardFlag = (hgEnv && (!strcmp(hgEnv, "1") || !strcmp(hgEnv, "on") || !strcmp(hgEnv, "true"))) ? 1u : 0u;
  
@@ -1560,7 +1570,7 @@ index cb5714b..594e08e 100644
          int extraSlotIdx = -1;
          if (haveFlows) {
              prune_stale_3x_locked(nowTp);
-@@ -1265,6 +1925,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1265,6 +1928,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
  
          char why[300] = "";
          int got = -1;
@@ -1568,7 +1578,7 @@ index cb5714b..594e08e 100644
  
          if (metal4) {
              id<MTL4CommandBuffer> cmd4 = (id<MTL4CommandBuffer>)command;
-@@ -1288,6 +1949,181 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1288,6 +1952,181 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
              const MTLGPUAddress synth1Addr = encode3x ? hPush(&synthT1Args, sizeof synthT1Args) : 0;
              const MTLGPUAddress synth2Addr = encode3x ? hPush(&synthT2Args, sizeof synthT2Args) : 0;
  
@@ -1750,7 +1760,7 @@ index cb5714b..594e08e 100644
              RSInput4 in4 = {};
              in4.color = rsColorNow;
              in4.color_before = rsColorBefore;
-@@ -1350,7 +2186,12 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1350,7 +2189,12 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                  [e4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
              };
  
@@ -1764,7 +1774,7 @@ index cb5714b..594e08e 100644
              if (got < 0) {
                  fprintf(stderr, "fsr4-redstone: MTL4 encode refused: %s\n", why);
                  if (want3x) g_redstone3xActive.store(0, std::memory_order_release);
-@@ -1366,43 +2207,56 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1366,43 +2210,56 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                      }
                      ExtraSlot3x &slot = view->extraSlots[extraSlotIdx];
                      id<MTL4ComputeCommandEncoder> e4 = [cmd4 computeCommandEncoder];
@@ -1845,7 +1855,7 @@ index cb5714b..594e08e 100644
                      if (wantInterSnapshot) {
                          [view->m4Args setTexture:view->rsOutT1.gpuResourceID atIndex:0];
                          [view->m4Args setTexture:slot.interOut.gpuResourceID atIndex:3];
-@@ -1469,6 +2323,8 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1469,6 +2326,8 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                  std::swap(view->colorNow, view->colorBefore);
              }
              std::swap(view->depth, view->depthBefore);
@@ -1854,7 +1864,7 @@ index cb5714b..594e08e 100644
          } else {
              id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)command;
              RSInput in = {};
-@@ -1643,19 +2499,22 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1643,19 +2502,22 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                  slot.ticket = ticket;
                  g_inFlightTickets3x[ticket] = { view, (unsigned)extraSlotIdx };
  
@@ -1882,7 +1892,7 @@ index cb5714b..594e08e 100644
                      const int k3 = base + (rem >= 1 ? 1 : 0);
                      auto ticksToStep = [&](int ticks) {
                          return std::clamp((double(ticks) - kTickLeadMargin3x) * tickSec, 1.0 / 480.0, 1.0 / 20.0);
-@@ -1665,28 +2524,40 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1665,28 +2527,40 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
                      step3 = ticksToStep(k3);
                  } else {
                      const double stepSec = std::clamp(
@@ -1930,7 +1940,7 @@ index cb5714b..594e08e 100644
                  }
              } else if (want3x) {
                  g_redstone3xActive.store(0, std::memory_order_release);
-@@ -1728,9 +2599,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1728,9 +2602,11 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
      return encode_redstone_impl(f, true);
  }
  
@@ -1944,7 +1954,7 @@ index cb5714b..594e08e 100644
      if (outInterTexture) *outInterTexture = nullptr;
      if (outStepSeconds) *outStepSeconds = 0.0;
      if (outExtraStepSeconds) *outExtraStepSeconds = 0.0;
-@@ -1744,23 +2617,46 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1744,23 +2620,46 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
      for (auto it = g_pending3x.begin(); it != g_pending3x.end(); ++it) {
          if (devKey && it->device != devKey) continue;
          if (it->phase == PresentPhase3x::WaitingInterp) {
@@ -1993,7 +2003,7 @@ index cb5714b..594e08e 100644
  extern "C" void fsr4_redstone_release_extra_ticket(uint64_t ticket, int presented) {
      if (!ticket) return;
      std::lock_guard<std::mutex> lock(g_mutex);
-@@ -1791,23 +2687,38 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1791,23 +2690,38 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
      std::lock_guard<std::mutex> lock(g_mutex);
      auto it = g_views.find(std::make_pair((uintptr_t)device, (uintptr_t)owner));
      if (it != g_views.end() && it->second) {
@@ -2036,7 +2046,7 @@ index cb5714b..594e08e 100644
          clear_pending_3x_locked();
          g_redstone3xActive.store(0, std::memory_order_release);
      }
-@@ -1816,7 +2727,65 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+@@ -1816,7 +2730,65 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
              if (kv.second) {
                  kv.second->hasHistory = false;
                  kv.second->tx = kv.second->ty = 0.0f;
