@@ -1,0 +1,852 @@
+diff --git a/hook/anr_metalfx.mm b/hook/anr_metalfx.mm
+index 9645e15..a1211c8 100644
+--- a/hook/anr_metalfx.mm
++++ b/hook/anr_metalfx.mm
+@@ -268,6 +268,8 @@ static void retireCompletedM4SlotsLocked(PresentResources &res, uint64_t *retire
+ 
+ static inline bool is3xMode(int m) { return m == 2 || m == 4; }
+ static inline bool isRedstoneMode(int m) { return m == 3 || m == 4; }
++// VODKA: Redstone 2x on the Neural Engine holds the presents too
++static inline bool isAne2x(int m) { return m == 3 && fsr4_redstone_ane2_wanted(); }
+ static void releaseExtraTicketForMode(uint64_t ticket, int presented) {
+     if (!ticket) return;
+     fsr4_anr_release_extra_ticket(ticket, presented);
+@@ -1050,7 +1052,7 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+         void *dstRaw = nullptr, *evRaw = nullptr;
+         uint64_t sigVal = 0;
+         if (gameLayer
+-            && fsr4_redstone_ane_submit_d1(ticket, (__bridge void *)gameLayer, (__bridge void *)uiPSO,
++            && fsr4_redstone_ane_submit_d1(ticket, (__bridge void *)gameLayer, (__bridge void *)uiPSO, tex.pixelFormat,
+                                            &dstRaw, &evRaw, &sigVal)
+             && dstRaw && evRaw) {
+             id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
+@@ -1067,7 +1069,7 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
+     if (event == 8 && ticket) {
+         void *dstRaw = nullptr, *evRaw = nullptr;
+         uint64_t sigVal = 0;
+-        if (fsr4_redstone_ane_submit_real(ticket, &dstRaw, &evRaw, &sigVal) && dstRaw && evRaw) {
++        if (fsr4_redstone_ane_submit_real(ticket, tex.pixelFormat, &dstRaw, &evRaw, &sigVal) && dstRaw && evRaw) {
+             id<MTLTexture> dstTex = (__bridge_transfer id<MTLTexture>)dstRaw;
+             id<MTLSharedEvent> ev = (__bridge_transfer id<MTLSharedEvent>)evRaw;
+             const bool ok = copyDrawableMetal4ForAne(dev, q4, self, tex, dstTex, ev, sigVal);
+@@ -1129,6 +1131,14 @@ static IMP findCB3Orig(const std::map<Class, IMP> &table, id obj) {
+     return NULL;
+ }
+ 
++extern "C" void vodka_ane2_show(void *commandBuffer, void *drawable, double after) {
++    ScopedExtraPresentGuard guard;
++    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)commandBuffer;
++    if (after > 0.0) [cb presentDrawable:(__bridge id<MTLDrawable>)drawable afterMinimumDuration:after];
++    else [cb presentDrawable:(__bridge id<MTLDrawable>)drawable];
++    [cb commit];
++}
++
+ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTimeInterval duration) {
+     IMP origPlain = NULL, origAfter = NULL;
+     {
+@@ -1144,6 +1154,20 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
+         }
+     };
+ 
++    if (!g_inExtraPresent && drawable && isAne2x(selectedMode.load(std::memory_order_relaxed))) {
++        ensureLayerReadable(drawable);
++        id<MTLTexture> tex = ((id<CAMetalDrawable>)drawable).texture;
++        id<MTLRenderPipelineState> uiPSO = nil;
++        if (tex) {
++            std::lock_guard<std::mutex> lock(presentMutex);
++            uiPSO = getPresentUIPSO(tex.device, tex.pixelFormat, g_presentRes[(uintptr_t)(__bridge void *)tex.device]);
++        }
++        double half = 0.0;
++        const int held = fsr4_redstone_ane2_on_present((__bridge void *)self, (__bridge void *)drawable, (__bridge void *)uiPSO, &half);
++        if (held == 1) return;
++        callOriginal(held == 2 || hasDuration, held == 2 ? half : duration);
++        return;
++    }
+     if (g_inExtraPresent || !is3xMode(selectedMode.load(std::memory_order_relaxed)) || !drawable) {
+         callOriginal(hasDuration, duration);
+         return;
+@@ -1199,7 +1223,10 @@ static void hookedCB3Commit(id self, SEL sel) {
+             g_m3PendingCommit.erase(it);
+         }
+     }
++    const bool ane2x = !g_inExtraPresent && isAne2x(selectedMode.load(std::memory_order_relaxed));
++    if (ane2x) fsr4_redstone_ane2_on_commit((__bridge void *)self, 0);
+     if (orig) ((void(*)(id, SEL))orig)(self, sel);
++    if (ane2x) fsr4_redstone_ane2_on_commit((__bridge void *)self, 1);
+     if (hasPending) {
+         id<MTLCommandBuffer> cb = self;
+         submitExtraMetal3(cb.commandQueue, pending.drawable1, pending.d1Tex, pending.extraTex, pending.interTex,
+@@ -1208,7 +1235,8 @@ static void hookedCB3Commit(id self, SEL sel) {
+ }
+ 
+ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
+-    if (!is3xMode(selectedMode.load(std::memory_order_acquire)) || !device) return;
++    const int mode = selectedMode.load(std::memory_order_acquire);
++    if ((!is3xMode(mode) && !isAne2x(mode)) || !device) return;
+     std::lock_guard<std::mutex> lock(presentMutex);
+ 
+     if (!g_drawableHooked.load(std::memory_order_relaxed)) {
+@@ -1351,13 +1379,16 @@ static NSUInteger optionalExtent(id object, const char *name) {
+     return ((NSUInteger(*)(id, SEL))objc_msgSend)(object, sel);
+ }
+ 
++static thread_local bool t_neural = false;      // VODKA: the Neural Engine makes this frame
++
+ static int replace(id object, id command, id originalCommand) {
+     id<MTLFXFrameInterpolatorBase> fg = object;
+     if ([objc_getAssociatedObject(object, distortionKey) boolValue]) {
+         fsr4_anr_set_inactive("ANR: distortion texture unsupported");
+         return 0;
+     }
+-    if (is3xMode(selectedMode.load(std::memory_order_acquire)) && fg.colorTexture.device) {
++    const int hookMode = selectedMode.load(std::memory_order_acquire);
++    if ((is3xMode(hookMode) || isAne2x(hookMode)) && fg.colorTexture.device) {
+         ensurePresentHooks(fg.colorTexture.device, originalCommand);
+         retireCompletedM4SlotsForDevice(fg.colorTexture.device);
+     }
+@@ -1448,7 +1479,9 @@ static int replace(id object, id command, id originalCommand) {
+         return fsr4_redstone_encode_frame_3x(&f);
+     }
+     if (curMode == 3) {
+-        return fsr4_redstone_encode_frame(&f);
++        const int made = fsr4_redstone_encode_frame(&f);
++        t_neural = fsr4_redstone_ane2_bind((__bridge void *)originalCommand) != 0;
++        return made;
+     }
+     return fsr4_anr_encode_frame(&f);
+ }
+@@ -1519,7 +1552,7 @@ static void encode(id self, SEL selector, id command) {
+             const int curMode = selectedMode.load(std::memory_order_acquire);
+             const bool active3x = (curMode == 4) ? (fsr4_redstone_is_3x_active() != 0) : (fsr4_anr_is_3x_active() != 0);
+             fsr4_fg_end(monitor, command, sampled, active3x ? 3 : 2);
+-            vodka_report(1, isRedstoneMode(curMode) ? 'R' : 'A');
++            vodka_report(1, curMode == 3 && t_neural ? 'N' : isRedstoneMode(curMode) ? 'R' : 'A');
+ #endif
+             if (life) life->originalDirty.store(true, std::memory_order_release);
+             return;
+diff --git a/src/redstone/redstone_ane2x.inl b/src/redstone/redstone_ane2x.inl
+new file mode 100644
+index 0000000..7d6a8b2
+--- /dev/null
++++ b/src/redstone/redstone_ane2x.inl
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// VODKA: 2x frame generation with the network on the Apple Neural Engine, for Metal 3 (FSR4_REDSTONE_ANE=1).
++// Included by redstone_live.mm.
++//
++// The graphics queue must not wait for the Neural Engine, so the generated picture is finished beside it:
++//   1. The title's command buffer only copies this frame's color, depth and motion, and writes the real picture to the
++//      interpolator's output. The generated frame's drawable is then right, only not in between, whatever happens later.
++//   2. That drawable and the real one after it are held at their present.
++//   3. The worker makes the picture, draws it under the HUD into the first drawable, shows it, and shows the real one half a
++//      frame later. If anything fails the first drawable is shown as it is.
++// D3DMetal commits and presents on one thread: the two presents after the commit of a frame's command buffer are its two.
++
++struct Ane2Frame {
++    std::shared_ptr<AneJob> job;      // until the worker is done with it
++    std::shared_ptr<OwnerView> view;
++    id<MTLCommandQueue> queue = nil;
++    id<MTLSharedEvent> event = nil;
++    id<MTLTexture> outMid = nil, expMid = nil, genCopy = nil;
++    id<MTLRenderPipelineState> uiPSO = nil;
++    uintptr_t encodeCb = 0, genCb = 0, realCb = 0;    // until they are committed: Metal uses the addresses again
++    uint64_t genSig = 0, realSig = 0;
++    id<CAMetalDrawable> gen = nil, real = nil;
++    double half = 0.0;                // seconds between the two
++    bool genHeld = false, genShown = false, realCommitted = false;
++};
++
++// All under g_aneMutex.
++std::deque<std::shared_ptr<Ane2Frame>> g_ane2Encoded;    // their command buffer is not committed yet
++std::shared_ptr<Ane2Frame> g_ane2Current;                // its presents come next
++std::shared_ptr<Ane2Frame> g_ane2Real;                   // held, its command buffer is not committed yet
++std::deque<std::shared_ptr<Ane2Frame>> g_ane2Queue;      // for the worker
++std::atomic<int> g_ane2Live{0};                          // how many of the first three: most commits have nothing to do here
++thread_local std::shared_ptr<Ane2Frame> t_ane2Encoded;
++
++static void ane2_count_locked() { g_ane2Live.store(int(g_ane2Encoded.size()) + (g_ane2Current ? 1 : 0) + (g_ane2Real ? 1 : 0), std::memory_order_release); }
++
++static void ane2_release(const std::shared_ptr<Ane2Frame> &f) {
++    std::shared_ptr<AneJob> job;
++    { std::lock_guard<std::mutex> lock(g_aneMutex); job.swap(f->job); }
++    release_ane_job(job);
++}
++
++// The network did not see this frame. Its history has a hole, so the next one begins again.
++static void ane2_give_up(const std::shared_ptr<Ane2Frame> &f) {
++    if (f->view) f->view->ane2Stale.store(true, std::memory_order_release);
++    ane2_release(f);
++}
++
++static void ane2_show_real(const std::shared_ptr<Ane2Frame> &f) {
++    id<MTLCommandBuffer> cb = [f->queue commandBuffer];
++    cb.label = @"RedstoneANE 2x Real";
++    [cb encodeWaitForEvent:f->event value:f->realSig];
++    if (vodka_ane2_show) vodka_ane2_show((__bridge void *)cb, (__bridge void *)f->real, f->half);
++    f->real = nil;
++}
++
++static void ane2_run(const std::shared_ptr<Ane2Frame> &f) {
++    static uint64_t frames = 0, failed = 0;
++    static double sumAne = 0, sumGpu = 0, sumAll = 0;
++    auto job = f->job;
++    auto view = f->view;
++    auto bundle = job->bundle;
++    RSNet *net = bundle ? bundle->net : nullptr;
++    rsengine::Engine *eng = bundle ? bundle->aneEngine.get() : nullptr;
++    const auto ms = [](std::chrono::steady_clock::time_point a) {
++        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
++    };
++    double aneMs = 0, gpuMs = 0;
++    bool aborted;
++    { std::lock_guard<std::mutex> lock(g_aneMutex); aborted = job->aborted; }
++    bool ok = !aborted && net && eng && bundle->aneReady.load(std::memory_order_acquire)
++        && [f->event waitUntilSignaledValue:f->genSig timeoutMS:250];
++    const auto began = std::chrono::steady_clock::now();
++
++    rsnet::AneFrameState state;
++    char why[256] = "";
++    ok = ok && rs_ane_begin_frame(net, &job->rsFrame, state, why, sizeof why);
++    RSInput in = {};
++    in.color = job->colorNow;
++    in.color_before = job->colorBefore;
++    in.depth = job->depth;
++    in.motion = job->motion;
++    in.camera = job->camera;
++    in.output = f->outMid;
++    const rsnet::AnePassOverrides pass = { job->colorBefore, job->colorNow, f->outMid, nil, nil, nil, nil, nil, nil };
++    const auto act = [&](size_t from, size_t to) {
++        const auto t = std::chrono::steady_clock::now();
++        id<MTLCommandBuffer> cb = [f->queue commandBuffer];
++        cb.label = @"RedstoneANE 2x Act";
++        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++        rs_ane_encode_steps(net, e, state, &in, from, to, pass);
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        gpuMs += ms(t);
++        return cb.status == MTLCommandBufferStatusCompleted;
++    };
++    const auto neural = [&](bool second) {
++        const auto t = std::chrono::steady_clock::now();
++        std::string err;
++        const bool good = second ? eng->second(err) : eng->first(err);
++        aneMs += ms(t);
++        if (!good) {
++            log_redstone("fsr4-redstone-ane: the Neural Engine failed (%s); 2x goes on on the graphics chip", err.c_str());
++            bundle->aneReady.store(false, std::memory_order_release);
++        }
++        return good;
++    };
++    ok = ok && act(0, net->acts.end[0]) && neural(false) && act(net->acts.end[0], net->acts.end[1]) && neural(true);
++
++    // The last command buffer shows the drawable, with the new picture or without.
++    const auto t = std::chrono::steady_clock::now();
++    id<MTLCommandBuffer> cb = [f->queue commandBuffer];
++    cb.label = @"RedstoneANE 2x Show";
++    if (ok) {
++        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++        rs_ane_encode_steps(net, e, state, &in, net->acts.end[1], net->acts.end[2], pass);
++        [e memoryBarrierWithScope:MTLBarrierScopeTextures];
++        [e setComputePipelineState:job->pipes->exportCompute];
++        [e setBytes:&job->extraExpArgs length:sizeof job->extraExpArgs atIndex:0];
++        [e setTexture:f->outMid atIndex:0];
++        [e setTexture:job->colorNow atIndex:1];
++        [e setTexture:job->colorNow atIndex:2];
++        [e setTexture:f->expMid atIndex:3];
++        [e dispatchThreadgroups:job->colorGrid threadsPerThreadgroup:job->colorTg];
++        [e endEncoding];
++        encode_hud_or_blit(cb, f->uiPSO, f->expMid, f->genCopy, job->interOut, f->gen.texture);
++    } else {
++        [cb encodeWaitForEvent:f->event value:f->genSig];
++    }
++    if (vodka_ane2_show) vodka_ane2_show((__bridge void *)cb, (__bridge void *)f->gen, 0.0);
++    {
++        std::lock_guard<std::mutex> lock(g_aneMutex);
++        f->genShown = true;
++        if (f->realCommitted && f->real) ane2_show_real(f);
++    }
++    f->gen = nil;
++    if (!ok) {
++        if (++failed <= 3) log_redstone("fsr4-redstone-ane: a 2x picture was not made (aborted=%d, %s)", aborted ? 1 : 0, why);
++        ane2_give_up(f);
++        return;
++    }
++    [cb waitUntilCompleted];
++    gpuMs += ms(t);
++    rs_ane_finish_frame(net, &job->rsFrame);
++    if (cb.status != MTLCommandBufferStatusCompleted) view->ane2Stale.store(true, std::memory_order_release);
++    sumAne += aneMs; sumGpu += gpuMs; sumAll += ms(began);
++    if (++frames == 1) log_redstone("fsr4-redstone-ane: FIRST 2X FRAME GENERATED %ux%u (Metal3, Neural Engine %.1f ms, graphics %.1f ms)", job->uw, job->uh, aneMs, gpuMs);
++    else if (frames % 300 == 0) {
++        const double n = 300;
++        log_redstone("fsr4-redstone-ane: %llu 2x frames, %llu not made; the last 300: Neural Engine %.2f ms, graphics %.2f ms with waiting, %.2f ms in all",
++                     (unsigned long long)frames, (unsigned long long)failed, sumAne / n, sumGpu / n, sumAll / n);
++        sumAne = sumGpu = sumAll = 0;
++    }
++    ane2_release(f);
++}
++
++static bool ane2_wanted() { return ane_env_enabled() && !rec4x_env_on(); }
++
++// Takes a frame if it can: true when the worker will make it. Called with g_mutex held.
++static bool ane2_encode(const std::shared_ptr<OwnerView> &view, const NetKey &key, id<MTLCommandBuffer> cmd, DevicePipelines *pipes,
++                        id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> output, id<MTLFence> fence,
++                        id<MTLComputePipelineState> takePSO, const RsColorArgsHost &colArgs, const RsTakeArgsHost &takeArgs,
++                        const RsViewArgsHost &viewArgs, const RsExportArgsHost &expArgs, const RsExportArgsHost &midArgs,
++                        MTLSize colorGrid, MTLSize colorTg, MTLSize dmGrid, MTLSize dmTg, const RSFrame &frame, double half) {
++    const MTLPixelFormat midFmt = extra_format_for(output.pixelFormat, false);
++    if (!g_ane2Holding.load(std::memory_order_acquire) || view->ane2Stale.load(std::memory_order_acquire)) return false;
++    if (!ensure_ane_view_resources(*view, key, midFmt, output.pixelFormat)) return false;
++
++    std::shared_ptr<AneJob> job;
++    auto f = std::make_shared<Ane2Frame>();
++    {
++        std::lock_guard<std::mutex> lock(g_aneMutex);
++        if (g_ane2Encoded.size() >= 3) return false;
++        for (unsigned i = 0; i < kAneJobSlots && !job; ++i) {
++            const unsigned at = (view->nextAneSlot + i) % kAneJobSlots;
++            auto &one = view->aneSlots[at];
++            // The last frame's color is this one's color before.
++            if (one && !one->inUse && !one->pinnedByNext && (int)at != view->aneLastColorSlot) { job = one; view->nextAneSlot = (at + 1u) % kAneJobSlots; }
++        }
++        if (!job) return false;
++        job->inUse = true;
++        job->aborted = false;
++        job->colorBefore = view->aneLastColorTex;
++        job->colorBeforeSlot = view->aneLastColorSlot;
++        if (job->colorBeforeSlot >= 0) view->aneSlots[(size_t)job->colorBeforeSlot]->pinnedByNext++;
++        job->rsFrame = frame;
++        job->extraExpArgs = midArgs;
++        job->colorGrid = colorGrid;
++        job->colorTg = colorTg;
++        job->uw = key.uw;
++        job->uh = key.uh;
++        job->bundle = view->bundle;
++        job->pipes = pipes;
++        job->view = view;
++        f->genSig = view->aneNextSig++;
++        f->realSig = view->aneNextSig++;
++    }
++    f->job = job;
++    f->view = view;
++    f->queue = view->aneQueue;
++    f->event = view->aneInEvent;
++    f->outMid = view->aneOutMid;
++    f->expMid = view->aneExpQ2;
++    f->half = half;
++
++    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++    e.label = @"RedstoneHook ANE 2x";
++    if (fence) [e waitForFence:fence];
++    [e setComputePipelineState:pipes->importColor];
++    [e setTexture:color atIndex:0];
++    [e setTexture:job->colorNow atIndex:1];
++    [e setBytes:&colArgs length:sizeof colArgs atIndex:0];
++    [e dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++    [e setComputePipelineState:takePSO];
++    [e setTexture:depth atIndex:0];
++    [e setTexture:motion atIndex:1];
++    [e setTexture:job->depth atIndex:2];
++    [e setTexture:job->motion atIndex:3];
++    [e setBytes:&takeArgs length:sizeof takeArgs atIndex:0];
++    [e dispatchThreadgroups:dmGrid threadsPerThreadgroup:dmTg];
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++    const NSUInteger wide = pipes->camera.threadExecutionWidth;
++    const NSUInteger crew = std::max<NSUInteger>(std::min<NSUInteger>(256, pipes->camera.maxTotalThreadsPerThreadgroup) / wide, 1) * wide;
++    [e setComputePipelineState:pipes->camera];
++    [e setTexture:job->depth atIndex:0];
++    [e setTexture:job->motion atIndex:1];
++    [e setBytes:&viewArgs length:sizeof viewArgs atIndex:0];
++    [e setBuffer:view->camera offset:0 atIndex:1];
++    [e setThreadgroupMemoryLength:864 * 20 atIndex:0];
++    [e setThreadgroupMemoryLength:((crew / wide) * 27 * 4 + 15) & ~15ul atIndex:1];
++    [e setThreadgroupMemoryLength:(crew / wide) * 48 atIndex:2];
++    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
++    [e setComputePipelineState:pipes->exportCompute];
++    [e setTexture:job->colorNow atIndex:0];
++    [e setTexture:color atIndex:1];
++    [e setTexture:color atIndex:2];
++    [e setBytes:&midArgs length:sizeof midArgs atIndex:0];
++    [e setTexture:job->interOut atIndex:3];
++    [e dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++    [e setBytes:&expArgs length:sizeof expArgs atIndex:0];
++    [e setTexture:output atIndex:3];
++    [e dispatchThreadgroups:colorGrid threadsPerThreadgroup:colorTg];
++    if (fence) [e updateFence:fence];
++    [e endEncoding];
++    // The camera of this frame, kept apart from the next one's.
++    id<MTLBlitCommandEncoder> b = [cmd blitCommandEncoder];
++    if (fence) [b waitForFence:fence];
++    [b copyFromBuffer:view->camera sourceOffset:0 toBuffer:job->camera destinationOffset:0 size:256];
++    if (fence) [b updateFence:fence];
++    [b endEncoding];
++    view->aneLastColorTex = job->colorNow;
++    view->aneLastColorSlot = (int)job->slotIdx;
++    t_ane2Encoded = f;
++    return true;
++}
++
++// Before the graphics chip takes over. False: the worker is still at it, and the network is not free.
++static bool ane2_leave(const std::shared_ptr<OwnerView> &view) {
++    std::vector<std::shared_ptr<Ane2Frame>> dropped;
++    {
++        std::lock_guard<std::mutex> lock(g_aneMutex);
++        for (auto it = g_ane2Encoded.begin(); it != g_ane2Encoded.end();) {
++            if ((*it)->view == view) { dropped.push_back(*it); it = g_ane2Encoded.erase(it); } else ++it;
++        }
++        if (g_ane2Current && g_ane2Current->view == view && !g_ane2Current->genHeld) { dropped.push_back(g_ane2Current); g_ane2Current.reset(); }
++        ane2_count_locked();
++    }
++    for (auto &f : dropped) ane2_give_up(f);
++    std::unique_lock<std::mutex> lock(g_aneMutex);
++    const bool free = g_aneCv.wait_for(lock, std::chrono::milliseconds(80), [] { return g_ane2Queue.empty() && !g_aneInFlight && !(g_ane2Current && g_ane2Current->job); });
++    view->ane2Stale.store(!free, std::memory_order_release);
++    return free;
++}
+diff --git a/src/redstone/redstone_live.h b/src/redstone/redstone_live.h
+index d8d7a3b..6bb70a5 100644
+--- a/src/redstone/redstone_live.h
++++ b/src/redstone/redstone_live.h
+@@ -27,12 +27,17 @@ void fsr4_redstone_release_owner(void *device, void *owner);
+ void fsr4_redstone_mode_changed(int mode);
+ 
+ // Opt-in ANE async Recursive 4x hooks (only active when FSR4_REDSTONE_ANE=1).
+-int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO,
++int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO, unsigned long format,
+                                 void **outDstTex, void **outEvent, uint64_t *outSigVal);
+-int fsr4_redstone_ane_submit_real(uint64_t ticket,
++int fsr4_redstone_ane_submit_real(uint64_t ticket, unsigned long format,
+                                   void **outDstTex, void **outEvent, uint64_t *outSigVal);
+ void fsr4_redstone_ane_kick(uint64_t ticket, int isReal, int copyOk);
+ void fsr4_redstone_ane_drain(void *device);
++// VODKA: 2x on the Neural Engine with Metal 3 (redstone_ane2x.inl)
++int fsr4_redstone_ane2_wanted(void);
++int fsr4_redstone_ane2_bind(void *commandBuffer);
++int fsr4_redstone_ane2_on_present(void *commandBuffer, void *drawable, void *uiPSO, double *outHalf);
++void fsr4_redstone_ane2_on_commit(void *commandBuffer, int after);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/redstone/redstone_live.mm b/src/redstone/redstone_live.mm
+index 40c6e2d..7f4b486 100644
+--- a/src/redstone/redstone_live.mm
++++ b/src/redstone/redstone_live.mm
+@@ -36,6 +36,9 @@
+ extern "C" void fsr4_pro_ane_commit(void *state, int slotIdx, uint64_t sigVal, int frameKind,
+                                     void (*onComplete)(void *, int), void *ctx) __attribute__((weak));
+ extern "C" void fsr4_pro_ane_abort(void *state, int slotIdx) __attribute__((weak));
++#import <QuartzCore/CAMetalLayer.h>
++// VODKA: presentDrawable: and commit, past the hook's own hooks
++extern "C" void vodka_ane2_show(void *commandBuffer, void *drawable, double after) __attribute__((weak));
+ 
+ namespace {
+ 
+@@ -744,6 +747,7 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+     id<MTLTexture> aneLastColorTex = nil;
+     int aneLastColorSlot = -1;
+     bool aneLoggedFirst = false;
++    std::atomic<bool> ane2Stale{false};    // VODKA: 2x, the network missed a frame
+ 
+     bool hasHistory = false;
+     bool loggedFirst = false;
+@@ -793,6 +797,11 @@ kernel void rs_hook_synth_t(constant RsSynthArgs &a [[buffer(0)]],
+ unsigned g_aneInFlight = 0;
+ bool g_aneWorkerStarted = false;
+ 
++bool rec4x_env_on();
++MTLPixelFormat extra_format_for(MTLPixelFormat outFmt, bool outSrgb);
++static bool ensure_ane_view_resources(OwnerView &v, const NetKey &k, MTLPixelFormat extraFmt, MTLPixelFormat outFmt);
++std::atomic<bool> g_ane2Holding{false};      // VODKA: a present came by the hook, so 2x can hold them
++
+ static bool ane_env_enabled() {
+     static int cached = -1;
+     if (cached < 0) {
+@@ -911,6 +920,8 @@ static void encode_hud_or_blit(id<MTLCommandBuffer> cb, id<MTLRenderPipelineStat
+     }
+ }
+ 
++#include "redstone_ane2x.inl"
++
+ static void *ane_worker_main(void *) {
+     pthread_setname_np("fsr4-redstone-ane");
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+@@ -925,9 +936,26 @@ static void encode_hud_or_blit(id<MTLCommandBuffer> cb, id<MTLRenderPipelineStat
+ 
+     for (;;) {
+         std::shared_ptr<AneJob> job;
++        std::shared_ptr<Ane2Frame> two;
++        {
++            std::unique_lock<std::mutex> lock(g_aneMutex);
++            g_aneCv.wait(lock, [] { return !g_aneQueue.empty() || !g_ane2Queue.empty(); });
++            if (!g_ane2Queue.empty()) {
++                two = g_ane2Queue.front();
++                g_ane2Queue.pop_front();
++                g_aneInFlight++;
++            }
++        }
++        if (two) {
++            @autoreleasepool { ane2_run(two); }
++            two.reset();
++            std::lock_guard<std::mutex> lock(g_aneMutex);
++            g_aneInFlight--;
++            g_aneCv.notify_all();
++            continue;
++        }
+         {
+             std::unique_lock<std::mutex> lock(g_aneMutex);
+-            g_aneCv.wait(lock, [] { return !g_aneQueue.empty(); });
+             job = g_aneQueue.front();
+             g_aneQueue.pop_front();
+             g_aneInFlight++;
+@@ -1249,12 +1277,13 @@ static bool ensure_ane_view_resources(OwnerView &v, const NetKey &k, MTLPixelFor
+     };
+     const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+     v.aneOutMid = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutMid");
+-    v.aneOutQ1 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ1");
+-    v.aneOutQ3 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ3");
+-    v.aneExpQ1 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ1");
++    const bool two = !rec4x_env_on();       // VODKA: 2x has one picture to make
++    if (!two) v.aneOutQ1 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ1");
++    if (!two) v.aneOutQ3 = makeTex(k.format, k.uw, k.uh, rw, @"RedstoneANE OutQ3");
++    if (!two) v.aneExpQ1 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ1");
+     v.aneExpQ2 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ2");
+-    v.aneExpQ3 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ3");
+-    if (!v.aneQueue || !v.aneInEvent || !v.aneOutMid || !v.aneOutQ1 || !v.aneOutQ3 || !v.aneExpQ1 || !v.aneExpQ2 || !v.aneExpQ3) {
++    if (!two) v.aneExpQ3 = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE ExpQ3");
++    if (!v.aneQueue || !v.aneInEvent || !v.aneOutMid || !v.aneExpQ2 || (!two && (!v.aneOutQ1 || !v.aneOutQ3 || !v.aneExpQ1 || !v.aneExpQ3))) {
+         return false;
+     }
+ 
+@@ -1272,9 +1301,9 @@ static bool ensure_ane_view_resources(OwnerView &v, const NetKey &k, MTLPixelFor
+         j->motion = makeTex(MTLPixelFormatRG16Float, k.rw, k.rh, rw, @"RedstoneANE Motion");
+         j->camera = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+         j->interOut = makeTex(extraFmt, k.uw, k.uh, rw, @"RedstoneANE InterOut");
+-        j->d1Copy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE D1Copy");
+-        j->realCopy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE RealCopy");
+-        if (!j->colorNow || !j->depth || !j->motion || !j->camera || !j->interOut || !j->d1Copy || !j->realCopy) {
++        if (!two) j->d1Copy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE D1Copy");
++        if (!two) j->realCopy = makeTex(outFmt, k.uw, k.uh, rw, @"RedstoneANE RealCopy");
++        if (!j->colorNow || !j->depth || !j->motion || !j->camera || !j->interOut || (!two && (!j->d1Copy || !j->realCopy))) {
+             return false;
+         }
+         memset(j->camera.contents, 0, 256);
+@@ -1604,57 +1633,56 @@ void start_open_async(std::shared_ptr<OwnerView> view, NetKey k, std::string fol
+                                  wayVal.empty() ? nullptr : wayVal.c_str(),
+                                  why, sizeof why);
+             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+-            std::shared_ptr<rsengine::Engine> aneEng;
+-            bool aneOk = false;
+-            if (net && ane_env_enabled()) {
+-                const auto a0 = std::chrono::steady_clock::now();
+-                const std::string engineLib = resolve_ane_engine_lib(folderVal);
+-                char sizeBuf[64];
+-                snprintf(sizeBuf, sizeof sizeBuf, "%ux%u", keyVal.uw, keyVal.uh);
+-                const std::string neuralDir = folderVal + "/neural/" + sizeBuf;
+-                std::string engErr;
+-                aneEng = rsengine::opened(engineLib.c_str(), neuralDir.c_str(),
+-                                          keyVal.uw, keyVal.uh, /*untested=*/true, /*seconds=*/30.0, engErr);
+-                if (aneEng) {
+-                    RSSurface surfs[rsnet::SURFACES] = {};
+-                    for (int si = 0; si < rsnet::SURFACES; ++si) {
+-                        surfs[si].surface = aneEng->surface(si, surfs[si].w, surfs[si].h);
+-                    }
+-                    char aneWhy[400] = "";
+-                    if (rs_neural_open(net, @(folderVal.c_str()), @(neuralDir.c_str()), surfs, aneWhy, sizeof aneWhy)
+-                        && rs_ensure_recursive_4x(net)) {
+-                        aneOk = true;
+-                        const double ams = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
+-                        log_redstone("fsr4-redstone-ane: READY %ux%u (4 zero-copy IOSurfaces, opened in %.0f ms, Recursive 4x ANE offload ACTIVE)",
+-                                     keyVal.uw, keyVal.uh, ams);
+-                    } else {
+-                        log_redstone("fsr4-redstone-ane: rs_neural_open failed (%s); falling back to GPU MPP", aneWhy);
+-                        aneEng.reset();
+-                    }
++            std::shared_ptr<NetBundle> made;
++            {
++                std::lock_guard<std::mutex> lock(g_mutex);
++                viewVal->opening = false;
++                if (net) {
++                    made = std::make_shared<NetBundle>();
++                    made->net = net;
++                    made->key = keyVal;
++                    viewVal->bundle = made;
++                    viewVal->openFailed = false;
++                    viewVal->hasHistory = false;
++                    log_redstone("fsr4-redstone: ready %ux%u -> %ux%u (way=%s, %.0f ms)",
++                                 keyVal.rw, keyVal.rh, keyVal.uw, keyVal.uh, rs_way(net), ms);
+                 } else {
+-                    log_redstone("fsr4-redstone-ane: Core ML engine unavailable (%s); falling back to GPU MPP", engErr.c_str());
++                    viewVal->openFailed = true;
++                    viewVal->openError = why;
++                    log_redstone("fsr4-redstone: open failed after %.0f ms: %s", ms, why);
+                 }
+             }
+-
++            if (!made || !ane_env_enabled()) return;
++
++            // VODKA: the graphics chip makes the frames until the Neural Engine is there. Core ML can take a minute the
++            // first time, while the title loads on every core.
++            const auto a0 = std::chrono::steady_clock::now();
++            const std::string engineLib = resolve_ane_engine_lib(folderVal);
++            char sizeBuf[64];
++            snprintf(sizeBuf, sizeof sizeBuf, "%ux%u", keyVal.uw, keyVal.uh);
++            const std::string neuralDir = folderVal + "/neural/" + sizeBuf;
++            std::string engErr;
++            auto aneEng = rsengine::opened(engineLib.c_str(), neuralDir.c_str(),
++                                           keyVal.uw, keyVal.uh, /*untested=*/true, /*seconds=*/240.0, engErr);
++            if (!aneEng) {
++                log_redstone("fsr4-redstone-ane: Core ML engine unavailable (%s); the graphics chip goes on", engErr.c_str());
++                return;
++            }
++            RSSurface surfs[rsnet::SURFACES] = {};
++            for (int si = 0; si < rsnet::SURFACES; ++si) {
++                surfs[si].surface = aneEng->surface(si, surfs[si].w, surfs[si].h);
++            }
++            char aneWhy[400] = "";
++            const bool joined = rs_neural_open(net, @(folderVal.c_str()), @(neuralDir.c_str()), surfs, aneWhy, sizeof aneWhy, &g_mutex);
+             std::lock_guard<std::mutex> lock(g_mutex);
+-            viewVal->opening = false;
+-            if (net) {
+-                auto b = std::make_shared<NetBundle>();
+-                b->net = net;
+-                b->key = keyVal;
+-                if (aneOk) {
+-                    b->aneEngine = std::move(aneEng);
+-                    b->aneReady.store(true, std::memory_order_release);
+-                }
+-                viewVal->bundle = b;
+-                viewVal->openFailed = false;
+-                viewVal->hasHistory = false;
+-                log_redstone("fsr4-redstone: ready %ux%u -> %ux%u (way=%s, ane=%d, %.0f ms)",
+-                             keyVal.rw, keyVal.rh, keyVal.uw, keyVal.uh, rs_way(net), aneOk ? 1 : 0, ms);
++            if (joined && (!rec4x_env_on() || rs_ensure_recursive_4x(net))) {
++                made->aneEngine = std::move(aneEng);
++                made->aneReady.store(true, std::memory_order_release);
++                const auto now = std::chrono::steady_clock::now();
++                log_redstone("fsr4-redstone-ane: READY %ux%u (4 zero-copy IOSurfaces, opened in %.0f ms)",
++                             keyVal.uw, keyVal.uh, std::chrono::duration<double, std::milli>(now - a0).count());
+             } else {
+-                viewVal->openFailed = true;
+-                viewVal->openError = why;
+-                log_redstone("fsr4-redstone: open failed after %.0f ms: %s", ms, why);
++                log_redstone("fsr4-redstone-ane: rs_neural_open failed (%s); the graphics chip goes on", aneWhy);
+             }
+         }
+     });
+@@ -2330,6 +2358,28 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+             view->aneLastColorSlot = -1;
+         } else {
+             id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)command;
++            // VODKA: 2x on the Neural Engine
++            if (!want3x && ane2_wanted()) {
++                if (!fresh && wallDt >= 1.0 / 360.0) update_rs_pacing_delta(*view, wallDt);
++                RsExportArgsHost midArgs = expArgs;
++                midArgs.outputX = midArgs.outputY = 0;
++                const MTLPixelFormat of = output.pixelFormat;
++                const bool srgb = f->outputIsSrgbView || of == MTLPixelFormatBGRA8Unorm_sRGB || of == MTLPixelFormatRGBA8Unorm_sRGB;
++                if (!fresh && !srgb && canComputeExport && uiMode == FSR4_ANR_UI_NONE && view->aneLastColorTex
++                    && view->bundle->aneReady.load(std::memory_order_acquire)
++                    && ane2_encode(view, key, cmd, pipes, color, depth, motion, output, fence, takePSO, colArgs, takeArgs, viewArgs, expArgs,
++                                   midArgs, colorGrid, colorTg, dmGrid, dmTg, rsFrame, std::clamp(view->pacedDeltaSec * 0.46, 1.0 / 240.0, 1.0 / 25.0))) {
++                    view->tx = tx;
++                    view->ty = ty;
++                    view->hasHistory = true;
++                    view->encodes++;
++                    view->generated++;
++                    return 1;
++                }
++                const bool had = view->aneLastColorSlot >= 0;
++                if (!ane2_leave(view)) return 2;
++                if (had) rsFrame.reset = true;
++            }
+             RSInput in = {};
+             in.color = rsColorNow;
+             in.color_before = rsColorBefore;
+@@ -2487,6 +2537,8 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+                 std::swap(view->colorNow, view->colorBefore);
+             }
+             std::swap(view->depth, view->depthBefore);
++            view->aneLastColorTex = view->colorBefore;
++            view->aneLastColorSlot = -1;
+         }
+ 
+         view->tx = tx;
+@@ -2737,7 +2789,17 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     }
+ }
+ 
+-extern "C" int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO,
++// VODKA: the copy of a drawable in the drawable's own format. The title's output can be RGBA and the drawable BGRA, and
++// Metal does not copy between the two.
++static void ane_copy_format(id<MTLTexture> __strong &copy, unsigned long format) {
++    if (!copy || copy.pixelFormat == (MTLPixelFormat)format) return;
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format width:copy.width height:copy.height mipmapped:NO];
++    d.usage = MTLTextureUsageShaderRead;
++    d.storageMode = MTLStorageModePrivate;
++    copy = [copy.device newTextureWithDescriptor:d];
++}
++
++extern "C" int fsr4_redstone_ane_submit_d1(uint64_t ticket, void *gameLayer, void *uiPSO, unsigned long format,
+                                            void **outDstTex, void **outEvent, uint64_t *outSigVal) {
+     if (outDstTex) *outDstTex = nullptr;
+     if (outEvent) *outEvent = nullptr;
+@@ -2749,13 +2811,15 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     auto &j = it->second;
+     j->gameLayer = (__bridge id)gameLayer;
+     j->uiPSO = (__bridge id<MTLRenderPipelineState>)uiPSO;
++    ane_copy_format(j->d1Copy, format);
++    j->outFmt = (MTLPixelFormat)format;      // what is shown is drawn with the drawable's format too
+     if (outDstTex && j->d1Copy) *outDstTex = (__bridge_retained void *)j->d1Copy;
+     if (outEvent && j->view->aneInEvent) *outEvent = (__bridge_retained void *)j->view->aneInEvent;
+     if (outSigVal) *outSigVal = j->d1SigVal;
+     return (j->d1Copy && j->view->aneInEvent) ? 1 : 0;
+ }
+ 
+-extern "C" int fsr4_redstone_ane_submit_real(uint64_t ticket,
++extern "C" int fsr4_redstone_ane_submit_real(uint64_t ticket, unsigned long format,
+                                              void **outDstTex, void **outEvent, uint64_t *outSigVal) {
+     if (outDstTex) *outDstTex = nullptr;
+     if (outEvent) *outEvent = nullptr;
+@@ -2765,6 +2829,7 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     auto it = g_aneTicketMap.find(ticket);
+     if (it == g_aneTicketMap.end() || !it->second || it->second->aborted || !it->second->view) return 0;
+     auto &j = it->second;
++    ane_copy_format(j->realCopy, format);
+     if (outDstTex && j->realCopy) *outDstTex = (__bridge_retained void *)j->realCopy;
+     if (outEvent && j->view->aneInEvent) *outEvent = (__bridge_retained void *)j->view->aneInEvent;
+     if (outSigVal) *outSigVal = j->realSigVal;
+@@ -2792,3 +2857,110 @@ int encode_redstone_impl(const Fsr4AnrFrame *f, bool want3x) {
+     if (!ane_env_enabled()) return;
+     wait_ane_drained((uintptr_t)device, 40);
+ }
++
++// VODKA: what the present hooks call for 2x on the Neural Engine (redstone_ane2x.inl).
++extern "C" int fsr4_redstone_ane2_wanted(void) { return ane2_wanted() ? 1 : 0; }
++
++// The command buffer of the frame that this thread just encoded. 1: the Neural Engine makes it.
++extern "C" int fsr4_redstone_ane2_bind(void *commandBuffer) {
++    auto f = std::move(t_ane2Encoded);
++    t_ane2Encoded.reset();
++    if (!f) return 0;
++    std::lock_guard<std::mutex> lock(g_aneMutex);
++    f->encodeCb = (uintptr_t)commandBuffer;
++    g_ane2Encoded.push_back(f);
++    ane2_count_locked();
++    return 1;
++}
++
++// 0: present it as always. 1: held. 2: present it half a frame after the last one.
++extern "C" int fsr4_redstone_ane2_on_present(void *commandBuffer, void *drawable, void *uiPSO, double *outHalf) {
++    g_ane2Holding.store(true, std::memory_order_release);      // the presents do come this way
++    if (!g_ane2Live.load(std::memory_order_acquire)) return 0;
++    id<CAMetalDrawable> d = (__bridge id<CAMetalDrawable>)drawable;
++    id<MTLTexture> t = d.texture;
++    std::shared_ptr<Ane2Frame> bad;
++    {
++        std::lock_guard<std::mutex> lock(g_aneMutex);
++        auto f = g_ane2Current;
++        if (!f) return 0;
++        if (f->genHeld) {                                      // the real one
++            g_ane2Current.reset();
++            if (!f->genShown) {
++                f->real = d;
++                f->realCb = (uintptr_t)commandBuffer;
++                g_ane2Real = f;
++            }
++            ane2_count_locked();
++            if (!f->genShown) return 1;
++            *outHalf = f->half;
++            return 2;
++        }
++        if (uiPSO && t && !t.framebufferOnly && t.width == f->job->uw && t.height == f->job->uh && !f->job->aborted) {
++            auto &copy = f->job->d1Copy;
++            if (!copy || copy.pixelFormat != t.pixelFormat || copy.width != t.width || copy.height != t.height) {
++                MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height mipmapped:NO];
++                desc.usage = MTLTextureUsageShaderRead;
++                desc.storageMode = MTLStorageModePrivate;
++                copy = [t.device newTextureWithDescriptor:desc];
++            }
++            if (copy) {
++                f->genCopy = copy;
++                f->uiPSO = (__bridge id<MTLRenderPipelineState>)uiPSO;
++                f->gen = d;
++                f->genCb = (uintptr_t)commandBuffer;
++                f->genHeld = true;
++                return 1;
++            }
++        }
++        bad = f;
++        g_ane2Current.reset();
++        ane2_count_locked();
++    }
++    ane2_give_up(bad);
++    return 0;
++}
++
++// Right before (after=0) and right after (after=1) a command buffer of the title is committed.
++extern "C" void fsr4_redstone_ane2_on_commit(void *commandBuffer, int after) {
++    if (!g_ane2Live.load(std::memory_order_acquire)) return;
++    const uintptr_t me = (uintptr_t)commandBuffer;
++    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)commandBuffer;
++    std::vector<std::shared_ptr<Ane2Frame>> bad;
++    {
++        std::lock_guard<std::mutex> lock(g_aneMutex);
++        if (!after) {
++            for (auto it = g_ane2Encoded.begin(); it != g_ane2Encoded.end(); ++it) {
++                if ((*it)->encodeCb != me) continue;
++                // Older ones were never committed. One whose first present never came is over.
++                bad.assign(g_ane2Encoded.begin(), it);
++                if (g_ane2Current && !g_ane2Current->genHeld) bad.push_back(g_ane2Current);
++                g_ane2Current = *it;
++                g_ane2Encoded.erase(g_ane2Encoded.begin(), it + 1);
++                ane2_count_locked();
++                break;
++            }
++            if (g_ane2Current && g_ane2Current->genCb == me) {
++                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++                [b copyFromTexture:g_ane2Current->gen.texture toTexture:g_ane2Current->genCopy];
++                [b endEncoding];
++                [cb encodeSignalEvent:g_ane2Current->event value:g_ane2Current->genSig];
++            }
++            if (g_ane2Real && g_ane2Real->realCb == me) [cb encodeSignalEvent:g_ane2Real->event value:g_ane2Real->realSig];
++        } else {
++            if (g_ane2Current && g_ane2Current->genCb == me) {
++                g_ane2Current->genCb = 0;
++                g_ane2Queue.push_back(g_ane2Current);
++                g_aneCv.notify_all();
++            }
++            if (g_ane2Real && g_ane2Real->realCb == me) {
++                auto f = std::move(g_ane2Real);
++                g_ane2Real.reset();
++                ane2_count_locked();
++                f->realCommitted = true;
++                if (f->genShown) ane2_show_real(f);
++            }
++        }
++    }
++    for (auto &f : bad) ane2_give_up(f);
++}
+diff --git a/src/redstone/redstone_net.h b/src/redstone/redstone_net.h
+index c1c050a..a994814 100644
+--- a/src/redstone/redstone_net.h
++++ b/src/redstone/redstone_net.h
+@@ -2056,7 +2056,7 @@ inline bool read_acts(NSData *data, const Plan &plan, const std::string &of, con
+ } // namespace rsnet
+ 
+ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder,
+-                           const RSSurface surfaces[rsnet::SURFACES], char *why, size_t n)
++                           const RSSurface surfaces[rsnet::SURFACES], char *why, size_t n, std::mutex *encoding = nullptr)
+ {
+     using namespace rsnet;
+     @autoreleasepool {
+@@ -2096,6 +2096,9 @@ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder,
+             t.label = [@"Redstone " stringByAppendingString:@(surface_name(i))];
+             seen.push_back(t);
+         }
++        // VODKA: the graphics chip may be making frames with it. Only from here on it changes.
++        std::unique_lock<std::mutex> alone;
++        if (encoding) alone = std::unique_lock<std::mutex>(*encoding);
+         net->programs.insert(net->programs.end(), made.begin(), made.end());
+         net->textures.insert(net->textures.end(), seen.begin(), seen.end());
+         net->acts = std::move(acts);

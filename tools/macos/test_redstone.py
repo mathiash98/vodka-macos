@@ -48,6 +48,15 @@ class Redstone(unittest.TestCase):
                 "FSR4_REDSTONE_ANE": "1",
                 "FSR4_REDSTONE_ENGINE_LIB": str(engine),
             })
+            two = {"VODKA_REDSTONE_HOME": str(self.home), "FSR4_FG": "redstone"}
+            self.assertEqual(rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1"}, "1920x1080", "2x"),
+                             {**two, "FSR4_REDSTONE_ANE": "1", "FSR4_REDSTONE_ENGINE_LIB": str(engine)})
+            ane_mock.reset_mock()
+            # Off unless asked for. 2x has it with Metal 3 alone, and 3x not at all.
+            self.assertEqual(rs.settings(self.home, {}, "1920x1080", "2x"), two)
+            self.assertEqual(rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1", "D3DM_MTL4": "1"}, "1920x1080", "2x"), two)
+            self.assertNotIn("FSR4_REDSTONE_ANE", rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1"}, "1920x1080", "3x"))
+            ane_mock.assert_not_called()
         with patch.object(rs, "ensure_ane", return_value=None):
             got_fb = rs.settings(self.home, {"FSR4_REDSTONE_ANE": "1"}, "1920x1080", "4x")
             self.assertNotIn("FSR4_REDSTONE_ANE", got_fb)

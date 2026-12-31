@@ -141,6 +141,7 @@ fn hook_words(report: &[u8]) -> [Option<&'static str>; 2] {
     [0, 1].map(|slot| match report.get(slot) {
         Some(b'F') => Some("FSR 4"),
         Some(b'R') => Some("Redstone"),
+        Some(b'N') => Some("Redstone (Neural Engine)"),
         Some(b'A') => Some("ANR"),
         Some(b'M') => Some("MetalFX"),
         _ => None,
@@ -3159,6 +3160,7 @@ mod tests {
         assert_eq!(hook_words(b"FR"), [Some("FSR 4"), Some("Redstone")]);
         assert_eq!(hook_words(b"MM"), [Some("MetalFX"); 2]);
         assert_eq!(hook_words(b"-A"), [None, Some("ANR")]);
+        assert_eq!(hook_words(b"MN"), [Some("MetalFX"), Some("Redstone (Neural Engine)")]);
         assert_eq!(hook_words(b""), [None; 2]);
     }
 

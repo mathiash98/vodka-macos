@@ -15,7 +15,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent / "redstone"
 PATCHES = [Path(__file__).resolve().parent / "patches" / name
-           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch", "fsr4-redstone-4x.patch")]
+           for name in ("fsr4-redstone-fg.patch", "fsr4-redstone-vodka.patch", "fsr4-redstone-4x.patch", "fsr4-redstone-2x-ane.patch")]
 HOOK = "libfsr4hook.dylib"
 FILES_OF = (HOOK, "build/anr_helpers.metal", "network/redstone.json", "network/plan.json")
 RECEIPT = "redstone-installed"
@@ -254,12 +254,13 @@ def settings(home: Path, environ, output: str, mode: str) -> dict[str, str]:
     out = {"VODKA_REDSTONE_HOME": str(home), "FSR4_FG": MODES[mode]}
     if mode == "4x":
         out["FSR4_REDSTONE_4X"] = "1"
-        if environ.get("FSR4_REDSTONE_ANE") in ("1", "on", "true", "yes"):
-            folder = installed(home)
-            engine = ensure_ane(folder, output) if folder else None
-            if engine is not None:
-                out["FSR4_REDSTONE_ANE"] = "1"
-                out["FSR4_REDSTONE_ENGINE_LIB"] = str(engine)
+    # The Neural Engine makes 4x with Metal 4, and 2x with Metal 3.
+    if (mode == "4x" or (mode == "2x" and environ.get("D3DM_MTL4") != "1")) and environ.get("FSR4_REDSTONE_ANE") in ("1", "on", "true", "yes"):
+        folder = installed(home)
+        engine = ensure_ane(folder, output) if folder else None
+        if engine is not None:
+            out["FSR4_REDSTONE_ANE"] = "1"
+            out["FSR4_REDSTONE_ENGINE_LIB"] = str(engine)
     return out
 
 
